@@ -25,7 +25,8 @@
 | 路径 | 业务接口在 `/api/` 下，媒体文件在 `/media/` 下，其余路径由前端单页应用处理 |
 | 鉴权 | 会话 cookie `descrit_session`（浏览器），或 `Authorization: Bearer <token>`（脚本）。`/api/health` 与 `POST /api/session` 除外 |
 | 启动 token | 服务启动时打印 `http://<host>:<port>/#token=<token>`；前端读取 URL 片段中的 token 换取会话，然后移除片段 |
-| Host 校验 | 只接受 loopback 名称（`127.0.0.1`、`localhost`、`[::1]`）与配置中的 `allowed_hosts`，防止 DNS rebinding |
+| Host 校验 | 只接受 loopback 名称（`127.0.0.1`、`localhost`、`[::1]`）与配置中的 `allowed_hosts`，防止 DNS rebinding。校验失败时所有路由（含 `/api/health`、`/media`、静态文件）返回 403 `forbidden` |
+| 非法路径参数 | `asset_id` 或 ULID 格式不合法时返回 404 `not_found` |
 | ID | `asset_id` 为 SHA-256 小写十六进制；其它 ID 为 ULID |
 | 时间 | RFC 3339 UTC，以 `Z` 结尾 |
 | 分页 | 游标分页：请求带 `cursor`，响应返回 `next_cursor`（没有下一页时为 `null`） |

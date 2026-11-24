@@ -61,11 +61,14 @@ paths:
           headers:
             Set-Cookie:
               schema: { type: string }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
     delete:
       tags: [system]
       operationId: deleteSession
       summary: 注销当前会话
+      description: 幂等：没有会话或会话已失效时同样返回 204，并清除 cookie。
+      security: []
       responses:
         "204": { description: 已注销 }
 
@@ -357,8 +360,9 @@ paths:
         一次用户导入动作对应一个上传会话和一个任务。流程：
         1. 创建会话，得到 session_id 与任务（状态 queued）；
         2. 分批调用 files 接口上传（每批不超过 Meta.limits.max_upload_batch_bytes）；
-        3. 调用 finish，任务开始处理。
-        会话 1 小时内没有 finish 则自动取消，任务状态变为 cancelled。
+        3. 调用 finish，任务进入排队并开始处理。
+        finish 之前任务为 queued 但不参与排队，queue_position 为 null。
+        会话空闲（自创建或最近一批上传起）超过 1 小时仍未 finish，则自动取消，任务状态变为 cancelled。
       requestBody:
         required: true
         content:
@@ -516,6 +520,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/JobItemPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
 
@@ -527,7 +532,7 @@ paths:
       operationId: cancelJob
       description: |
         queued 的任务立即变为 cancelled；running 的任务在当前项处理完后变为 cancelled。
-        已结束的任务返回 409。
+        剩余的 pending 项标记为 skipped，计入 progress.skipped。已结束的任务返回 409。
       responses:
         "200":
           description: OK
@@ -544,8 +549,11 @@ paths:
     post:
       tags: [jobs]
       operationId: retryJob
-      summary: 重试失败项
-      description: 把失败项重新置为 pending，任务回到 queued；没有失败项时返回 409。
+      summary: 重试
+      description: |
+        - 有失败项的任务：把失败项重新置为 pending，任务回到 queued；
+        - status=failed（整体失败）的任务：整个任务回到 queued 重新执行；
+        - queued / running 的任务，或已结束且没有失败项的任务：返回 409。
       responses:
         "200":
           description: OK
@@ -567,6 +575,7 @@ paths:
         鉴权使用会话 cookie。
       responses:
         "101": { description: 切换为 WebSocket }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   /media/thumbs/{asset_id}:
@@ -577,7 +586,7 @@ paths:
       operationId: getThumbnail
       summary: 缩略图（JPEG）
       description: |
-        长边为 size 像素，按 EXIF 方向校正，透明区域铺中性灰底。
+        长边为 min(size, 原图长边) 像素（不放大），按 EXIF 方向校正，透明区域铺中性灰底。
         内容按 asset_id 与 size 寻址，响应带 `Cache-Control: public, max-age=31536000, immutable` 与 ETag。
       parameters:
         - name: size
@@ -591,6 +600,7 @@ paths:
             image/jpeg:
               schema: { type: string, format: binary }
         "304": { description: 未修改 }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
 
@@ -749,7 +759,10 @@ components:
           required: [max_upload_batch_bytes, max_selection_ids]
           additionalProperties: false
           properties:
-            max_upload_batch_bytes: { type: integer, minimum: 1 }
+            max_upload_batch_bytes:
+              type: integer
+              minimum: 1
+              description: 单次 files 请求的请求体上限；单个文件超过此值时无法上传，前端在上传前把它列为未上传的文件
             max_selection_ids: { type: integer, minimum: 1 }
 
     # ---------- 资源 ----------
@@ -776,6 +789,7 @@ components:
         - origin
         - status
         - imported_at
+        - trashed_at
         - review_state
         - revision
         - issue_count
@@ -799,18 +813,51 @@ components:
         revision: { type: integer, minimum: 0, description: M1 恒为 0 }
         issue_count: { type: integer, minimum: 0, description: M1 恒为 0 }
     AssetDetail:
-      allOf:
-        - { $ref: "#/components/schemas/AssetSummary" }
-        - type: object
-          required: [sources, collections]
-          properties:
-            sources:
-              type: array
-              items: { $ref: "#/components/schemas/Source" }
-            collections:
-              type: array
-              description: 该资源所在的手动集合
-              items: { $ref: "#/components/schemas/CollectionRef" }
+      type: object
+      description: AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。
+      required:
+        - asset_id
+        - kind
+        - mime
+        - width
+        - height
+        - byte_size
+        - title
+        - origin
+        - status
+        - imported_at
+        - trashed_at
+        - review_state
+        - revision
+        - issue_count
+        - sources
+        - collections
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        kind: { type: string, const: image }
+        mime: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        byte_size: { type: integer, minimum: 1 }
+        title: { type: string }
+        origin: { $ref: "#/components/schemas/AssetOrigin" }
+        status: { $ref: "#/components/schemas/AssetStatus" }
+        imported_at: { $ref: "#/components/schemas/Timestamp" }
+        trashed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        review_state: { $ref: "#/components/schemas/ReviewState" }
+        revision: { type: integer, minimum: 0 }
+        issue_count: { type: integer, minimum: 0 }
+        sources:
+          type: array
+          items: { $ref: "#/components/schemas/Source" }
+        collections:
+          type: array
+          description: 该资源所在的手动集合
+          items: { $ref: "#/components/schemas/CollectionRef" }
     Source:
       type: object
       required: [source_id, importer, original_name, fetched_at]
@@ -845,7 +892,10 @@ components:
           description: 默认 active
         collection_id:
           $ref: "#/components/schemas/Ulid"
-          description: 手动集合取成员；智能集合取其筛选条件与本筛选的交集
+          description: |
+            手动集合取成员；智能集合取其保存的筛选条件与本筛选的交集。
+            保存的筛选条件中没有 status 时不限制 status（默认 active 只作用于请求本身）。
+            智能集合可以引用其它集合；出现循环引用时结果为空。
         text:
           type: string
           maxLength: 200
@@ -977,7 +1027,7 @@ components:
           oneOf:
             - { $ref: "#/components/schemas/AssetFilter" }
             - { type: "null" }
-        asset_count: { type: integer, minimum: 0, description: 当前 active 资源数 }
+        asset_count: { type: integer, minimum: 0, description: 满足条件的 active 资源数 }
         created_at: { $ref: "#/components/schemas/Timestamp" }
     CollectionRef:
       type: object
