@@ -8,7 +8,7 @@
 | 桌面壳 | Tauri v2 | 只负责窗口、原生对话框、系统拖放，不承载业务逻辑 |
 | 服务器形态 | axum | 与桌面共用同一个核心 crate，作为兼容兜底和远程使用的加分项 |
 | 前端 | React + TypeScript + Vite | TanStack Query 管数据，TanStack Virtual 做虚拟网格，SVG 叠加层编辑 bbox |
-| 数据库 | SQLite（WAL）+ FTS5 | rusqlite：单写连接 + 读连接池；迁移用 rusqlite_migration |
+| 数据库 | SQLite（WAL）+ FTS5 | rusqlite：单写连接 + 读连接池；1.0 前只有一份当前 schema，不写迁移（见 README §7） |
 | 向量检索 | sqlite-vec（可选） | 相似图检索、近重复检测 |
 | 原生推理 | ort（ONNX Runtime） | WD14、嵌入模型；执行提供方在运行时选择 CUDA / DirectML / CoreML / CPU |
 | LLM / VLM | HTTP 客户端 | OpenAI 兼容协议为主，另支持 Anthropic、Gemini；本地服务或远程 API 由用户配置 |
@@ -21,7 +21,7 @@
 descrit/
   crates/
     descrit-domain    领域类型、规范化、校验、坐标与仿射变换（纯逻辑，不做 IO）
-    descrit-store     SQLite 仓储与迁移、CAS、缩略图缓存
+    descrit-store     SQLite 仓储与 schema 初始化、CAS、缩略图缓存
     descrit-compile   编译管线：确定性步骤、NL 删除调用、检查
     descrit-jobs      持久任务队列、调度、资源类
     descrit-ml        ort 推理：WD14、嵌入；模型注册表
@@ -76,7 +76,7 @@ descrit/
 - **导出**：优先使用硬链接，跨文件系统时退回复制；
 - **编译产物与基准文档**存在 `blobs` 表里，不单独落盘；
 - **备份**：SQLite 在线备份 API + CAS 目录。CAS 只追加，适合用 rsync 做增量备份；
-- **迁移数据包**：只有一种格式，即基准包（JSONL 格式的基准与来源，可选附带资源文件），用于在实例之间搬运数据。
+- **数据交换**：只有一种格式，即基准包（JSONL 格式的基准与来源，可选附带资源文件），用于在实例之间搬运数据。1.0 前只保证同一版本之间可用。
 
 ## 5. 任务系统
 

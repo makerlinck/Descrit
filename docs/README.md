@@ -82,7 +82,7 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 | [05-architecture.md](05-architecture.md) | 技术栈、进程模型、存储、任务调度、ML/LLM、安全 |
 | [06-plugins.md](06-plugins.md) | JS 插件运行时、权限、扩展点接口 |
 | [07-ui-workflows.md](07-ui-workflows.md) | 主要界面与工作流（视觉设计输入） |
-| [08-roadmap.md](08-roadmap.md) | 里程碑、从 tagger-hub 迁移、指标、未决问题 |
+| [08-roadmap.md](08-roadmap.md) | 里程碑、tagger-hub 导入脚本、指标、已决问题 |
 
 ## 6. 沿用 tagger-hub 的决策
 
@@ -92,3 +92,23 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 - 基准写入使用 revision 乐观锁，冲突时保留前端草稿；
 - caption 只指编译产物；
 - 单实例单库。
+
+## 7. 版本与兼容策略
+
+- 采用语义化版本（SemVer），从 **0.1.0** 开始计数；每个版本在根目录 `CHANGELOG.md` 中记录；
+- 版本号只有一个来源：Cargo workspace 建立后，以根 `Cargo.toml` 的 `[workspace.package] version` 为准，前端 `package.json` 与之保持一致；
+- 0.x 阶段：minor 递增表示新功能或不兼容变更（建议每完成一个里程碑递增一次），patch 递增表示修正与补充。
+
+**正式发布（1.0.0）之前，不写任何兼容适配：**
+
+| 对象 | 1.0 之前的做法 |
+| --- | --- |
+| 数据库 | 只维护一份当前 schema，不写迁移脚本；schema 改变后旧数据库直接重建 |
+| 文档与配置格式 | `descrit.baseline.v1`、`descrit.profile.v1` 等标识在 1.0 前不升号，内容可以随时不兼容地修改；不读取旧格式 |
+| HTTP API | 前后端同仓、同版本发布；不保留旧接口，也不设弃用过渡期 |
+| 插件 API | `descrit.plugin.v1` 不保证跨版本兼容；核心升级后，插件按新 API 修改 |
+| 代码 | 不写"旧字段兼容读取"、legacy 标记、双写这类过渡代码 |
+
+tagger-hub 的数据通过一次性脚本导入（见 08 §2）。脚本不属于产品代码，只针对 Descrit 当时的 schema，需要时再调整。
+
+从 1.0.0 起：schema 变更必须附带迁移；格式标识随不兼容变更升号；对外接口遵循 SemVer 的兼容承诺。
