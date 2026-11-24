@@ -5,7 +5,7 @@
 ## 1. 管线
 
 ```text
-Snapshot (asset, revision)*  ×  ProfileVersion
+Build（Snapshot：asset, revision）  ×  Target（ProfileVersion + 参数绑定）
   │
   ① 准入        审核状态、分级、必需字段、规则插件 admit()                 确定性
   ② 删除集 D    词条规则、实体固有属性、条目标签、规则插件 select()          确定性
@@ -21,6 +21,56 @@ Snapshot (asset, revision)*  ×  ProfileVersion
 
 除了第 ④、⑥ 步，所有步骤都是纯函数。这两步的结果按输入指纹缓存，因此重放同一次运行会得到相同的产物。
 
+## 1.1 消费对象：数据集
+
+编译的消费对象是**数据集**（Dataset），相当于 tagger-hub 的项目，但有一个根本区别：**数据集没有逐资源的标注覆写**。要改内容，只能去审核工作台改基准，或者修补编译产物。
+
+```text
+Dataset ──N:1── Collection          成员来源（手动或智能集合）
+   ├──1:N── Target                  产出目标：profile + 参数绑定 + 导出器
+   └──1:N── Build                   一次冻结：快照 + 每个目标各一次编译运行
+                 └── Build × Target = CompileRun ──1:N── Output
+Target ──1:N── Patch                修补属于某个目标
+```
+
+- 一个数据集可以有多个目标，例如同一批图同时产出 booru tags 和英文 NL。"一次标注，多次复用"在这里直接可见；
+- 构建按 #1、#2 递增，可以加标签。构建时冻结成员和基准修订，智能集合也在这时固定下来；
+- 两次构建之间可以对比：成员增减、基准修订变化、产物变化、过期的修补。
+
+```sql
+CREATE TABLE datasets (
+  dataset_id     TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  description    TEXT,
+  collection_id  TEXT NOT NULL REFERENCES collections(collection_id),
+  status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+  created_at     TEXT NOT NULL
+);
+
+CREATE TABLE dataset_targets (
+  target_id           TEXT PRIMARY KEY,
+  dataset_id          TEXT NOT NULL REFERENCES datasets(dataset_id),
+  name                TEXT NOT NULL,          -- 如 "booru"、"NL · zh"
+  profile_id          TEXT NOT NULL REFERENCES profiles(profile_id),
+  profile_version     INTEGER,                -- NULL 表示跟随最新版本
+  bindings_json       TEXT NOT NULL DEFAULT '{}',   -- profile 参数取值，见 §2
+  exporter            TEXT,                   -- 'builtin:folder' / 'plugin:<id>@<ver>'
+  export_params_json  TEXT,
+  created_at          TEXT NOT NULL
+);
+
+CREATE TABLE builds (
+  build_id     TEXT PRIMARY KEY,
+  dataset_id   TEXT NOT NULL REFERENCES datasets(dataset_id),
+  seq          INTEGER NOT NULL,              -- 数据集内递增
+  label        TEXT,
+  snapshot_id  TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+  note         TEXT,
+  created_at   TEXT NOT NULL,
+  UNIQUE (dataset_id, seq)
+);
+```
+
 ## 2. Profile 结构
 
 权威侧、删除规则、插入规则、输出格式**全部由用户配置**。系统提供预设，但预设只是一份可修改的配置，不与任何模型体系绑定。
@@ -28,7 +78,12 @@ Snapshot (asset, revision)*  ×  ProfileVersion
 ```jsonc
 {
   "schema": "descrit.profile.v1",
-  "name": "角色 Alice · booru",
+  "name": "角色 LoRA · booru",
+
+  "params": {                              // 由数据集的目标绑定取值，见下文
+    "trigger": {"type": "string", "required": true},
+    "entity":  {"type": "entity", "required": true}
+  },
 
   "admission": {
     "min_review_state": "sampled",          // empty | draft | derived | sampled | verified
@@ -40,14 +95,14 @@ Snapshot (asset, revision)*  ×  ProfileVersion
 
   "delete": [
     {"type": "category", "categories": ["artist"]},
-    {"type": "entity_intrinsics", "entities": ["char:alice"], "include_identity": true},
+    {"type": "entity_intrinsics", "entities": ["${entity}"], "include_identity": true},
     {"type": "terms", "terms": ["signature"], "expand_implied": true},
     {"type": "item_labels", "labels": ["censor", "watermark"], "with_grounded_terms": true},
     {"type": "plugin", "plugin": "my-rules", "rule": "drop_background"}
   ],
 
   "insert": [
-    {"type": "constant", "tokens": ["alice_v1"], "position": "head"},
+    {"type": "constant", "tokens": ["${trigger}"], "position": "head"},
     {"type": "map", "field": "rating",
      "map": {"general": "rating_safe", "sensitive": "rating_questionable"}, "position": "tail"},
     {"type": "bucket", "field": "measurement:aesthetic",
@@ -58,7 +113,8 @@ Snapshot (asset, revision)*  ×  ProfileVersion
     "format": "tags",                       // tags | nl | mixed | json
     "tag_order": "baseline",                // baseline | category | shuffle
     "shuffle_seed": null,                   // 为 null 时由运行生成并记录
-    "underscore": "space",                  // keep | space
+    "underscore": "space",                  // keep | space：下划线转空格；verbatim 词条不转换
+    "escape_parens": false,                 // true：把 ( ) 转义为 \( \)，避免被当成权重语法
     "separator": ", ",
     "template": null,                       // mixed 使用，如 "{head}, {tags}\n{nl}"
     "json_shape": null                      // json 使用，如 "moss.v1"
@@ -81,6 +137,8 @@ Snapshot (asset, revision)*  ×  ProfileVersion
   "on_check_failure": "exclude"             // exclude | keep_with_issue
 }
 ```
+
+**参数**：profile 可以声明参数（`params`），在规则里用 `${name}` 引用，取值由数据集目标的 `bindings_json` 提供。这样同一个 profile 就是可复用的模板，例如"角色 LoRA · booru"可以给不同角色的数据集使用，每个数据集只绑定自己的触发词和实体。缺少必填参数的目标不能构建。
 
 每次保存 profile 都生成一个新的不可变版本：
 
@@ -133,7 +191,7 @@ CREATE TABLE profile_versions (
 
 **输出**：只返回 `{"nl": "..."}`。要求删去 `remove` 中的内容，保留 `keep` 中的内容，句子保持通顺，不允许加入任何新信息。
 
-- `surface` 由词条名（下划线换成空格）和英文别名组成；
+- `surface` 由词条名本身、它的下划线/空格互换形式和英文别名组成；只用于在 NL 中匹配，不改变词条；
 - `keep` 是没被删除、并且确实出现在原 NL 中的词条表面形式，用来防止删多；
 - 模型可以很小，也不需要视觉能力。temperature 固定为 0，结果按指纹缓存。
 
@@ -175,7 +233,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 
 ## 7. 插入与渲染
 
-插入规则只有三种来源，插入的 token 在产物追踪中单独记录，不参与子集检查：
+插入规则只有三种来源。插入的 token 在产物追踪中单独记录，不参与子集检查，并且按 profile 中的写法原样输出，不做下划线转换或括号转义：
 
 - `constant`：profile 中写死的 token，例如触发词；
 - `map`：由基准字段（如分级）按映射表转成 token；
@@ -184,6 +242,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 渲染：
 
 - `tag_order`：`baseline` 按人工排序；`category` 按 character → copyright → artist → general → meta；`shuffle` 用 `sha256(seed | asset_id)` 作为种子打乱。插在开头的 token 不参与打乱；
+- **字符转换**：`underscore`、`escape_parens` 只作用于渲染输出，基准里的词条保持原样；带 `verbatim` 特征的词条不做任何转换。转换后如果两个词条变成相同文本（如 `a_b` 与 `a b`），渲染时去重，并记录在追踪中；
 - `json`：由 `json_shape` 指定结构。例如 `moss.v1` 输出 `caption.short/medium/long` + `watermark[]` + `borders[]`，其中 short/medium 由 LLM 从 long 压缩得到，压缩结果只做 C2 检查，不做 C4。
 
 ## 8. 指纹、缓存与运行
@@ -192,6 +251,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 input_fingerprint = sha256(
   baseline.content_hash,
   profile_version.config_hash,
+  参数绑定（bindings）的哈希,
   compiler_version,
   被引用实体的固有属性集合哈希、被引用词表片段哈希,
   被引用度量的值哈希,
@@ -204,9 +264,12 @@ input_fingerprint = sha256(
 ```sql
 CREATE TABLE compile_runs (
   run_id            TEXT PRIMARY KEY,
+  build_id          TEXT NOT NULL REFERENCES builds(build_id),
+  target_id         TEXT NOT NULL REFERENCES dataset_targets(target_id),
   snapshot_id       TEXT NOT NULL REFERENCES snapshots(snapshot_id),
   profile_id        TEXT NOT NULL,
   profile_version   INTEGER NOT NULL,
+  bindings_json     TEXT NOT NULL,        -- 本次使用的参数绑定
   compiler_version  TEXT NOT NULL,
   resolved_seed     TEXT,
   status            TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),
@@ -235,21 +298,31 @@ CREATE TABLE output_cache (
 
 CREATE TABLE patches (
   asset_id          TEXT NOT NULL,
-  profile_id        TEXT NOT NULL,
+  target_id         TEXT NOT NULL REFERENCES dataset_targets(target_id),
   base_fingerprint  TEXT NOT NULL,        -- 修补时的输入指纹
   content_hash      TEXT NOT NULL REFERENCES blobs(hash),
   note              TEXT,
   updated_at        TEXT NOT NULL,
-  PRIMARY KEY (asset_id, profile_id)
+  PRIMARY KEY (asset_id, target_id)
+);
+
+CREATE TABLE exports (
+  export_id    TEXT PRIMARY KEY,
+  run_id       TEXT NOT NULL REFERENCES compile_runs(run_id),
+  exporter     TEXT NOT NULL,             -- 含插件版本与哈希
+  params_json  TEXT,
+  path         TEXT NOT NULL,
+  status       TEXT NOT NULL CHECK (status IN ('queued','running','done','failed')),
+  created_at   TEXT NOT NULL
 );
 ```
 
 - **缓存**：指纹相同就直接复用产物，不同的运行之间也共享；"强制重编译"会跳过缓存；
-- **修补**按 `asset × profile` 存放，所以 profile 升版本后修补仍然存在。一旦指纹变化，修补就标记为过期并开 `patch_stale` issue。用户可以选择：沿用修补并更新基线指纹（rebase），或者丢弃修补；
+- **修补**按 `asset × target` 存放，属于某个数据集的某个目标；profile 升版本或参数绑定改变后，修补仍然存在。一旦指纹变化，修补就标记为过期并开 `patch_stale` issue。用户可以选择：沿用修补并更新基线指纹（rebase），或者丢弃修补；
 - 修补是唯一允许人工写入任意文本的地方。它是显式的人工动作，单独计数。
 
 ## 9. 预览与指标
 
-- **预览**：对 profile 在样本上（默认 50 张）试编译，不创建运行，结果进缓存。逐张展示 diff：被删的内容标红删除线，插入的 token 标绿，保留的内容为中性色；
+- **预览**：对某个目标（profile + 参数绑定）在数据集成员中抽样（默认 50 张）试编译，不创建构建，结果进缓存。逐张展示 diff：被删的内容标红删除线，插入的 token 标绿，保留的内容为中性色；
 - **运行指标**：准入率、跳过原因分布、检查失败率、缓存命中率；
-- **核心指标：修补率**（按 profile 统计），即需要人工修补的产物占比。它直接衡量"一次标注，多次复用"是否成立。
+- **核心指标：修补率**（按目标和 profile 统计），即需要人工修补的产物占比。它直接衡量"一次标注，多次复用"是否成立。

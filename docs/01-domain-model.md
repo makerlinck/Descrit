@@ -13,9 +13,11 @@ Asset ──1:1── Baseline ──1:N── BaselineRevision ──N:1── 
   └──N:M── Derivation    父子边（见 04）
 
 Collection ──N:M── Asset
-Snapshot ── (asset_id, revision)*
-Profile ──1:N── ProfileVersion
-CompileRun = Snapshot × ProfileVersion ──1:N── Output ── Patch（按 asset × profile）
+Dataset ──N:1── Collection（成员来源）
+Dataset ──1:N── Target ──N:1── Profile ──1:N── ProfileVersion
+Dataset ──1:N── Build ──1:1── Snapshot ── (asset_id, revision)*
+CompileRun = Build × Target ──1:N── Output
+Target ──1:N── Patch（按 asset × target）
 ```
 
 数据分三类，规则各不相同：
@@ -61,7 +63,7 @@ CompileRun = Snapshot × ProfileVersion ──1:N── Output ── Patch（�
 
 规范化规则：
 
-- `tags` 存规范名（已解析别名），顺序即人工排序；
+- `tags` 存词条名（原样，已解析别名），顺序即人工排序；
 - `nl` 只存英文，这是唯一一份最精确的权威描述，其它语言由编译器翻译产出（03 §5.1）。写入时做语言检测：自动来源的非英文结果直接判为无效，人工编辑时给出提示；
 - `items[].terms` 必须是 `tags` 的子集，这是 Grounding 的约束；
 - `items[].id` 跨修订保持稳定，用于 diff、派生继承和修补定位；
@@ -111,11 +113,11 @@ CREATE TABLE sources (
 ```sql
 CREATE TABLE terms (
   term_id       INTEGER PRIMARY KEY,
-  name          TEXT NOT NULL UNIQUE,       -- 规范名，下划线形式，如 'silver_hair'
+  name          TEXT NOT NULL UNIQUE,       -- 原样保存，见下方「词条文本」
   category      TEXT NOT NULL CHECK (category IN
                 ('general','character','copyright','artist','meta','unknown')),
   entity_id     TEXT REFERENCES entities(entity_id),   -- character/copyright/artist 词条指向实体
-  traits        TEXT NOT NULL DEFAULT '',   -- 逗号分隔：framing（构图类）、directional（方向性）、quality（画质类）
+  traits        TEXT NOT NULL DEFAULT '',   -- 逗号分隔：framing（构图类）、directional（方向性）、quality（画质类）、verbatim（渲染时不做字符转换）
   mirror_of     INTEGER REFERENCES terms(term_id),     -- 左右镜像对，供翻转派生互换
   deprecated_by INTEGER REFERENCES terms(term_id)
 );
@@ -148,6 +150,13 @@ CREATE TABLE entity_intrinsics (
   PRIMARY KEY (entity_id, term_id)
 );
 ```
+
+词条文本：
+
+- 词条名按输入**原样**保存：接受任意英文与特殊字符（空格、下划线、`@`、`^`、括号等），只去掉首尾空白；不做下划线与空格的互相转换，也不改大小写。`@tag_a` 和 `@tag a` 是两个不同的词条；
+- 新建词条时，如果与已有词条只差大小写、或只差空格/下划线，提示用户选择：作为已有词条的别名，还是确实新建；
+- 自动标注和导入来源的标签同样原样保存。例如 WD14 的标签表本身用下划线，就按下划线保存；
+- 面向具体模型的字符转换（下划线转空格、括号转义）只在编译渲染时进行（03 §7）。带 `verbatim` 特征的词条（如 `^_^`、`@tag_a`）在渲染时不做任何转换。
 
 词表约定：
 
