@@ -15,26 +15,65 @@
 | 插件 | rquickjs（QuickJS） | 见 06 |
 | Python | 不内置 | 只作为外部 HTTP 服务，由插件适配 |
 
-## 2. 代码结构
+## 2. 分层与代码结构
+
+采用**整洁架构的依赖规则**：依赖只能由外向内，领域层不依赖任何 IO。具体落地为**端口与适配器**，再加上**读写分离**。只取依赖规则，不搬整洁架构的样板：不给每个类型都配接口，不在各层之间重复映射同一份数据，也不写 interactor + presenter 这套固定结构。
+
+### 2.1 分层
+
+| 层 | crate | 职责 | 可以依赖 |
+| --- | --- | --- | --- |
+| 领域 | `descrit-domain` | 实体与值对象、不变量、审核状态机、编译的纯步骤（删除集、渲染、检查）、派生的仿射变换与继承算法 | 只依赖 std 和 serde、thiserror 这类基础库；不做 IO，不用 async |
+| 应用 | `descrit-app` | 用例（提交基准、合入提议、抽检、派生、构建与编译、导入……）和**端口**（trait） | domain |
+| 读侧 | `descrit-query` | 只读查询：资源库筛选、全文检索、计数与统计、各种列表；直接查 SQLite，返回视图数据 | domain（只用其中的类型） |
+| 适配器 | `descrit-store` | SQLite 仓储（实现存储端口）、schema 初始化、CAS、缩略图 | app、domain |
+| | `descrit-ml` | ort 推理：WD14、嵌入（实现标注端口、嵌入端口） | app、domain |
+| | `descrit-llm` | LLM HTTP 客户端（实现文本端口、视觉端口） | app、domain |
+| | `descrit-plugins` | QuickJS 宿主：把插件包装成导入、标注、规则、导出端口 | app、domain |
+| | `descrit-jobs` | 持久任务队列与调度器（实现任务端口，执行时调用用例） | app、domain |
+| 传输 | `descrit-api` | axum：HTTP / WebSocket 路由、鉴权、请求与响应结构 | app、query |
+| 组合根 | `descrit-runtime` | 读取配置，创建适配器，装配用例；被两个宿主共用 | 以上全部 |
+| 宿主 | `descrit-server` | 二进制：runtime + api，监听配置的地址 | runtime、api |
+| | `descrit-desktop` | Tauri 壳：在进程内启动 runtime + api（随机端口 + token） | runtime、api |
 
 ```text
-descrit/
-  crates/
-    descrit-domain    领域类型、规范化、校验、坐标与仿射变换（纯逻辑，不做 IO）
-    descrit-store     SQLite 仓储与 schema 初始化、CAS、缩略图缓存
-    descrit-compile   编译管线：确定性步骤、NL 删除调用、检查
-    descrit-jobs      持久任务队列、调度、资源类
-    descrit-ml        ort 推理：WD14、嵌入；模型注册表
-    descrit-llm       LLM 协议客户端与提供方指纹
-    descrit-plugins   QuickJS 宿主、权限、插件包管理
-    descrit-core      组装以上模块，对外提供应用服务 API
-    descrit-server    axum：HTTP + WebSocket
-    descrit-desktop   Tauri 壳：进程内加载核心，监听本地端口
-  web/               前端
-  plugins-sdk/       插件 TypeScript 类型定义与示例
+descrit-server / descrit-desktop
+        │
+        ├──▶ descrit-runtime ──▶ store · ml · llm · plugins · jobs ──┐
+        │                                                         ▼
+        └──▶ descrit-api ──────────────────────▶ descrit-app ──▶ descrit-domain
+                    └──────────▶ descrit-query ────────────────────┘
 ```
 
-依赖方向：`domain` ← `store` / `compile` / `ml` / `llm` / `plugins` ← `jobs` ← `core` ← `server` / `desktop`。`domain` 不依赖任何 IO crate。
+其它目录：`web/` 是前端，`plugins-sdk/` 是插件的 TypeScript 类型定义与示例。
+
+### 2.2 规则
+
+1. **依赖只能向内**：由 Cargo 的依赖图在编译期强制执行。适配器之间互不依赖，只有组合根知道具体用的是哪个适配器；
+2. **写走用例，读走查询**：所有写操作都经过 `descrit-app` 的用例；界面上的读操作（网格、筛选、统计、全文检索）由 `descrit-query` 直接查 SQLite，只读，不构造领域对象。复杂筛选不硬塞进仓储接口；
+3. **端口按能力切分，让不变量在类型层面成立**：
+   - 标注提供方（包括插件）只拿得到 `ProposalSink`，没有写基准的能力（I1、I6）；
+   - 写基准只有 `BaselineCommitter` 一个入口，由审核相关的用例使用；
+   - 编译中的非确定步骤（NL 删除、翻译）通过 `LlmText` 端口调用，结果经缓存端口持久化（I4）；
+4. **时间与 ID 也是端口**（`Clock`、`IdGen`）：测试和编译重放可以得到确定的结果；
+5. **事务**：用例通过存储端口的事务句柄完成一次写入，一个用例对应一个事务；不引入通用仓储或工作单元框架；
+6. **不做的样板**：领域类型可以直接序列化；只有 HTTP 的数据形状确实和领域类型不同时，才在 `descrit-api` 里写单独的结构。
+
+### 2.3 主要端口
+
+| 类别 | 端口 |
+| --- | --- |
+| 存储 | 资源、基准（含 `BaselineCommitter`）、提议（`ProposalSink`）、词表与实体、集合与快照、数据集与构建、产物缓存、事务句柄 |
+| 内容 | `Cas`（读写原始字节）、`Thumbnailer` |
+| 外部能力 | `Annotator`、`Importer`、`Exporter`、`RuleEngine`、`LlmText`、`Embedder` |
+| 运行 | `JobQueue`、`EventBus`（推送前端）、`Clock`、`IdGen` |
+
+### 2.4 测试分层
+
+- domain：纯单元测试，包括状态机、删除集、检查、仿射变换；
+- app：用端口的内存实现测试用例；
+- 适配器与 query：用真实的 SQLite 内存库测试；
+- api：少量端到端测试，覆盖主要流程。
 
 ## 3. 进程模型
 
@@ -44,7 +83,7 @@ descrit/
 └──────────────┬───────────────────────────────────┘
                │ HTTP + WebSocket；缩略图与原图走 HTTP（支持 Range）
 ┌──────────────▼───────────────────────────────────┐
-│ descrit-core（桌面：Tauri 进程内；服务器：独立进程）  │
+│ runtime + api（桌面：Tauri 进程内；服务器：独立进程）│
 │  应用服务 · SQLite · CAS · 任务调度 · 编译 · ort      │
 │  QuickJS 插件宿主（每个插件独立运行时）               │
 └───────┬───────────────────────────┬──────────────┘

@@ -46,7 +46,7 @@ CREATE TABLE derivations (
                    ('convert','resize','flip_h','flip_v','rotate','crop','pad','content_edit')),
   params_json      TEXT NOT NULL,         -- 以父图 abs_centralized 坐标表达，例如 crop 的框
   transform        TEXT,                  -- JSON 3×3 仿射矩阵（父坐标 → 子坐标）；content_edit 为 NULL
-  tool             TEXT NOT NULL,         -- 'descrit-core@0.3.1' / 外部工具名与版本
+  tool             TEXT NOT NULL,         -- 'descrit@0.3.1' / 外部工具名与版本
   recipe_hash      TEXT NOT NULL UNIQUE,  -- sha256(parent_id, op, 规范化 params, tool)
   slot             TEXT,                  -- 用途槽位，如 'face_crop'
   parent_revision  INTEGER,               -- 派生时父基准的修订
