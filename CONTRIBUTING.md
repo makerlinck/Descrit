@@ -58,7 +58,7 @@ npm run build
 - `main` 只由负责人合并，合并前必须通过评审；
 - 开发分支命名为 `feat/<里程碑>-<范围>`，例如 `feat/m1-backend`；
 - 提交信息使用 Conventional Commits，描述用中文，例如 `feat(store): 资源与来源仓储`；
-- **main 保持线性历史**：开发分支评审通过后，由负责人变基到 main 并压缩为若干逻辑提交，再快进合入，不产生合并提交；
+- **main 保持线性历史**：开发分支评审通过后，由负责人变基到 main，按单元（模块）压缩为若干提交，再快进合入，不产生合并提交；
 - 开发分支同步 main 时用变基（rebase），不用 merge；
 - 不对 `main` 做 force push。
 
