@@ -105,7 +105,7 @@ descrit-server / descrit-desktop
 <data>/
   descrit.sqlite (+ -wal, -shm)
   cas/ab/cd/<sha256>              原始字节，只读
-  cache/thumbs/<sha256>_<size>.webp
+  cache/thumbs/<sha256>_<size>.jpg
   exports/<export_id>/
   models/<model_id>/manifest.json, model.onnx, tags.csv
   plugins/<plugin_id>@<version>/manifest.json, main.js

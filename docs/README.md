@@ -87,6 +87,7 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 | [06-plugins.md](06-plugins.md) | JS 插件运行时、权限、扩展点接口 |
 | [07-ui-workflows.md](07-ui-workflows.md) | 主要界面与工作流（视觉设计输入） |
 | [08-roadmap.md](08-roadmap.md) | 里程碑、tagger-hub 导入脚本、指标、已决问题 |
+| [plans/](plans/) | 各里程碑的实施计划与实现记录 |
 
 ## 6. 沿用 tagger-hub 的决策
 

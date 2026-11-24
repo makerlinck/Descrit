@@ -1,0 +1,69 @@
+# 开发约定
+
+## 工具链
+
+| 工具 | 版本 | 说明 |
+| --- | --- | --- |
+| Rust | 1.100.0 | 由 `rust-toolchain.toml` 固定，组件 rustfmt、clippy |
+| Node.js | 24 LTS | npm 管理依赖，`package-lock.json` 入库 |
+| C 工具链 | build-essential、pkg-config | rusqlite 打包编译 SQLite 需要 |
+
+## 目录
+
+```text
+Cargo.toml            Cargo workspace（版本号唯一来源：[workspace.package] version）
+rust-toolchain.toml
+crates/               Rust crates，分层与依赖规则见 docs/05-architecture.md §2
+web/                  前端（React + TypeScript + Vite）
+contracts/            前后端契约，规则见 contracts/README.md
+docs/                 设计文档；docs/plans/ 为各里程碑的实施计划
+design/               品牌与视觉稿
+```
+
+## 检查命令
+
+两边都必须在提交前通过：
+
+```bash
+# 后端
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 前端（在 web/ 下）
+npm ci
+npm run gen:api      # 由契约生成类型；生成结果与入库文件不一致视为失败
+npm run check        # biome 检查 + tsc --noEmit
+npm test             # vitest
+npm run build
+```
+
+## 规则
+
+1. **契约先行**：接口以 `contracts/openapi.yaml` 为准；开发分支不改契约，问题报告给负责人；
+2. **依赖规则**：Rust crate 的依赖只能向内，写走用例、读走查询（docs/05 §2.2）；
+3. **1.0 前不写兼容适配**：不写迁移脚本、不读取旧格式、不保留旧接口（docs/README.md §7）。数据库 schema 只有一份当前版本，开发中改了 schema 就删库重建；
+4. **界面不放教学性提示**：界面只显示数据、状态、标签和操作（docs/07 §1）；
+5. **界面文案集中管理**：前端所有用户可见文字放在 `web/src/i18n/` 中，组件里不写字面量文案；
+6. **错误处理**：库 crate 用 `thiserror` 定义错误；`anyhow` 只用于二进制入口和测试；
+7. **日志**：后端统一用 `tracing`；不记录 token、cookie 与凭据；
+8. **依赖**：引入计划中没有列出的大型依赖（框架级、原生库绑定）前，先在提交说明中写明理由；
+9. **测试**：
+   - domain 写纯单元测试；app 用端口的内存实现测试；store 与 query 用 SQLite 内存库测试；
+   - api 的集成测试用契约 schema 校验响应；
+   - 前端的组件测试使用 MSW，mock 数据必须符合契约。
+
+## Git 流程
+
+- `main` 只由负责人合并，合并前必须通过评审；
+- 开发分支命名为 `feat/<里程碑>-<范围>`，例如 `feat/m1-backend`；
+- 提交信息使用 Conventional Commits，描述用中文，例如 `feat(store): 资源与来源仓储`；
+- 合并使用 `--no-ff`，保留分支历史；
+- 不对 `main` 做 force push。
+
+## 完成标准（每个开发分支）
+
+- 计划中列出的验收项全部满足；
+- 上面的检查命令全部通过；
+- 与契约一致：后端有契约校验测试，前端类型由契约生成；
+- `docs/plans/` 中对应计划的「实现记录」写明偏差与未完成项。

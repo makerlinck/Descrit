@@ -1,0 +1,1278 @@
+openapi: 3.1.0
+info:
+  title: Descrit API
+  version: 0.1.0
+  description: |
+    Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）。
+
+    - 1.0 之前不保证兼容：前后端同仓、同版本发布，契约随时可以不兼容地修改；
+    - 契约的修改只在 main 分支上进行，规则见 contracts/README.md；
+    - 所有时间为 RFC 3339 UTC（以 Z 结尾）；
+    - asset_id 为原始字节的 SHA-256 小写十六进制；其它 ID 为 ULID；
+    - 错误一律返回 Error 结构，HTTP 状态码见各接口。
+
+servers:
+  - url: http://127.0.0.1:8080
+
+security:
+  - session: []
+  - bearer: []
+
+tags:
+  - name: system
+  - name: assets
+  - name: collections
+  - name: imports
+  - name: jobs
+  - name: media
+  - name: events
+
+paths:
+  /api/health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: 健康检查（无需鉴权）
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /api/session:
+    post:
+      tags: [system]
+      operationId: createSession
+      summary: 用访问 token 换取会话 cookie
+      description: |
+        成功时设置 HttpOnly、SameSite=Strict 的 `descrit_session` cookie。
+        前端启动时如果 URL 片段中有 `#token=...`，用它调用本接口，然后从地址栏移除片段。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SessionCreate" }
+      responses:
+        "204":
+          description: 会话已建立
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [system]
+      operationId: deleteSession
+      summary: 注销当前会话
+      responses:
+        "204": { description: 已注销 }
+
+  /api/meta:
+    get:
+      tags: [system]
+      operationId: getMeta
+      summary: 应用信息（Logo 菜单「关于」与库位置）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Meta" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/library/stats:
+    get:
+      tags: [assets]
+      operationId: getLibraryStats
+      summary: 资源库计数（侧栏快捷筛选）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LibraryStats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/assets/query:
+    post:
+      tags: [assets]
+      operationId: queryAssets
+      summary: 按筛选条件分页查询资源
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AssetQuery" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssetPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/assets/{asset_id}:
+    parameters:
+      - $ref: "#/components/parameters/AssetIdPath"
+    get:
+      tags: [assets]
+      operationId: getAsset
+      summary: 资源详情
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssetDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [assets]
+      operationId: patchAsset
+      summary: 修改资源的管理字段
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AssetPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssetDetail" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/assets/trash:
+    post:
+      tags: [assets]
+      operationId: trashAssets
+      summary: 移入回收站
+      description: 只作用于选择中 status=active 的资源；返回实际移动的数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/assets/restore:
+    post:
+      tags: [assets]
+      operationId: restoreAssets
+      summary: 从回收站恢复
+      description: 只作用于选择中 status=trashed 的资源；返回实际恢复的数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/trash/empty:
+    post:
+      tags: [assets]
+      operationId: emptyTrash
+      summary: 清空回收站（以任务执行）
+      description: 删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。
+      responses:
+        "202":
+          description: 已创建任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/collections:
+    get:
+      tags: [collections]
+      operationId: listCollections
+      summary: 全部集合（扁平列表，前端按 parent_id 组装成树）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CollectionList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [collections]
+      operationId: createCollection
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CollectionCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Collection" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/collections/{collection_id}:
+    parameters:
+      - $ref: "#/components/parameters/CollectionIdPath"
+    patch:
+      tags: [collections]
+      operationId: patchCollection
+      description: |
+        parent_id 显式为 null 表示移到根级；不提供表示不修改。
+        不允许把集合移到自己或自己的后代之下（409 conflict）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CollectionPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Collection" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [collections]
+      operationId: deleteCollection
+      description: 删除集合及其全部子集合；资源本身不受影响。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/collections/{collection_id}/members/add:
+    parameters:
+      - $ref: "#/components/parameters/CollectionIdPath"
+    post:
+      tags: [collections]
+      operationId: addCollectionMembers
+      description: 只对 kind=manual 的集合有效（smart 返回 409）；返回新加入的数量（已在集合中的不计）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/collections/{collection_id}/members/remove:
+    parameters:
+      - $ref: "#/components/parameters/CollectionIdPath"
+    post:
+      tags: [collections]
+      operationId: removeCollectionMembers
+      description: 只对 kind=manual 的集合有效（smart 返回 409）；返回实际移除的数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/imports/roots:
+    get:
+      tags: [imports]
+      operationId: listImportRoots
+      summary: 服务器端允许导入的根目录
+      description: 桌面形态返回空列表并允许任意本地路径（以 Meta.mode 区分）。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImportRoots" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/imports/paths:
+    post:
+      tags: [imports]
+      operationId: importPaths
+      summary: 从服务器本地路径导入（以任务执行）
+      description: |
+        服务器形态下，每个路径都必须位于某个导入根目录之内（解析符号链接后判断），否则整个请求返回 403 path_not_allowed。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PathImportRequest" }
+      responses:
+        "202":
+          description: 已创建任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/imports/uploads:
+    post:
+      tags: [imports]
+      operationId: createUploadSession
+      summary: 开始一次浏览器上传导入
+      description: |
+        一次用户导入动作对应一个上传会话和一个任务。流程：
+        1. 创建会话，得到 session_id 与任务（状态 queued）；
+        2. 分批调用 files 接口上传（每批不超过 Meta.limits.max_upload_batch_bytes）；
+        3. 调用 finish，任务开始处理。
+        会话 1 小时内没有 finish 则自动取消，任务状态变为 cancelled。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadSessionCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/imports/uploads/{session_id}/files:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    post:
+      tags: [imports]
+      operationId: uploadFiles
+      summary: 上传一批文件
+      description: |
+        multipart/form-data，由若干个名为 `file` 的部分组成。
+        每个部分的 filename 作为原始文件名；文件夹上传时为相对路径（如 `rain/0412.png`）。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: array
+                  items: { type: string, format: binary }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadBatchResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+
+  /api/imports/uploads/{session_id}/finish:
+    parameters:
+      - $ref: "#/components/parameters/SessionIdPath"
+    post:
+      tags: [imports]
+      operationId: finishUploadSession
+      summary: 结束上传，开始处理
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/jobs:
+    get:
+      tags: [jobs]
+      operationId: listJobs
+      summary: 任务列表（任务队列浮层与任务中心）
+      description: 按 created_at 倒序；默认返回全部状态。
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 可重复，如 `?status=queued&status=running`
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/JobStatus" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/jobs/finished:
+    delete:
+      tags: [jobs]
+      operationId: clearFinishedJobs
+      summary: 清除「已处理」的任务
+      description: 删除 status 为 done 或 cancelled、且没有失败项的任务记录；返回删除数量。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/jobs/{job_id}:
+    parameters:
+      - $ref: "#/components/parameters/JobIdPath"
+    get:
+      tags: [jobs]
+      operationId: getJob
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/jobs/{job_id}/items:
+    parameters:
+      - $ref: "#/components/parameters/JobIdPath"
+    get:
+      tags: [jobs]
+      operationId: listJobItems
+      summary: 任务逐项状态
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/JobItemStatus" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobItemPage" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/jobs/{job_id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/JobIdPath"
+    post:
+      tags: [jobs]
+      operationId: cancelJob
+      description: |
+        queued 的任务立即变为 cancelled；running 的任务在当前项处理完后变为 cancelled。
+        已结束的任务返回 409。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/jobs/{job_id}/retry:
+    parameters:
+      - $ref: "#/components/parameters/JobIdPath"
+    post:
+      tags: [jobs]
+      operationId: retryJob
+      summary: 重试失败项
+      description: 把失败项重新置为 pending，任务回到 queued；没有失败项时返回 409。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/events:
+    get:
+      tags: [events]
+      operationId: subscribeEvents
+      summary: 实时事件（WebSocket）
+      description: |
+        升级为 WebSocket 后，服务端推送 JSON 文本消息，每条消息符合 Event 结构。
+        客户端不发送业务消息。断线后客户端应重连，并重新拉取当前可见数据。
+        鉴权使用会话 cookie。
+      responses:
+        "101": { description: 切换为 WebSocket }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /media/thumbs/{asset_id}:
+    parameters:
+      - $ref: "#/components/parameters/AssetIdPath"
+    get:
+      tags: [media]
+      operationId: getThumbnail
+      summary: 缩略图（JPEG）
+      description: |
+        长边为 size 像素，按 EXIF 方向校正，透明区域铺中性灰底。
+        内容按 asset_id 与 size 寻址，响应带 `Cache-Control: public, max-age=31536000, immutable` 与 ETag。
+      parameters:
+        - name: size
+          in: query
+          required: false
+          schema: { type: integer, enum: [256, 512], default: 256 }
+      responses:
+        "200":
+          description: OK
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "304": { description: 未修改 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /media/originals/{asset_id}:
+    parameters:
+      - $ref: "#/components/parameters/AssetIdPath"
+    get:
+      tags: [media]
+      operationId: getOriginal
+      summary: 原始文件（原样字节，支持 Range）
+      responses:
+        "200":
+          description: OK
+          content:
+            "*/*":
+              schema: { type: string, format: binary }
+        "206": { description: 部分内容 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: descrit_session
+    bearer:
+      type: http
+      scheme: bearer
+      description: 访问 token，供脚本使用
+
+  parameters:
+    AssetIdPath:
+      name: asset_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/AssetId" }
+    CollectionIdPath:
+      name: collection_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    JobIdPath:
+      name: job_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    SessionIdPath:
+      name: session_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+
+  responses:
+    InvalidRequest:
+      description: 请求格式或参数错误（invalid_request）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: 未登录或 token 无效（unauthorized）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: 不允许的操作或路径（forbidden / path_not_allowed）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: 对象不存在（not_found）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: 与当前状态冲突（conflict）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: 请求体过大（payload_too_large）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    # ---------- 基础类型 ----------
+    AssetId:
+      type: string
+      pattern: "^[0-9a-f]{64}$"
+      description: 原始字节的 SHA-256，小写十六进制
+    Ulid:
+      type: string
+      pattern: "^[0-9A-HJKMNP-TV-Z]{26}$"
+    Timestamp:
+      type: string
+      format: date-time
+      description: RFC 3339 UTC，以 Z 结尾
+
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code: { $ref: "#/components/schemas/ErrorCode" }
+            message:
+              type: string
+              description: 面向开发者的英文说明；界面文案由前端按 code 生成
+            details:
+              type: object
+              additionalProperties: true
+    ErrorCode:
+      type: string
+      enum:
+        - unauthorized
+        - forbidden
+        - path_not_allowed
+        - not_found
+        - invalid_request
+        - conflict
+        - payload_too_large
+        - unsupported_media
+        - internal
+
+    # ---------- 系统 ----------
+    Health:
+      type: object
+      required: [status, version]
+      additionalProperties: false
+      properties:
+        status: { type: string, const: ok }
+        version: { type: string, description: 应用版本，如 0.1.0 }
+    SessionCreate:
+      type: object
+      required: [token]
+      additionalProperties: false
+      properties:
+        token: { type: string, minLength: 1 }
+    Meta:
+      type: object
+      required: [version, mode, library_path, limits]
+      additionalProperties: false
+      properties:
+        version: { type: string }
+        mode:
+          type: string
+          enum: [server, desktop]
+        library_path: { type: string, description: 数据目录的绝对路径 }
+        limits:
+          type: object
+          required: [max_upload_batch_bytes, max_selection_ids]
+          additionalProperties: false
+          properties:
+            max_upload_batch_bytes: { type: integer, minimum: 1 }
+            max_selection_ids: { type: integer, minimum: 1 }
+
+    # ---------- 资源 ----------
+    ReviewState:
+      type: string
+      enum: [empty, draft, derived, sampled, verified]
+      description: M1 尚无基准，所有资源均为 empty
+    AssetStatus:
+      type: string
+      enum: [active, trashed]
+    AssetOrigin:
+      type: string
+      enum: [imported, derived]
+    AssetSummary:
+      type: object
+      required:
+        - asset_id
+        - kind
+        - mime
+        - width
+        - height
+        - byte_size
+        - title
+        - origin
+        - status
+        - imported_at
+        - review_state
+        - revision
+        - issue_count
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        kind: { type: string, const: image }
+        mime: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        width: { type: integer, minimum: 1, description: EXIF 方向校正后 }
+        height: { type: integer, minimum: 1, description: EXIF 方向校正后 }
+        byte_size: { type: integer, minimum: 1 }
+        title: { type: string, description: 默认取首个来源的文件名（不含扩展名） }
+        origin: { $ref: "#/components/schemas/AssetOrigin" }
+        status: { $ref: "#/components/schemas/AssetStatus" }
+        imported_at: { $ref: "#/components/schemas/Timestamp" }
+        trashed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        review_state: { $ref: "#/components/schemas/ReviewState" }
+        revision: { type: integer, minimum: 0, description: M1 恒为 0 }
+        issue_count: { type: integer, minimum: 0, description: M1 恒为 0 }
+    AssetDetail:
+      allOf:
+        - { $ref: "#/components/schemas/AssetSummary" }
+        - type: object
+          required: [sources, collections]
+          properties:
+            sources:
+              type: array
+              items: { $ref: "#/components/schemas/Source" }
+            collections:
+              type: array
+              description: 该资源所在的手动集合
+              items: { $ref: "#/components/schemas/CollectionRef" }
+    Source:
+      type: object
+      required: [source_id, importer, original_name, fetched_at]
+      additionalProperties: false
+      properties:
+        source_id: { $ref: "#/components/schemas/Ulid" }
+        importer:
+          type: string
+          description: "'builtin:local' / 'builtin:upload' / 'plugin:<id>@<ver>'"
+        original_name: { type: string, description: 导入时的文件名或相对路径 }
+        original_path:
+          type: [string, "null"]
+          description: 服务器本地导入时的绝对路径；上传导入为 null
+        site: { type: [string, "null"] }
+        url: { type: [string, "null"] }
+        author: { type: [string, "null"] }
+        fetched_at: { $ref: "#/components/schemas/Timestamp" }
+    AssetPatch:
+      type: object
+      required: [title]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+
+    AssetFilter:
+      type: object
+      additionalProperties: false
+      description: 所有条件取交集；未提供的条件不限制。
+      properties:
+        status:
+          $ref: "#/components/schemas/AssetStatus"
+          description: 默认 active
+        collection_id:
+          $ref: "#/components/schemas/Ulid"
+          description: 手动集合取成员；智能集合取其筛选条件与本筛选的交集
+        text:
+          type: string
+          maxLength: 200
+          description: 对 title 与来源 original_name 做不区分大小写的包含匹配
+        origin: { $ref: "#/components/schemas/AssetOrigin" }
+        mime:
+          type: array
+          items: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        review_states:
+          type: array
+          items: { $ref: "#/components/schemas/ReviewState" }
+        imported_after: { $ref: "#/components/schemas/Timestamp" }
+        imported_before: { $ref: "#/components/schemas/Timestamp" }
+        min_width: { type: integer, minimum: 1 }
+        min_height: { type: integer, minimum: 1 }
+    AssetSort:
+      type: string
+      enum: [imported_desc, imported_asc, title_asc, title_desc, size_desc, size_asc, pixels_desc, pixels_asc]
+    AssetQuery:
+      type: object
+      required: [filter]
+      additionalProperties: false
+      properties:
+        filter: { $ref: "#/components/schemas/AssetFilter" }
+        sort:
+          $ref: "#/components/schemas/AssetSort"
+          description: 默认 imported_desc；同值时按 asset_id 升序保证稳定
+        cursor:
+          type: [string, "null"]
+          description: 不透明游标，来自上一页的 next_cursor
+        limit: { type: integer, minimum: 1, maximum: 500, default: 200 }
+    AssetPage:
+      type: object
+      required: [items, next_cursor, total]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AssetSummary" }
+        next_cursor: { type: [string, "null"] }
+        total: { type: integer, minimum: 0, description: 满足筛选条件的总数 }
+
+    Selection:
+      description: 批量操作的对象。filter 形式用于「全选当前筛选结果」，可以排除个别资源。
+      oneOf:
+        - { $ref: "#/components/schemas/SelectionIds" }
+        - { $ref: "#/components/schemas/SelectionFilter" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          ids: "#/components/schemas/SelectionIds"
+          filter: "#/components/schemas/SelectionFilter"
+    SelectionIds:
+      type: object
+      required: [kind, ids]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: ids }
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/AssetId" }
+    SelectionFilter:
+      type: object
+      required: [kind, filter]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: filter }
+        filter: { $ref: "#/components/schemas/AssetFilter" }
+        except:
+          type: array
+          maxItems: 10000
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/AssetId" }
+    SelectionRequest:
+      type: object
+      required: [selection]
+      additionalProperties: false
+      properties:
+        selection: { $ref: "#/components/schemas/Selection" }
+    CountResult:
+      type: object
+      required: [count]
+      additionalProperties: false
+      properties:
+        count: { type: integer, minimum: 0 }
+
+    LibraryStats:
+      type: object
+      required: [active, trashed, by_review_state, with_issues, with_pending_proposals]
+      additionalProperties: false
+      properties:
+        active: { type: integer, minimum: 0 }
+        trashed: { type: integer, minimum: 0 }
+        by_review_state:
+          type: object
+          required: [empty, draft, derived, sampled, verified]
+          additionalProperties: false
+          description: 只统计 active 资源
+          properties:
+            empty: { type: integer, minimum: 0 }
+            draft: { type: integer, minimum: 0 }
+            derived: { type: integer, minimum: 0 }
+            sampled: { type: integer, minimum: 0 }
+            verified: { type: integer, minimum: 0 }
+        with_issues: { type: integer, minimum: 0 }
+        with_pending_proposals: { type: integer, minimum: 0 }
+
+    # ---------- 集合 ----------
+    CollectionKind:
+      type: string
+      enum: [manual, smart]
+    Collection:
+      type: object
+      required: [collection_id, name, kind, parent_id, filter, asset_count, created_at]
+      additionalProperties: false
+      properties:
+        collection_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        kind: { $ref: "#/components/schemas/CollectionKind" }
+        parent_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        filter:
+          description: smart 为保存的筛选条件；manual 为 null
+          oneOf:
+            - { $ref: "#/components/schemas/AssetFilter" }
+            - { type: "null" }
+        asset_count: { type: integer, minimum: 0, description: 当前 active 资源数 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+    CollectionRef:
+      type: object
+      required: [collection_id, name]
+      additionalProperties: false
+      properties:
+        collection_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+    CollectionList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Collection" }
+    CollectionCreate:
+      type: object
+      required: [name, kind]
+      additionalProperties: false
+      description: kind=smart 时必须提供 filter；kind=manual 时不得提供 filter。
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        kind: { $ref: "#/components/schemas/CollectionKind" }
+        parent_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        filter: { $ref: "#/components/schemas/AssetFilter" }
+    CollectionPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        parent_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        filter:
+          $ref: "#/components/schemas/AssetFilter"
+          description: 只对 smart 集合有效，manual 集合提供时返回 400
+
+    # ---------- 导入 ----------
+    ImportRoots:
+      type: object
+      required: [roots]
+      additionalProperties: false
+      properties:
+        roots:
+          type: array
+          items:
+            type: object
+            required: [path, label]
+            additionalProperties: false
+            properties:
+              path: { type: string }
+              label: { type: string }
+    PathImportRequest:
+      type: object
+      required: [paths]
+      additionalProperties: false
+      properties:
+        paths:
+          type: array
+          minItems: 1
+          items: { type: string, minLength: 1 }
+        recursive: { type: boolean, default: true }
+        collection_id:
+          description: 导入后加入的手动集合
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+    UploadSessionCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        collection_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        expected_files:
+          type: [integer, "null"]
+          minimum: 1
+          description: 预计文件数，用于在上传期间显示任务总数
+    UploadSession:
+      type: object
+      required: [session_id, job]
+      additionalProperties: false
+      properties:
+        session_id: { $ref: "#/components/schemas/Ulid" }
+        job: { $ref: "#/components/schemas/Job" }
+    UploadBatchResult:
+      type: object
+      required: [received]
+      additionalProperties: false
+      properties:
+        received: { type: integer, minimum: 0 }
+
+    # ---------- 任务 ----------
+    JobKind:
+      type: string
+      enum: [import, trash_purge]
+    JobStatus:
+      type: string
+      enum: [queued, running, done, failed, cancelled]
+      description: |
+        done 表示处理结束，可能含失败项（progress.failed > 0，界面归入「失败」组）；
+        failed 表示任务整体失败（例如路径不可读），见 error。
+    ResourceClass:
+      type: string
+      enum: [cpu, gpu, net, llm]
+    JobItemStatus:
+      type: string
+      enum: [pending, done, failed, skipped]
+    JobProgress:
+      type: object
+      required: [done, failed, skipped, total]
+      additionalProperties: false
+      properties:
+        done: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0 }
+        total: { type: [integer, "null"], minimum: 0, description: 未知时为 null（例如目录仍在扫描） }
+    JobError:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string }
+    ImportResult:
+      type: object
+      required: [kind, added, duplicates, failed]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: import }
+        added: { type: integer, minimum: 0, description: 新增资源数 }
+        duplicates: { type: integer, minimum: 0, description: 内容已存在、只合并了来源的数量 }
+        failed: { type: integer, minimum: 0 }
+    TrashPurgeResult:
+      type: object
+      required: [kind, purged]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: trash_purge }
+        purged: { type: integer, minimum: 0 }
+    JobResult:
+      oneOf:
+        - { $ref: "#/components/schemas/ImportResult" }
+        - { $ref: "#/components/schemas/TrashPurgeResult" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          import: "#/components/schemas/ImportResult"
+          trash_purge: "#/components/schemas/TrashPurgeResult"
+    Job:
+      type: object
+      required:
+        - job_id
+        - kind
+        - subject
+        - status
+        - resource_class
+        - progress
+        - queue_position
+        - eta_seconds
+        - error
+        - first_item_error
+        - result
+        - created_at
+        - started_at
+        - finished_at
+      additionalProperties: false
+      properties:
+        job_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { $ref: "#/components/schemas/JobKind" }
+        subject:
+          type: [string, "null"]
+          description: 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名
+        status: { $ref: "#/components/schemas/JobStatus" }
+        resource_class: { $ref: "#/components/schemas/ResourceClass" }
+        progress: { $ref: "#/components/schemas/JobProgress" }
+        queue_position:
+          type: [integer, "null"]
+          minimum: 1
+          description: 仅 queued 时有值，1 表示下一个执行
+        eta_seconds:
+          type: [number, "null"]
+          minimum: 0
+          description: 仅 running 且可估计时有值
+        error:
+          description: status=failed 时的整体错误
+          oneOf:
+            - { $ref: "#/components/schemas/JobError" }
+            - { type: "null" }
+        first_item_error:
+          description: 有失败项时，第一条失败项的错误，用于浮层摘要
+          oneOf:
+            - { $ref: "#/components/schemas/JobError" }
+            - { type: "null" }
+        result:
+          description: 结束后的结构化结果；界面文案由前端生成
+          oneOf:
+            - { $ref: "#/components/schemas/JobResult" }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        started_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        finished_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+    JobPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Job" }
+        next_cursor: { type: [string, "null"] }
+    JobItem:
+      type: object
+      required: [item_key, label, status, error, asset_id]
+      additionalProperties: false
+      properties:
+        item_key: { type: string }
+        label: { type: string, description: 如文件的相对路径 }
+        status: { $ref: "#/components/schemas/JobItemStatus" }
+        error:
+          oneOf:
+            - { $ref: "#/components/schemas/JobError" }
+            - { type: "null" }
+        asset_id:
+          description: 导入成功后对应的资源
+          oneOf:
+            - { $ref: "#/components/schemas/AssetId" }
+            - { type: "null" }
+    JobItemPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/JobItem" }
+        next_cursor: { type: [string, "null"] }
+
+    # ---------- 事件 ----------
+    Event:
+      oneOf:
+        - { $ref: "#/components/schemas/JobUpdatedEvent" }
+        - { $ref: "#/components/schemas/AssetsChangedEvent" }
+        - { $ref: "#/components/schemas/CollectionsChangedEvent" }
+        - { $ref: "#/components/schemas/LibraryChangedEvent" }
+      discriminator:
+        propertyName: type
+        mapping:
+          job.updated: "#/components/schemas/JobUpdatedEvent"
+          assets.changed: "#/components/schemas/AssetsChangedEvent"
+          collections.changed: "#/components/schemas/CollectionsChangedEvent"
+          library.changed: "#/components/schemas/LibraryChangedEvent"
+    JobUpdatedEvent:
+      type: object
+      required: [type, job]
+      additionalProperties: false
+      description: 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。
+      properties:
+        type: { type: string, const: job.updated }
+        job: { $ref: "#/components/schemas/Job" }
+    AssetsChangedEvent:
+      type: object
+      required: [type, asset_ids]
+      additionalProperties: false
+      description: 资源被新增、修改、移入或移出回收站。asset_ids 为空数组表示数量过多，客户端应整体刷新。
+      properties:
+        type: { type: string, const: assets.changed }
+        asset_ids:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/AssetId" }
+    CollectionsChangedEvent:
+      type: object
+      required: [type]
+      additionalProperties: false
+      description: 集合本身或成员发生变化，客户端重新拉取集合列表
+      properties:
+        type: { type: string, const: collections.changed }
+    LibraryChangedEvent:
+      type: object
+      required: [type]
+      additionalProperties: false
+      description: 资源库计数可能变化，客户端重新拉取 /api/library/stats
+      properties:
+        type: { type: string, const: library.changed }

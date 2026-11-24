@@ -97,7 +97,9 @@ CREATE TABLE assets (
 CREATE TABLE sources (
   source_id    TEXT PRIMARY KEY,
   asset_id     TEXT NOT NULL REFERENCES assets(asset_id),
-  importer     TEXT NOT NULL,               -- 'builtin:local' / 'plugin:<id>@<ver>'
+  importer     TEXT NOT NULL,               -- 'builtin:local' / 'builtin:upload' / 'plugin:<id>@<ver>'
+  original_name TEXT NOT NULL,              -- 导入时的文件名或相对路径
+  original_path TEXT,                       -- 服务器本地导入时的绝对路径
   site         TEXT,
   url          TEXT,                        -- 已脱敏（去掉签名参数和用户信息）
   external_id  TEXT,
@@ -277,6 +279,7 @@ CREATE TABLE collections (
   collection_id  TEXT PRIMARY KEY,
   name           TEXT NOT NULL,
   kind           TEXT NOT NULL CHECK (kind IN ('manual','smart')),
+  parent_id      TEXT REFERENCES collections(collection_id) ON DELETE CASCADE,  -- 嵌套；删除父集合时一并删除
   query_json     TEXT,                      -- smart：保存的筛选条件
   created_at     TEXT NOT NULL
 );
