@@ -27,3 +27,6 @@ node_modules/
 Thumbs.db
 .idea/
 .vscode/
+
+# Claude Code 的子代理 worktree
+/.claude/worktrees/
