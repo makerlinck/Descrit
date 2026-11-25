@@ -1,0 +1,694 @@
+//! 集成测试公共部分：启动真实服务（随机端口、临时数据目录）、按契约校验响应、生成样例图片。
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use descrit_runtime::SchedulerConfig;
+use descrit_server::{RunningServer, Settings, start};
+use image::{ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+pub const TOKEN: &str = "test-token-0123456789abcdef0123456789";
+
+// ---------- 契约 ----------
+
+/// 契约文档（YAML 转为 JSON）与按 schema 缓存的校验器。
+pub struct Contract {
+    doc: Value,
+    validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
+}
+
+pub fn contract() -> &'static Contract {
+    static CONTRACT: OnceLock<Contract> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/openapi.yaml");
+        let text = std::fs::read_to_string(&path).expect("read contracts/openapi.yaml");
+        let doc: Value = serde_yaml_ng::from_str(&text).expect("parse openapi.yaml");
+        Contract {
+            doc,
+            validators: Mutex::new(HashMap::new()),
+        }
+    })
+}
+
+/// 契约文档（JSON 形式）。
+pub fn contract_doc() -> &'static Value {
+    &contract().doc
+}
+
+impl Contract {
+    /// 以契约中的某个 schema 为根，components 一并带上，使 `#/components/...` 引用可以解析。
+    fn validator(&self, key: &str, schema: &Value) -> Arc<jsonschema::Validator> {
+        let mut cache = self.validators.lock().unwrap();
+        if let Some(v) = cache.get(key) {
+            return v.clone();
+        }
+        let mut root = schema.clone();
+        let obj = root.as_object_mut().expect("schema object");
+        obj.insert(
+            "$schema".into(),
+            json!("https://json-schema.org/draft/2020-12/schema"),
+        );
+        obj.insert("components".into(), self.doc["components"].clone());
+        let v = Arc::new(
+            jsonschema::options()
+                .with_draft(jsonschema::Draft::Draft202012)
+                .should_validate_formats(true)
+                .build(&root)
+                .unwrap_or_else(|e| panic!("build validator for {key}: {e}")),
+        );
+        cache.insert(key.to_string(), v.clone());
+        v
+    }
+
+    fn assert_valid(&self, key: &str, schema: &Value, body: &Value) {
+        let v = self.validator(key, schema);
+        let errors: Vec<String> = v
+            .iter_errors(body)
+            .map(|e| format!("{} at {}", e, e.instance_path()))
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "{key}: response does not match contract:\n{}\nbody: {body:#}",
+            errors.join("\n")
+        );
+    }
+
+    /// 按 components/schemas 中的名字校验。
+    pub fn check_schema(&self, name: &str, body: &Value) {
+        let schema = json!({ "$ref": format!("#/components/schemas/{name}") });
+        self.assert_valid(&format!("schema:{name}"), &schema, body);
+    }
+
+    /// 按接口声明校验：状态码必须在该接口的 responses 中，JSON 响应体必须符合声明的 schema。
+    pub fn check_response(
+        &self,
+        method: &Method,
+        template: &str,
+        status: StatusCode,
+        body: Option<&Value>,
+    ) {
+        let op = &self.doc["paths"][template][method.as_str().to_lowercase()];
+        assert!(
+            op.is_object(),
+            "operation {method} {template} not in contract"
+        );
+        let mut resp = op["responses"][status.as_str()].clone();
+        assert!(
+            !resp.is_null(),
+            "{method} {template}: status {status} not declared in contract"
+        );
+        record_coverage(method, template, status);
+        if let Some(r) = resp.get("$ref").and_then(Value::as_str) {
+            let name = r.rsplit('/').next().unwrap();
+            resp = self.doc["components"]["responses"][name].clone();
+        }
+        match (resp["content"]["application/json"].get("schema"), body) {
+            (Some(schema), Some(body)) => {
+                self.assert_valid(&format!("{method} {template} {status}"), schema, body);
+            }
+            (Some(_), None) => panic!("{method} {template} {status}: expected JSON body"),
+            (None, Some(body)) => {
+                panic!("{method} {template} {status}: unexpected JSON body {body}")
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// 设置 `DESCRIT_CONTRACT_COVERAGE=<文件>` 时，把校验过的「方法 路径 状态码」逐行追加到该文件，
+/// 用于核对每个接口的成功与错误响应都被覆盖（B2）。
+pub fn record_coverage(method: &Method, template: &str, status: StatusCode) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("DESCRIT_CONTRACT_COVERAGE") else {
+        return;
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    // 一次 write 写完整行：并行的测试同时追加时不会交错
+    let line = format!("{method} {template} {}\n", status.as_u16());
+    f.write_all(line.as_bytes()).unwrap();
+}
+
+// ---------- 服务 ----------
+
+pub struct TestServer {
+    pub server: Option<RunningServer>,
+    pub base: String,
+    pub data_dir: PathBuf,
+    pub import_root: PathBuf,
+    /// 导入根目录之外的目录（同一个临时目录下）
+    pub outside: PathBuf,
+    pub client: reqwest::Client,
+    settings: Settings,
+    jobs: SchedulerConfig,
+    _dir: tempfile::TempDir,
+}
+
+pub struct Options {
+    pub max_upload_batch_bytes: u64,
+    pub web_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub progress_interval: Duration,
+    /// cpu 类任务的并发上限（默认按核数）
+    pub cpu_slots: Option<usize>,
+    /// 关闭时等待任务停下的最长时间（默认同 SchedulerConfig）
+    pub shutdown_timeout: Option<Duration>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_upload_batch_bytes: 1024 * 1024,
+            web_dir: None,
+            data_dir: None,
+            progress_interval: Duration::from_millis(50),
+            cpu_slots: None,
+            shutdown_timeout: None,
+        }
+    }
+}
+
+impl TestServer {
+    pub async fn start() -> Self {
+        Self::start_with(Options::default()).await
+    }
+
+    pub async fn start_with(opts: Options) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = opts.data_dir.unwrap_or_else(|| dir.path().join("data"));
+        let import_root = dir.path().join("imports");
+        std::fs::create_dir_all(&import_root).unwrap();
+        let settings = Settings {
+            data_dir: data_dir.clone(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            token: TOKEN.into(),
+            import_roots: vec![import_root.clone()],
+            allowed_hosts: vec!["descrit.test".into()],
+            web_dir: opts.web_dir,
+            max_upload_batch_bytes: opts.max_upload_batch_bytes,
+        };
+        let defaults = SchedulerConfig::default();
+        let jobs = SchedulerConfig {
+            progress_interval: opts.progress_interval,
+            cpu_slots: opts.cpu_slots.unwrap_or(defaults.cpu_slots),
+            shutdown_timeout: opts.shutdown_timeout.unwrap_or(defaults.shutdown_timeout),
+            ..defaults
+        };
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut s = Self {
+            server: None,
+            base: String::new(),
+            data_dir,
+            // 与服务端相同的规范化方式（Windows 上不带 verbatim 前缀）
+            import_root: dunce::canonicalize(&import_root).unwrap(),
+            outside: dunce::canonicalize(&outside).unwrap(),
+            client: reqwest::Client::new(),
+            settings,
+            jobs,
+            _dir: dir,
+        };
+        s.launch().await;
+        s
+    }
+
+    async fn launch(&mut self) {
+        let listener = tokio::net::TcpListener::bind(self.settings.bind)
+            .await
+            .unwrap();
+        let server = start(self.settings.clone(), listener, self.jobs.clone())
+            .await
+            .unwrap();
+        self.base = format!("http://{}", server.addr());
+        self.server = Some(server);
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(s) = self.server.take() {
+            s.shutdown().await;
+        }
+    }
+
+    /// 停止后用同一数据目录重新启动（新端口）。`between` 在两者之间执行，此时没有进程占用数据目录。
+    pub async fn restart_with(&mut self, between: impl FnOnce(&Path)) {
+        self.stop().await;
+        between(&self.data_dir);
+        self.launch().await;
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    /// 服务自身的来源（`http://127.0.0.1:<port>`）。
+    pub fn origin(&self) -> String {
+        self.base.clone()
+    }
+
+    /// 同一主机、不同端口的来源（同一台机器上的其它网页）。
+    pub fn other_port_origin(&self) -> String {
+        let port: u16 = self.base.rsplit(':').next().unwrap().parse().unwrap();
+        format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1))
+    }
+
+    /// 带 Bearer token 的请求。
+    pub fn req(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, self.url(path))
+            .bearer_auth(TOKEN)
+    }
+
+    /// 发送请求，按契约校验响应，返回状态码与 JSON 响应体（无内容时为 Null）。
+    pub async fn send(&self, template: &str, rb: reqwest::RequestBuilder) -> (StatusCode, Value) {
+        let req = rb.build().unwrap();
+        let method = req.method().clone();
+        let res = self.client.execute(req).await.unwrap();
+        let status = res.status();
+        let is_json = res
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.to_str().unwrap().starts_with("application/json"));
+        let bytes = res.bytes().await.unwrap();
+        let body = if is_json {
+            Some(serde_json::from_slice::<Value>(&bytes).unwrap())
+        } else {
+            None
+        };
+        if body.is_none() {
+            assert!(
+                bytes.is_empty() || !template.starts_with("/api"),
+                "{method} {template}: non-JSON body"
+            );
+        }
+        contract().check_response(&method, template, status, body.as_ref());
+        (status, body.unwrap_or(Value::Null))
+    }
+
+    pub async fn json(
+        &self,
+        method: Method,
+        template: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut rb = self.req(method, path);
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        self.send(template, rb).await
+    }
+
+    pub async fn get(&self, template: &str, path: &str) -> (StatusCode, Value) {
+        self.json(Method::GET, template, path, None).await
+    }
+
+    pub async fn post(&self, template: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        self.json(Method::POST, template, path, Some(body)).await
+    }
+
+    /// 等待任务结束（done / failed / cancelled），返回最后的 Job。
+    pub async fn wait_job(&self, job_id: &str) -> Value {
+        for _ in 0..600 {
+            let (status, job) = self
+                .get("/api/jobs/{job_id}", &format!("/api/jobs/{job_id}"))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            if matches!(
+                job["status"].as_str(),
+                Some("done" | "failed" | "cancelled")
+            ) {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("job {job_id} did not finish");
+    }
+
+    /// 从导入根目录导入并等待完成。
+    pub async fn import_dir(&self, dir: &Path) -> Value {
+        let (status, job) = self
+            .post(
+                "/api/imports/paths",
+                "/api/imports/paths",
+                json!({"paths": [dir.to_str().unwrap()]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+        self.wait_job(job["job_id"].as_str().unwrap()).await
+    }
+
+    /// 全部 active 资源。
+    pub async fn assets(&self, filter: Value) -> Vec<Value> {
+        let (status, page) = self
+            .post(
+                "/api/assets/query",
+                "/api/assets/query",
+                json!({"filter": filter, "limit": 500}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["items"].as_array().unwrap().clone()
+    }
+
+    /// 轮询任务直到满足条件（间隔 2ms，最多 30 秒），返回当时的 Job。
+    pub async fn poll_job(&self, job_id: &str, until: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, job) = self
+                .get("/api/jobs/{job_id}", &format!("/api/jobs/{job_id}"))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            if until(&job) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "job {job_id} never reached the expected state: {job}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// 用 token 换取会话，返回 `descrit_session=...`（用作 Cookie 请求头）。
+    pub async fn login(&self) -> String {
+        let res = self
+            .client
+            .post(self.url("/api/session"))
+            .json(&json!({"token": TOKEN}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let cookie = res.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    }
+
+    /// 以会话 cookie 连接 `/api/events`。
+    pub async fn events(&self, cookie: Option<&str>) -> Result<Events, StatusCode> {
+        self.events_with_origin(cookie, None).await
+    }
+
+    /// 握手时带上 `Origin`（浏览器会带）。握手的响应同样按契约校验。
+    pub async fn events_with_origin(
+        &self,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Events, StatusCode> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let url = format!("{}/api/events", self.base.replacen("http", "ws", 1));
+        let mut req = url.into_client_request().unwrap();
+        if let Some(c) = cookie {
+            req.headers_mut().insert("cookie", c.parse().unwrap());
+        }
+        if let Some(o) = origin {
+            req.headers_mut().insert("origin", o.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws, res)) => {
+                contract().check_response(&Method::GET, "/api/events", res.status(), None);
+                Ok(Events(ws))
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
+                let body = res
+                    .body()
+                    .as_deref()
+                    .map(|b| serde_json::from_slice(b).unwrap());
+                contract().check_response(&Method::GET, "/api/events", res.status(), body.as_ref());
+                Err(res.status())
+            }
+            Err(e) => panic!("websocket connect failed: {e}"),
+        }
+    }
+}
+
+/// `/api/events` 的客户端：每条消息按契约 `Event` 校验。
+pub struct Events(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+);
+
+impl Events {
+    /// 下一条事件；`within` 内没有事件时返回 None。
+    pub async fn next(&mut self, within: Duration) -> Option<Value> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            let msg = match tokio::time::timeout(within, self.0.next()).await {
+                Err(_) => return None,
+                Ok(None) => panic!("event stream closed"),
+                Ok(Some(msg)) => msg.expect("websocket error"),
+            };
+            match msg {
+                Message::Text(text) => {
+                    let event: Value = serde_json::from_str(text.as_str()).unwrap();
+                    contract().check_schema("Event", &event);
+                    return Some(event);
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected websocket message {other:?}"),
+            }
+        }
+    }
+
+    /// 收集事件直到 `done` 返回 true（最多 30 秒），返回收到的全部事件。
+    pub async fn collect_until(&mut self, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.next(left).await {
+                Some(e) => seen.push(e),
+                None => panic!("timed out waiting for events; received: {seen:#?}"),
+            }
+        }
+        seen
+    }
+
+    /// 没有更多事件（`within` 内）。
+    pub async fn assert_quiet(&mut self, within: Duration) {
+        if let Some(e) = self.next(within).await {
+            panic!("unexpected event {e}");
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        assert!(
+            self.server.is_none() || std::thread::panicking(),
+            "call TestServer::stop() before the end of the test"
+        );
+    }
+}
+
+// ---------- 文件系统 ----------
+
+/// 用命名管道让导入任务确定地停在某一项上：任务打开管道时阻塞，直到 `release` 写入内容。
+///
+/// 管道先建在隐藏路径（扫描时跳过），扫描完成后用 `arm` 原子替换目标文件。
+/// 测试失败时 Drop 会写入空内容放行，避免阻塞的线程让测试运行时无法退出。
+#[cfg(unix)]
+pub struct Blocker {
+    fifo: PathBuf,
+    target: PathBuf,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl Blocker {
+    pub fn new(target: &Path) -> Self {
+        let fifo = target.with_file_name(".blocker");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        Self {
+            fifo,
+            target: target.to_path_buf(),
+            released: false,
+        }
+    }
+
+    /// 用管道替换目标文件。
+    pub fn arm(&self) {
+        std::fs::rename(&self.fifo, &self.target).unwrap();
+    }
+
+    /// 测试自己打开过写端（已经放行），Drop 时不再写入。
+    pub fn defuse(mut self) {
+        self.released = true;
+    }
+
+    /// 写入内容：阻塞在管道上的任务读到这些字节后继续。没有任务在读时，最多等 10 秒后失败
+    /// （写入在独立线程中进行，不会让测试运行时无法退出）。
+    pub async fn release(mut self, bytes: Vec<u8>) {
+        self.released = true;
+        let target = self.target.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::write(target, bytes));
+        });
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(written)) => written.unwrap(),
+            _ => panic!("nothing is reading the pipe {}", self.target.display()),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Blocker {
+    fn drop(&mut self) {
+        if !self.released {
+            let target = self.target.clone();
+            std::thread::spawn(move || std::fs::write(target, b""));
+        }
+    }
+}
+
+/// 创建符号链接（文件或目录）。Windows 上需要开发者模式或管理员权限，失败时打印原因并返回 false，
+/// 调用方据此跳过测试；设置 `DESCRIT_REQUIRE_SYMLINKS=1` 时（例如 CI）失败而不是跳过。
+pub fn try_symlink(target: &Path, link: &Path) -> bool {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    };
+    match made {
+        Ok(()) => true,
+        Err(e) => {
+            let required = std::env::var_os("DESCRIT_REQUIRE_SYMLINKS").is_some_and(|v| v == "1");
+            assert!(
+                !required,
+                "DESCRIT_REQUIRE_SYMLINKS=1 but cannot create symlink {}: {e}",
+                link.display()
+            );
+            eprintln!("skipping: cannot create symlink {}: {e}", link.display());
+            false
+        }
+    }
+}
+
+/// 把 `path` 替换为指向 `target` 的符号链接（文件原子替换；目录先移到一旁）。
+#[cfg(unix)]
+pub fn swap_for_symlink(path: &Path, target: &Path) {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    if path.is_dir() {
+        std::fs::rename(path, path.with_file_name(format!(".old-{name}"))).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+        return;
+    }
+    let tmp = path.with_file_name(format!(".swap-{name}"));
+    std::os::unix::fs::symlink(target, &tmp).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+// ---------- 样例图片（程序生成） ----------
+
+pub fn png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let img = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([seed, (x % 256) as u8, (y % 256) as u8, 255])
+    });
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    out
+}
+
+/// 只含 Orientation 一项的 TIFF（大端），作为 JPEG 的 EXIF 数据。
+fn exif_orientation(orientation: u16) -> Vec<u8> {
+    let mut t = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
+    t.extend_from_slice(&1u16.to_be_bytes());
+    t.extend_from_slice(&0x0112u16.to_be_bytes());
+    t.extend_from_slice(&3u16.to_be_bytes());
+    t.extend_from_slice(&1u32.to_be_bytes());
+    t.extend_from_slice(&orientation.to_be_bytes());
+    t.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    t
+}
+
+pub fn jpeg(width: u32, height: u32, seed: u8, orientation: Option<u16>) -> Vec<u8> {
+    let img = RgbImage::from_fn(width, height, |x, y| {
+        Rgb([seed, (x % 256) as u8, (y % 256) as u8])
+    });
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    if let Some(o) = orientation {
+        enc.set_exif_metadata(exif_orientation(o)).unwrap();
+    }
+    enc.write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    out
+}
+
+/// 只有文件头的 PNG（IHDR + 空 IDAT + IEND）：宽高可以任意大，文件很小。
+pub fn png_header(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(&b"IHDR"[..], &ihdr[..]), (b"IDAT", &[]), (b"IEND", &[])] {
+        let mut chunk = kind.to_vec();
+        chunk.extend_from_slice(data);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&crc32(&chunk).to_be_bytes());
+    }
+    out
+}
+
+pub fn webp(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let img = RgbImage::from_fn(width, height, |x, y| {
+        Rgb([(x % 256) as u8, seed, (y % 256) as u8])
+    });
+    let mut out = Cursor::new(Vec::new());
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    out.into_inner()
+}
+
+pub fn write(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// 一个 multipart 上传表单。
+pub fn form(files: &[(&str, Vec<u8>)]) -> reqwest::multipart::Form {
+    files
+        .iter()
+        .fold(reqwest::multipart::Form::new(), |f, (name, bytes)| {
+            f.part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_string()),
+            )
+        })
+}
