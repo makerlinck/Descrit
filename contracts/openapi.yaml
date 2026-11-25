@@ -1186,7 +1186,7 @@ paths:
       description: |
         multipart/form-data：`file` 为文件（不超过 64 MiB、500 000 个名称），`options` 为 JSON（ReferenceVocabularyImport）。
         - 名称按提供方的清理规则处理（TermName）：删除逗号、合并空白，清理后为空的跳过；清理后重复的保留第一个；
-        - 文件中的分类原样保存为来源分类（没有分类列时为空串），初始映射按 options.category_preset：默认 `booru`
+        - 文件中的分类去掉首尾空白后保存为来源分类（没有分类列时为空串），初始映射按 options.category_preset：默认 `booru`
           （0 → general、1 → artist、3 → copyright、4 → character、5 → meta、9 → exclude，其余 → unknown），`none` 为全部 unknown；
           之后可以用 PATCH 修改 category_map；
         - 新导入的参考词库排在最后（priority 最大）；可以同时启用多个参考词库；
@@ -1294,8 +1294,11 @@ paths:
       summary: 参考词条的补全建议与浏览
       description: |
         - 提供 `q` 时为补全建议：在 vocabulary_id 指定的参考词库（省略时为全部已启用的）中，先匹配前缀、再匹配包含（近似键），
-          组内按 count 降序、名称升序；只返回前 limit 项，next_cursor 恒为 null。映射为 exclude 的词条不返回；
+          组内按 count 降序、名称升序；只返回前 limit 项，next_cursor 恒为 null。同名的参考词条只返回一条：取所查参考词库中
+          priority 最前的那条，按它的 count 排序。不足 3 个字符的包含匹配只在 count 最高的 5 000 个参考词条中查找（前缀匹配不受此限）；
         - 不提供 `q` 时为浏览：必须且只能给一个 vocabulary_id，按名称升序、游标分页；
+        - 建议与浏览都不返回映射为 exclude 的词条，所以 category 不会是 exclude；
+        - 任一 vocabulary_id 不存在时返回 404 `not_found`；
         - 每项的 library_term 是同名、以它为别名、或与它等价的资源库词条（没有时为 null），客户端据此决定沿用还是新建。
       parameters:
         - name: q
@@ -1337,6 +1340,7 @@ paths:
               schema: { $ref: "#/components/schemas/ReferenceTermPage" }
         "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   # ======================= M2b · 实体 =======================
   /api/entities:
@@ -2840,7 +2844,7 @@ components:
                   - { type: "null" }
               references:
                 type: array
-                description: 已启用参考词库中同名的参考词条，按参考词库的 priority 排序；新建词条时取第一个的分类
+                description: 已启用参考词库中同名的参考词条，按参考词库的 priority 排序，不含映射为 exclude 的；新建词条时取第一个的分类
                 items: { $ref: "#/components/schemas/ReferenceTermRef" }
               near:
                 type: array
@@ -3158,7 +3162,7 @@ components:
         tag: { type: string, description: 按 annotateAssets 的规则解析后的名称（资源库词条名，或尚未进入资源库的提供方原名） }
         category:
           $ref: "#/components/schemas/TermCategory"
-          description: 读取时：在资源库词表中时为词条的分类；否则为提供方参考词库中该名称映射后的分类；都没有时为 unknown
+          description: 读取时：在资源库词表中时为词条的分类；否则为提供方参考词库中该名称映射后的分类；都没有、或映射为 exclude（视同参考词库中没有该名称）时为 unknown
         in_library: { type: boolean, description: tag 是否已是资源库词条；不是时，接受它会新建词条（分类同 category） }
         confidence: { type: number, minimum: 0, maximum: 1 }
         resolution: { $ref: "#/components/schemas/EntryResolution" }
@@ -3376,7 +3380,7 @@ components:
           description: |
             模型标签表登记成的参考词库（origin.kind = model）。扫描到模型时自动登记：默认启用、排在最后、预置 booru 分类映射
             （WD14 的标签表即 booru 标签：0 → general、4 → character，rating 行不登记），新用户不需要任何设置。标签表变化后按名称更新
-            （reference_term_id 对仍存在的名称保持不变）；它**不会**导入资源库词表。标签表无法解析时为 null
+            （reference_term_id 对仍存在的名称保持不变）；它**不会**导入资源库词表。从未登记过（标签表一直无法解析）时为 null；之后标签表无法解析时保留已登记的参考词库
           oneOf:
             - { $ref: "#/components/schemas/Ulid" }
             - { type: "null" }
@@ -3639,7 +3643,7 @@ components:
         vocabulary_id: { $ref: "#/components/schemas/Ulid" }
         vocabulary_name: { type: string }
         name: { type: string }
-        category: { $ref: "#/components/schemas/TermCategory", description: 映射后的分类 }
+        category: { $ref: "#/components/schemas/TermCategory", description: 映射后的分类（映射为 exclude 的词条不会出现在这里） }
         count: { type: [integer, "null"], minimum: 0, description: 来源中的使用次数（文件提供时） }
         library_term:
           description: 同名、以它为别名、或与它等价的资源库词条
