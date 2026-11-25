@@ -2270,6 +2270,7 @@ components:
       description: |
         pending：还有 open 条目；applied：已自动填入基准；accepted：条目全部处理完且至少接受一条；
         rejected：条目全部被拒绝；superseded：被同一提供方的新结果替代，或基准被回退 / 清空。
+        superseded 的提议中尚未处理的条目保持 open（不再参与审核），客户端以提议的 status 为准，而不是看条目是否为 open。
     EntryResolution:
       type: string
       enum: [open, accepted, rejected, applied]
