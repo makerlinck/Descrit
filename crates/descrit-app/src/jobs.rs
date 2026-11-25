@@ -2,7 +2,7 @@
 
 use descrit_domain::{
     AssetId, AssetStatus, CancelEffect, ImportSource, ItemOutcome, ItemResult, Job, JobError,
-    JobId, JobItem, JobKind, JobParams, JobStatus, ResourceClass, UploadState,
+    JobId, JobItem, JobParams, JobStatus, ResourceClass, UploadState,
 };
 
 use crate::{App, AppError, AppResult, Event};
@@ -19,10 +19,18 @@ pub enum Step {
 /// 一步中发生的、需要通知前端的变化。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StepReport {
-    /// 新增、合并来源或清除的资源
+    /// 新增、修改、合并来源或清除的资源
     pub asset: Option<AssetId>,
     /// 集合成员或计数发生了变化
     pub collections_changed: bool,
+    /// 基准产生了新修订：(资源, 新的当前修订)
+    pub baseline: Option<(AssetId, u64)>,
+    /// 提议发生了变化的资源
+    pub proposals: Option<AssetId>,
+    /// 词表发生了变化（自动新建了 unknown 词条）
+    pub terms_changed: bool,
+    /// 资源库计数可能变化
+    pub library_changed: bool,
 }
 
 impl App {
@@ -163,24 +171,45 @@ impl App {
         Ok(running.len() as u64)
     }
 
-    /// 取出最早的可执行任务并标记为 running。
+    /// 取出可以开始的最早任务并标记为 running。
     ///
-    /// 清空回收站与其它任务互斥：清除会删除 CAS 文件与资源行，而导入会按内容复用已有的文件与资源，
-    /// 两者同时执行可能留下文件缺失的 active 资源。最早的任务与正在执行的任务互斥时，这一轮不领取
-    /// 任何任务（保持先后顺序，不会饿死清空回收站），等正在执行的任务结束后再领取。
+    /// 互斥（`JobKind::exclusive_with`）：清空回收站与一切任务互斥（清除会删除 CAS 文件与资源行，导入会按内容
+    /// 复用已有的文件与资源，两者同时执行可能留下文件缺失的 active 资源）；标注任务之间互斥。按创建顺序检查
+    /// 排队的任务：一个任务可以开始，当且仅当它与正在执行的任务、以及排在它前面仍在等待的任务都不互斥。
+    /// 这样互斥的任务之间保持先后顺序（不会饿死清空回收站），不互斥的任务（例如排在一个等待中的标注任务后面的
+    /// 导入）不必等待。`classes` 为还有空闲槽位的资源类。
     pub fn claim_next_job(&self, classes: &[ResourceClass]) -> AppResult<Option<JobId>> {
+        Ok(self.claim_next(classes)?.map(|(id, _)| id))
+    }
+
+    /// 同 [`App::claim_next_job`]，另外返回任务的资源类（调度器按资源类计数槽位）。
+    pub fn claim_next(
+        &self,
+        classes: &[ResourceClass],
+    ) -> AppResult<Option<(JobId, ResourceClass)>> {
         let mut tx = self.ports.store.begin()?;
-        let Some(mut job) = tx.next_runnable_job(classes)? else {
+        let queued = tx.runnable_jobs()?;
+        let running = tx.jobs_with_status(JobStatus::Running)?;
+        let mut ahead: Vec<&Job> = Vec::new();
+        let mut chosen = None;
+        for job in &queued {
+            let blocked = running
+                .iter()
+                .chain(ahead.iter().copied())
+                .any(|other| other.kind().exclusive_with(job.kind()));
+            if !blocked && classes.contains(&job.resource_class) {
+                chosen = Some(job.clone());
+                break;
+            }
+            ahead.push(job);
+        }
+        let Some(mut job) = chosen else {
             return Ok(None);
         };
-        let running = tx.jobs_with_status(JobStatus::Running)?;
-        if running.iter().any(|r| exclusive(r.kind(), job.kind())) {
-            return Ok(None);
-        }
         job.start(self.ports.clock.now())?;
         tx.update_job(&job)?;
         tx.commit()?;
-        Ok(Some(job.id))
+        Ok(Some((job.id, job.resource_class)))
     }
 
     /// 执行任务的下一步：生成任务项、处理一项，或者结束任务。取消在两项之间生效。
@@ -204,6 +233,9 @@ impl App {
         }
         if !job.planned {
             drop(tx);
+            if let JobParams::Annotate { runs } = &job.params {
+                return self.plan_annotate(&job, runs);
+            }
             return self.plan_job(job);
         }
         let Some(item) = tx.next_pending_item(id)? else {
@@ -227,11 +259,14 @@ impl App {
                     _ => None,
                 };
                 Ok(Step::Continue(StepReport {
+                    library_changed: asset.is_some(),
                     asset,
                     collections_changed,
+                    ..StepReport::default()
                 }))
             }
             JobParams::TrashPurge => self.purge_item(id, &item),
+            JobParams::Annotate { runs } => self.annotate_item(&job, runs, &item),
         }
     }
 
@@ -275,6 +310,8 @@ impl App {
                     })
                     .collect())
             }
+            // 标注任务的项在提交时生成，开始前的准备见 plan_annotate
+            JobParams::Annotate { .. } => Ok(Vec::new()),
         };
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
@@ -309,7 +346,15 @@ impl App {
             .ok_or_else(|| AppError::NotFound(format!("job {job_id}")))?;
         // 计划之后被恢复或已被别的任务清除的资源跳过
         let result = if tx.asset_status(&asset_id)? == Some(AssetStatus::Trashed) {
+            // 基准行、投影、修订与提议随资源一起删除（词条 usage 随之减少）；revision 0 的空文档不在修订中，
+            // 单独回收
+            let empty = tx.baseline(&asset_id)?.map(|b| {
+                crate::sha256_hex(crate::empty_document_json(b.reference_size).as_bytes())
+            });
             tx.delete_asset(&asset_id)?;
+            if let Some(hash) = empty {
+                tx.delete_unreferenced_blob(&hash)?;
+            }
             ItemResult::Done {
                 outcome: ItemOutcome::Purged,
                 asset_id: Some(asset_id.clone()),
@@ -334,13 +379,10 @@ impl App {
         Ok(Step::Continue(StepReport {
             asset: Some(asset_id),
             collections_changed: true,
+            library_changed: true,
+            ..StepReport::default()
         }))
     }
-}
-
-/// 两类任务不能同时执行。
-fn exclusive(a: JobKind, b: JobKind) -> bool {
-    a == JobKind::TrashPurge || b == JobKind::TrashPurge
 }
 
 #[cfg(test)]

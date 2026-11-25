@@ -1,0 +1,48 @@
+# B9：拉丁文字的非英文描述，至少 90% 判为 not_english，其余为 undetermined，不得判为 english。
+# 每行：语言代码、一个空格、文本。
+fr Une jeune fille aux longs cheveux argentés, vêtue d'une robe rouge, se tient sous la pluie dans une rue de la ville la nuit.
+fr Un vieux phare sur une falaise rocheuse, avec des vagues qui se brisent sous un ciel orageux.
+fr Deux chats dorment sur le rebord d'une fenêtre ensoleillée, à côté d'une plante en pot.
+fr Le chevalier lève son épée pendant qu'un dragon crache du feu sur les remparts du château.
+fr Une femme coiffée d'un grand chapeau de paille tient un bouquet de tournesols dans un champ.
+fr Un petit garçon en imperméable jaune saute dans une flaque d'eau au milieu de la rue.
+fr Il a posé sa guitare contre le mur et regarde la mer par la fenêtre.
+fr Portrait d'une femme âgée.
+de Ein Mädchen mit langen silbernen Haaren in einem roten Kleid steht nachts im Regen auf einer Straße in der Stadt.
+de Zwei Katzen schlafen auf einer sonnigen Fensterbank neben einer Topfpflanze.
+de Ein alter Leuchtturm auf einer felsigen Klippe, unter einem stürmischen Himmel brechen die Wellen.
+de Der Ritter hebt sein Schwert, während ein Drache Feuer über die Burgmauern speit.
+de Eine Frau mit einem breiten Strohhut hält einen Strauß Sonnenblumen in der Hand.
+de Ein kleiner Junge in einer gelben Regenjacke springt in eine Pfütze am Straßenrand.
+de Ein Hund im Schnee.
+es Una chica de pelo largo y plateado, con un vestido rojo, está de pie bajo la lluvia en una calle de la ciudad por la noche.
+es Dos gatos duermen en el alféizar soleado de una ventana, junto a una maceta.
+es Un viejo faro sobre un acantilado rocoso, con olas que rompen bajo un cielo tormentoso.
+es El caballero levanta su espada mientras un dragón escupe fuego sobre las murallas del castillo.
+es Una mujer con un sombrero de paja sostiene un ramo de girasoles en medio del campo.
+es Un niño con un impermeable amarillo salta a un charco en medio de la calle.
+it Una ragazza dai lunghi capelli argentati, con un vestito rosso, sta in piedi sotto la pioggia in una strada della città di notte.
+it Due gatti dormono sul davanzale soleggiato di una finestra, accanto a una pianta in vaso.
+it Un vecchio faro su una scogliera rocciosa, con le onde che si infrangono sotto un cielo in tempesta.
+it Il cavaliere alza la spada mentre un drago sputa fuoco sulle mura del castello.
+it Una donna con un grande cappello di paglia tiene in mano un mazzo di girasoli in un campo.
+it Un bambino con l'impermeabile giallo salta in una pozzanghera in mezzo alla strada.
+pt Uma menina de cabelos longos e prateados, com um vestido vermelho, está parada na chuva numa rua da cidade à noite.
+pt Dois gatos dormem no parapeito ensolarado de uma janela, ao lado de um vaso de planta.
+pt Um velho farol sobre um penhasco rochoso, com ondas quebrando sob um céu tempestuoso.
+pt O cavaleiro ergue a espada enquanto um dragão cospe fogo sobre as muralhas do castelo.
+pt Uma mulher com um chapéu de palha segura um ramo de girassóis no meio do campo.
+pt A menina abraça o urso de pelúcia e olha para a janela.
+fr Une petite fille joue avec un chat dans le jardin.
+fr Un samouraï se tient seul sur un pont sous les cerisiers en fleurs.
+de Eine alte Frau liest ein Buch auf einer Parkbank im Herbst.
+de Zwei Kinder spielen im Garten mit einem Ball.
+es Una niña juega con un perro en el parque.
+es Un samurái solitario está de pie en un puente bajo los cerezos en flor.
+it Una bambina gioca con un gatto in giardino.
+it Una ragazza con gli occhiali legge un libro in biblioteca.
+pt Uma menina brinca com um cachorro no parque.
+pt Um samurai solitário está de pé numa ponte sob as cerejeiras em flor.
+nl Een meisje met lang haar staat in de regen op straat.
+pl Dziewczyna w czerwonej sukience stoi na deszczu.
+sv En flicka med långt hår står i regnet på gatan.

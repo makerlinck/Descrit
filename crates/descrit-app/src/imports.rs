@@ -508,7 +508,18 @@ impl App {
             }
             Ok(prepared) => {
                 let outcome = match &prepared.new_asset {
-                    Some(asset) if tx.insert_asset(asset)? => ItemOutcome::Added,
+                    Some(asset) if tx.insert_asset(asset)? => {
+                        // 每个资源在导入时同时建一行基准（revision 0、empty）
+                        crate::baseline::init_baseline(
+                            tx.as_mut(),
+                            &asset.id,
+                            descrit_domain::ReferenceSize {
+                                width: asset.width,
+                                height: asset.height,
+                            },
+                        )?;
+                        ItemOutcome::Added
+                    }
                     _ => ItemOutcome::Duplicate,
                 };
                 tx.insert_source(&Source {

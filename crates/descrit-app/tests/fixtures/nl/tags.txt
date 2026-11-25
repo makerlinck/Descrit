@@ -1,0 +1,34 @@
+# B9：tag 列表式的文本，不得判为 not_english（english、undetermined 均可）。
+1girl, solo, long hair, smile
+1girl, solo, long_hair, looking_at_viewer, smile, open_mouth, blue_eyes, blonde_hair, shirt, long_sleeves
+2girls, multiple_girls, yuri, holding_hands, school_uniform, serafuku, pleated_skirt, outdoors, cherry_blossoms
+no_humans, scenery, sky, cloud, tree, outdoors, day, building, city, blue_sky
+1boy, male_focus, solo, armor, sword, cape, fantasy, red_eyes, white_hair, upper_body
+masterpiece, best quality, highres, absurdres, 1girl, kimono, obi, floral_print, hair_ornament, festival
+1girl, solo, breasts, looking at viewer, smile, bangs, simple background, shirt, white background, black hair
+cat, animal_focus, no_humans, whiskers, sitting, window, sunlight, indoors
+landscape, mountain, lake, sunset, reflection, forest, water, orange_sky
+1girl, witch_hat, cape, broom, night, full_moon, flying, black_dress, long_hair, red_eyes
+hatsune miku, vocaloid, twintails, aqua hair, aqua eyes, detached sleeves, necktie, skirt, thighhighs
+1girl, solo, smile, open_mouth, short_hair, brown_hair, school_uniform, serafuku, upper_body, blush
+original, 1girl, solo, long_hair, dress, white_dress, barefoot, flower, field, sky, cloud, wind
+touhou, hakurei_reimu, 1girl, red_bow, detached_sleeves, gohei, shrine, torii, autumn_leaves
+genshin_impact, 1boy, male_focus, solo, black_hair, yellow_eyes, jacket, holding_weapon, polearm
+scenery, no_humans, night, star_(sky), starry_sky, mountain, lake, reflection, milky_way
+1girl, animal_ears, cat_ears, tail, cat_tail, maid, maid_headdress, apron, frills, thighhighs
+food, food_focus, no_humans, cake, strawberry, plate, fork, still_life, table
+2boys, multiple_boys, fighting, sword, katana, motion_blur, dynamic_pose, battle, sparks
+1girl, glasses, sweater, turtleneck, book, reading, library, bookshelf, indoors, sitting
+mecha, robot, no_humans, science_fiction, city, ruins, smoke, glowing_eyes
+1girl, bikini, beach, ocean, swimsuit, sun_hat, sunglasses, palm_tree, summer
+monochrome, greyscale, sketch, lineart, 1girl, portrait, simple_background
+1girl, kimono, yukata, fireworks, festival, night, paper_lantern, holding_fan
+dragon, no_humans, wings, scales, fire, breathing_fire, castle, flying, cloudy_sky
+chibi, 1girl, pink_hair, twintails, heart, sparkle, star_(symbol), pastel_colors
+solo, 1boy, armor, cape, crown, throne, sitting, red_cape, fantasy, medieval
+1girl, hood, hoodie, headphones, rain, umbrella, street, night, neon_lights, cyberpunk
+absurdres, highres, commentary_request, 1girl, solo, ahoge, hair_between_eyes, sidelocks
+artist_name, signature, watermark, dated, 1girl, uniform
+girl, red dress, rain, city, night, umbrella, reflection
+1girl, solo, long hair, breasts, looking at viewer, blush, smile, bangs, blue eyes, skirt
+Anime girl, silver hair, red eyes, smiling, school uniform.
