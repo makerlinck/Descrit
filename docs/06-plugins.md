@@ -84,6 +84,11 @@ interface HttpRequest {
 export interface Importer {
   discover(params: unknown, ctx: Ctx): AsyncIterable<ImportCandidate>;
 }
+/**
+ * 不同图站携带的元信息不同（标签分类、分级、画师、来源链接、评分、原始哈希……），
+ * 由每个站点的**适配器**统一转换成下面的候选结构：内置常见站点的适配器，其余由插件提供。
+ * 核心只认这个结构，不认识任何具体站点。
+ */
 interface ImportCandidate {
   download: { url: string; headers?: Record<string, string>; credential?: string };
   source: { site?: string; url?: string; externalId?: string; author?: string; license?: string; raw?: unknown };
