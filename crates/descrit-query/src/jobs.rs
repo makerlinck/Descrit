@@ -1,0 +1,313 @@
+//! 任务列表与任务项。
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use descrit_domain::{
+    AssetId, ItemStatus, JobError, JobId, JobKind, JobResult, JobStatus, ResourceClass, Timestamp,
+    retryable_item_error_sql,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    JobItemPage, JobItemView, JobPage, JobProgress, JobView, Queries, QueryError, QueryResult,
+    cursor, data_err,
+};
+
+pub const JOB_PAGE_DEFAULT: u32 = 100;
+pub const JOB_PAGE_MAX: u32 = 500;
+pub const ITEM_PAGE_DEFAULT: u32 = 200;
+pub const ITEM_PAGE_MAX: u32 = 1000;
+
+/// `jobs.progress_json` 的内容（由存储层写入）。
+#[derive(Deserialize)]
+struct StoredProgress {
+    total: Option<u64>,
+    done: u64,
+    failed: u64,
+    skipped: u64,
+    added: u64,
+    duplicates: u64,
+    purged: u64,
+}
+
+const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progress_json, error, held, \
+     created_at, started_at, finished_at";
+
+struct JobRow {
+    view: JobView,
+    held: bool,
+}
+
+fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
+    let text = |i: usize| -> rusqlite::Result<String> { row.get(i) };
+    let opt_ts = |i: usize| -> QueryResult<Option<Timestamp>> {
+        let s: Option<String> = row.get(i)?;
+        s.map(|s| Timestamp::parse(&s))
+            .transpose()
+            .map_err(data_err)
+    };
+    let kind = match text(1)?.as_str() {
+        "import" => JobKind::Import,
+        "trash_purge" => JobKind::TrashPurge,
+        other => return Err(data_err(format!("job kind {other}"))),
+    };
+    let status = JobStatus::parse(&text(3)?).ok_or_else(|| data_err("job status"))?;
+    let p: StoredProgress = serde_json::from_str(&text(5)?).map_err(data_err)?;
+    let error: Option<String> = row.get(6)?;
+    let result = status.is_finished().then_some(match kind {
+        JobKind::Import => JobResult::Import {
+            added: p.added,
+            duplicates: p.duplicates,
+            failed: p.failed,
+        },
+        JobKind::TrashPurge => JobResult::TrashPurge { purged: p.purged },
+    });
+    Ok(JobRow {
+        view: JobView {
+            job_id: JobId::parse(&text(0)?).map_err(data_err)?,
+            kind,
+            subject: row.get(2)?,
+            status,
+            resource_class: ResourceClass::parse(&text(4)?)
+                .ok_or_else(|| data_err("resource class"))?,
+            progress: JobProgress {
+                done: p.done,
+                failed: p.failed,
+                skipped: p.skipped,
+                total: p.total,
+            },
+            queue_position: None,
+            eta_seconds: None,
+            error: error
+                .map(|e| serde_json::from_str(&e))
+                .transpose()
+                .map_err(data_err)?,
+            first_item_error: None,
+            retryable: false,
+            result,
+            created_at: Timestamp::parse(&text(8)?).map_err(data_err)?,
+            started_at: opt_ts(9)?,
+            finished_at: opt_ts(10)?,
+        },
+        held: row.get(7)?,
+    })
+}
+
+/// 补全派生字段：排队位置、预计剩余时间、第一条失败项的错误。
+fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
+    let positions: HashMap<String, u64> = conn
+        .prepare_cached("SELECT job_id FROM jobs WHERE status = 'queued' AND held = 0 ORDER BY created_at, job_id")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .enumerate()
+        .map(|(i, id)| id.map(|id| (id, i as u64 + 1)))
+        .collect::<rusqlite::Result<_>>()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let mut first_error = conn.prepare_cached(
+        "SELECT error FROM job_items WHERE job_id = ?1 AND status = 'failed' ORDER BY seq LIMIT 1",
+    )?;
+    let mut has_retryable = conn.prepare_cached(&format!(
+        "SELECT EXISTS (SELECT 1 FROM job_items WHERE job_id = ?1 AND status = 'failed' AND (error IS NULL OR {}))",
+        retryable_item_error_sql("error")
+    ))?;
+    rows.into_iter()
+        .map(|JobRow { mut view, held }| {
+            let id = view.job_id.to_string();
+            if view.status == JobStatus::Queued && !held {
+                view.queue_position = positions.get(&id).copied();
+            }
+            if view.status == JobStatus::Running {
+                view.eta_seconds = eta(&view, now_ms);
+            }
+            if view.progress.failed > 0 {
+                let e: Option<Option<String>> =
+                    first_error.query_row([&id], |r| r.get(0)).optional()?;
+                view.first_item_error = e
+                    .flatten()
+                    .map(|e| serde_json::from_str::<JobError>(&e))
+                    .transpose()
+                    .map_err(data_err)?;
+            }
+            // 与 App::retry_job 一致：整体失败的任务，或含有可重试失败项的已结束任务
+            view.retryable = match view.status {
+                JobStatus::Failed => true,
+                JobStatus::Done | JobStatus::Cancelled if view.progress.failed > 0 => {
+                    has_retryable.query_row([&id], |r| r.get(0))?
+                }
+                _ => false,
+            };
+            Ok(view)
+        })
+        .collect()
+}
+
+/// 按已处理项的平均速度估计剩余时间；总数未知或尚未处理任何项时为 None。
+fn eta(view: &JobView, now_ms: i64) -> Option<f64> {
+    let total = view.progress.total?;
+    let processed = view.progress.done + view.progress.failed + view.progress.skipped;
+    let started = view.started_at?.unix_millis();
+    if processed == 0 || now_ms <= started {
+        return None;
+    }
+    let per_item = (now_ms - started) as f64 / 1000.0 / processed as f64;
+    Some((total.saturating_sub(processed) as f64 * per_item).max(0.0))
+}
+
+#[derive(Serialize, Deserialize)]
+struct JobCursor {
+    created_at: String,
+    job_id: String,
+}
+
+fn check_limit(limit: Option<u32>, default: u32, max: u32) -> QueryResult<u32> {
+    let limit = limit.unwrap_or(default);
+    if !(1..=max).contains(&limit) {
+        return Err(QueryError::Invalid(format!("limit must be 1..={max}")));
+    }
+    Ok(limit)
+}
+
+fn status_in<T>(
+    column: &str,
+    statuses: &[T],
+    as_str: fn(&T) -> &'static str,
+    params: &mut Vec<Value>,
+) -> String {
+    if statuses.is_empty() {
+        return "1".into();
+    }
+    params.extend(statuses.iter().map(|s| Value::from(as_str(s).to_string())));
+    format!("{column} IN ({})", vec!["?"; statuses.len()].join(", "))
+}
+
+impl Queries {
+    /// 任务列表，按 created_at 倒序；`statuses` 为空时返回全部状态。
+    /// `with_failed_items` 为 true 时只返回有失败项（progress.failed > 0）的任务；各条件取交集。
+    pub fn jobs(
+        &self,
+        statuses: &[JobStatus],
+        with_failed_items: bool,
+        limit: Option<u32>,
+        cursor_str: Option<&str>,
+    ) -> QueryResult<JobPage> {
+        let limit = check_limit(limit, JOB_PAGE_DEFAULT, JOB_PAGE_MAX)?;
+        let after: Option<JobCursor> = cursor_str.map(cursor::decode).transpose()?;
+        self.with(|conn| {
+            let mut params = Vec::new();
+            let mut sql = format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE {}",
+                status_in("status", statuses, |s| s.as_str(), &mut params)
+            );
+            if with_failed_items {
+                sql.push_str(" AND json_extract(progress_json, '$.failed') > 0");
+            }
+            if let Some(c) = after {
+                sql.push_str(" AND (created_at < ? OR (created_at = ? AND job_id < ?))");
+                params.extend([
+                    Value::from(c.created_at.clone()),
+                    Value::from(c.created_at),
+                    Value::from(c.job_id),
+                ]);
+            }
+            sql.push_str(" ORDER BY created_at DESC, job_id DESC LIMIT ?");
+            params.push(Value::Integer(i64::from(limit) + 1));
+            let mut st = conn.prepare_cached(&sql)?;
+            let mut rows = st.query(params_from_iter(params.iter()))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(job_row(row)?);
+            }
+            drop(rows);
+            let next_cursor = if out.len() > limit as usize {
+                out.truncate(limit as usize);
+                let last = &out.last().expect("non-empty").view;
+                Some(cursor::encode(&JobCursor {
+                    created_at: last.created_at.to_rfc3339(),
+                    job_id: last.job_id.to_string(),
+                }))
+            } else {
+                None
+            };
+            Ok(JobPage {
+                items: complete(conn, out)?,
+                next_cursor,
+            })
+        })
+    }
+
+    pub fn job(&self, id: JobId) -> QueryResult<Option<JobView>> {
+        self.with(|conn| {
+            let mut st =
+                conn.prepare_cached(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE job_id = ?1"))?;
+            let mut rows = st.query([id.to_string()])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let row = job_row(row)?;
+            drop(rows);
+            Ok(complete(conn, vec![row])?.pop())
+        })
+    }
+
+    /// 任务逐项状态，按插入顺序；任务不存在时为 None。
+    pub fn job_items(
+        &self,
+        id: JobId,
+        statuses: &[ItemStatus],
+        limit: Option<u32>,
+        cursor_str: Option<&str>,
+    ) -> QueryResult<Option<JobItemPage>> {
+        let limit = check_limit(limit, ITEM_PAGE_DEFAULT, ITEM_PAGE_MAX)?;
+        let after: Option<i64> = cursor_str.map(cursor::decode).transpose()?;
+        self.with(|conn| {
+            let exists = conn
+                .prepare_cached("SELECT 1 FROM jobs WHERE job_id = ?1")?
+                .query_row([id.to_string()], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !exists {
+                return Ok(None);
+            }
+            let mut params = vec![Value::from(id.to_string())];
+            let mut sql = format!(
+                "SELECT seq, item_key, label, status, error, asset_id FROM job_items WHERE job_id = ? AND {}",
+                status_in("status", statuses, |s| s.as_str(), &mut params)
+            );
+            if let Some(seq) = after {
+                sql.push_str(" AND seq > ?");
+                params.push(Value::Integer(seq));
+            }
+            sql.push_str(" ORDER BY seq LIMIT ?");
+            params.push(Value::Integer(i64::from(limit) + 1));
+            let mut st = conn.prepare_cached(&sql)?;
+            let mut rows = st.query(params_from_iter(params.iter()))?;
+            let mut items = Vec::new();
+            while let Some(r) = rows.next()? {
+                let status: String = r.get(3)?;
+                let error: Option<String> = r.get(4)?;
+                let asset: Option<String> = r.get(5)?;
+                items.push((
+                    r.get::<_, i64>(0)?,
+                    JobItemView {
+                        item_key: r.get(1)?,
+                        label: r.get(2)?,
+                        status: ItemStatus::parse(&status).ok_or_else(|| data_err("item status"))?,
+                        error: error.map(|e| serde_json::from_str(&e)).transpose().map_err(data_err)?,
+                        asset_id: asset.map(|a| AssetId::parse(&a)).transpose().map_err(data_err)?,
+                    },
+                ));
+            }
+            let next_cursor = if items.len() > limit as usize {
+                items.truncate(limit as usize);
+                Some(cursor::encode(&items.last().expect("non-empty").0))
+            } else {
+                None
+            };
+            Ok(Some(JobItemPage { items: items.into_iter().map(|(_, v)| v).collect(), next_cursor }))
+        })
+    }
+}
