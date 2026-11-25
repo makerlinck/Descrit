@@ -212,6 +212,37 @@
   font-weight: var(--font-weight-regular);
 }
 
+.stateRevisionButton {
+  font-family: inherit;
+  font-size: inherit;
+  padding: 0 2px;
+  border-radius: var(--radius-xs);
+}
+
+.stateRevisionButton:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.dotLocked {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.lock {
+  width: 11px;
+  height: 11px;
+  color: var(--state-protected);
+  flex: none;
+}
+
+.lockSmall {
+  width: 9px;
+  height: 9px;
+}
+
 .progress {
   position: relative;
   height: 4px;

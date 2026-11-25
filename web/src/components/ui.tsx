@@ -1,4 +1,5 @@
 // 通用控件。文案一律由调用方从 i18n 传入。
+import { Lock } from "lucide-react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { forwardRef } from "react";
 import type { ReviewState } from "../api/types";
@@ -72,22 +73,60 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
   );
 });
 
-export function StateDot({ state, small }: { state: ReviewState; small?: boolean }) {
+/** 审核状态点；protected 的 draft 额外带一个小锁（docs/07 §2） */
+export function StateDot({
+  state,
+  small,
+  locked,
+}: {
+  state: ReviewState;
+  small?: boolean;
+  locked?: boolean;
+}) {
+  const label = locked
+    ? `${t.library.reviewState[state]} · ${t.library.protectedLabel}`
+    : t.library.reviewState[state];
+  const dotClass = cx(s.dot, small && s.dotSmall, s[`dot_${state}`]);
+  if (!locked) return <span className={dotClass} role="img" aria-label={label} />;
   return (
-    <span
-      className={cx(s.dot, small && s.dotSmall, s[`dot_${state}`])}
-      role="img"
-      aria-label={t.library.reviewState[state]}
-    />
+    <span className={s.dotLocked} role="img" aria-label={label}>
+      <span className={dotClass} />
+      <Lock className={cx(s.lock, small && s.lockSmall)} aria-hidden="true" />
+    </span>
   );
 }
 
-export function StateBadge({ state, revision }: { state: ReviewState; revision: number }) {
+export function StateBadge({
+  state,
+  revision,
+  locked,
+  onRevision,
+  revisionLabel,
+}: {
+  state: ReviewState;
+  revision: number;
+  locked?: boolean;
+  /** 修订号是一个按钮（单图视图：切到查看模式的修订历史） */
+  onRevision?: () => void;
+  revisionLabel?: string;
+}) {
   return (
     <span className={cx(s.stateBadge, s[`stateBadge_${state}`])}>
       <StateDot state={state} />
       {t.library.reviewState[state]}
-      <span className={s.stateRevision}>· {t.library.revision(revision)}</span>
+      {locked ? <Lock className={s.lock} role="img" aria-label={t.library.protectedLabel} /> : null}
+      {onRevision ? (
+        <button
+          type="button"
+          className={cx(s.stateRevision, s.stateRevisionButton)}
+          aria-label={revisionLabel}
+          onClick={onRevision}
+        >
+          · {t.library.revision(revision)}
+        </button>
+      ) : (
+        <span className={s.stateRevision}>· {t.library.revision(revision)}</span>
+      )}
     </span>
   );
 }

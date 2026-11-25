@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from "react";
 import type { UploadEntry } from "../lib/uploadBatches";
 
-export type SettingsSection = "appearance" | "about";
+export type SettingsSection = "appearance" | "review" | "models" | "autofill" | "about";
 
 interface UiState {
   importOpen: boolean;

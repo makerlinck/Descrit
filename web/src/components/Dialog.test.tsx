@@ -115,7 +115,10 @@ describe("设置弹窗与单图视图", () => {
     await screen.findByRole("listbox", { name: t.library.gridLabel });
     act(() => ui.openSettings("about"));
     const dialog = await screen.findByRole("dialog", { name: t.settings.sections.about });
-    expect(within(dialog).getByRole("button", { name: t.settings.sections.about })).toHaveFocus();
+    // 设置弹窗按需加载：焦点在挂载后的 effect 中移入
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: t.settings.sections.about })).toHaveFocus(),
+    );
     expect(isInert(screen.getByRole("listbox", { name: t.library.gridLabel, hidden: true }))).toBe(
       true,
     );

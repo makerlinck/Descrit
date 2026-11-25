@@ -6,6 +6,7 @@ import { useAsset, useCollections, useLibraryStats } from "../api/hooks";
 import type { Collection } from "../api/types";
 import { cx, Kbd } from "../components/ui";
 import { t } from "../i18n/zh";
+import { useCurrentLocation } from "../lib/currentLocation";
 import { TEXT_MAX_LENGTH } from "../lib/filterQuery";
 import { modLabel } from "../lib/keys";
 import { LogoMenu } from "./LogoMenu";
@@ -95,6 +96,7 @@ function stripAsset(search: string): string {
 function GlobalSearch() {
   const location = useLocation();
   const navigate = useNavigate();
+  const currentLocation = useCurrentLocation();
   const [params] = useSearchParams();
   const urlText = params.get("q") ?? "";
   const onLibrary = location.pathname.startsWith("/library");
@@ -119,13 +121,16 @@ function GlobalSearch() {
   }, []);
 
   const apply = (text: string) => {
-    const base = onLibrary ? location.pathname : "/library";
-    const next = new URLSearchParams(onLibrary ? location.search : "");
+    // 去抖期间可能已经切换了范围或筛选：基于当前地址，不用设下定时器时的 location
+    const loc = currentLocation();
+    const here = loc.pathname.startsWith("/library");
+    const base = here ? loc.pathname : "/library";
+    const next = new URLSearchParams(here ? loc.search : "");
     if (text.trim()) next.set("q", text.trim().slice(0, TEXT_MAX_LENGTH));
     else next.delete("q");
     next.delete("asset");
     const q = next.toString();
-    navigate(`${base}${q ? `?${q}` : ""}`, { replace: onLibrary });
+    navigate(`${base}${q ? `?${q}` : ""}`, { replace: here });
   };
 
   return (

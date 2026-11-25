@@ -1,22 +1,35 @@
 // 外壳：通栏顶栏 + 左侧导航 + 主区域（docs/07 §3）。
 import { useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Outlet, useNavigate } from "react-router";
 import { connectEvents } from "../api/events";
 import type { Job } from "../api/types";
 import { UnlockDialog } from "../auth/UnlockDialog";
 import { showToast, Toaster } from "../components/toast";
-import { ImportPanel } from "../features/import/ImportPanel";
 import { jobLabel, jobResultText } from "../features/jobs/jobText";
-import { SettingsDialog } from "../features/settings/SettingsDialog";
 import { t } from "../i18n/zh";
 import { isModalOpen } from "../lib/keys";
 import { entriesFromDataTransfer } from "../lib/uploadBatches";
 import s from "./AppShell.module.css";
 import { NavRail } from "./NavRail";
 import { TopBar } from "./TopBar";
-import { ui } from "./uiStore";
+import { ui, useUi } from "./uiStore";
+
+// 导入面板与设置弹窗按需加载；第一次打开后保持挂载（导入面板关闭后保留上一次的结果）
+const ImportPanel = lazy(() =>
+  import("../features/import/ImportPanel").then((m) => ({ default: m.ImportPanel })),
+);
+const SettingsDialog = lazy(() =>
+  import("../features/settings/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
+);
+
+/** 第一次为真之后一直为真 */
+function useOnceTrue(v: boolean): boolean {
+  const [seen, setSeen] = useState(v);
+  if (v && !seen) setSeen(true);
+  return seen || v;
+}
 
 function hasFiles(e: DragEvent): boolean {
   return Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -93,6 +106,8 @@ function useLiveEvents() {
 export function AppShell() {
   const dragging = useWindowDrop();
   useLiveEvents();
+  const importLoaded = useOnceTrue(useUi((st) => st.importOpen));
+  const settingsLoaded = useOnceTrue(useUi((st) => st.settingsOpen));
   return (
     <div className={s.shell}>
       <TopBar />
@@ -108,8 +123,10 @@ export function AppShell() {
           </div>
         </div>
       ) : null}
-      <ImportPanel />
-      <SettingsDialog />
+      <Suspense fallback={null}>
+        {importLoaded ? <ImportPanel /> : null}
+        {settingsLoaded ? <SettingsDialog /> : null}
+      </Suspense>
       <UnlockDialog />
       <Toaster />
     </div>
