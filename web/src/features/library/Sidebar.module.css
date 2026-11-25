@@ -167,3 +167,25 @@
   height: 40px;
   padding-top: var(--space-2);
 }
+
+.lockCount {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--space-4);
+  font-size: var(--font-size-xs);
+  color: var(--state-protected);
+}
+
+.lockCount svg {
+  width: 10px;
+  height: 10px;
+}
+
+.pendingIcon {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border: 1.5px dashed var(--diff-add);
+  border-radius: 50%;
+}

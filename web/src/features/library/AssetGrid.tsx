@@ -33,6 +33,10 @@ const FALLBACK_RECT = { width: 1200, height: 800 };
 
 export interface GridHandle {
   scrollToIndex: (index: number) => void;
+  /** 滚动到让第 index 项所在的行位于顶部 */
+  scrollToIndexStart: (index: number) => void;
+  /** 视口中可见的第一项与最后一项（按位置计算，不依赖 DOM） */
+  visibleRange: () => { first: number; last: number };
   focus: () => void;
   getScrollTop: () => number;
   /** 节点是否在网格内（用于判断按键是否来自网格） */
@@ -101,7 +105,14 @@ const Card = memo(function Card({
           draggable={false}
         />
         <span className={s.hoverInfo}>
-          {formatDimensions(asset.width, asset.height)} · {formatMime(asset.mime)}
+          <span>
+            {formatDimensions(asset.width, asset.height)} · {formatMime(asset.mime)}
+          </span>
+          {asset.tags_preview.length > 0 ? (
+            <span className={s.hoverTags}>
+              {t.library.hoverTags(asset.tags_preview, asset.tag_count - asset.tags_preview.length)}
+            </span>
+          ) : null}
         </span>
         {selected ? (
           <span className={s.check} aria-hidden="true">
@@ -121,7 +132,7 @@ const Card = memo(function Card({
         ) : null}
       </div>
       <div className={s.caption}>
-        <StateDot state={asset.review_state} small />
+        <StateDot state={asset.review_state} small locked={asset.protected} />
         <span className={s.title} title={asset.title}>
           {asset.title}
         </span>
@@ -204,11 +215,24 @@ export function AssetGrid({
       scrollToIndex: (index: number) => {
         virtualizer.scrollToIndex(Math.floor(index / cols), { align: "auto" });
       },
+      scrollToIndexStart: (index: number) => {
+        // 直接按行高计算：刚替换列表数据时虚拟列表的总高度可能还没更新，scrollToIndex 会被截到旧的高度
+        const el = scrollRef.current;
+        if (el) el.scrollTop = GRID_PADDING + Math.floor(index / cols) * rowHeight;
+      },
+      visibleRange: () => {
+        const el = scrollRef.current;
+        const top = el?.scrollTop ?? 0;
+        const height = el && el.clientHeight > 0 ? el.clientHeight : FALLBACK_RECT.height;
+        const firstRow = Math.max(0, Math.floor((top - GRID_PADDING) / rowHeight));
+        const lastRow = Math.max(firstRow, Math.floor((top + height - GRID_PADDING) / rowHeight));
+        return { first: firstRow * cols, last: (lastRow + 1) * cols - 1 };
+      },
       focus: () => scrollRef.current?.focus({ preventScroll: true }),
       getScrollTop: () => scrollRef.current?.scrollTop ?? 0,
       contains: (node: Node | null) => !!node && !!scrollRef.current?.contains(node),
     }),
-    [virtualizer, cols],
+    [virtualizer, cols, rowHeight],
   );
 
   // ---------- 鼠标 ----------

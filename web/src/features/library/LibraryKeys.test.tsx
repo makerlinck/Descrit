@@ -76,6 +76,8 @@ describe("单键快捷键只在网格中生效", () => {
     await user.keyboard(" ");
     await user.keyboard("{Enter}");
     await waitFor(() => expect(router.state.location.search).toContain("asset="));
+    // 单图视图按需加载：出现后再按 Esc
+    await screen.findByRole("listbox", { name: t.viewer.filmstripLabel });
     await user.keyboard("{Escape}");
     await waitFor(() => expect(router.state.location.search).not.toContain("asset="));
 

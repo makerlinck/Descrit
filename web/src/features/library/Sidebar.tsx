@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Funnel,
   Images,
+  Lock,
   MoreHorizontal,
   Plus,
   Trash2,
@@ -181,10 +182,13 @@ export function Sidebar({
   scope,
   filter,
   onScope,
+  inert,
 }: {
   scope: LibraryScope;
   filter: LibraryFilter;
   onScope: (scope: LibraryScope, filter?: LibraryFilter) => void;
+  /** 单图视图盖在资源库上时不可交互（Tab 不进入被遮住的侧栏） */
+  inert?: boolean;
 }) {
   const stats = useLibraryStats();
   const collections = useCollections();
@@ -218,6 +222,10 @@ export function Sidebar({
       Object.keys(conditions).length === 1
     );
   };
+  const pendingActive =
+    scope.kind === "all" &&
+    conditions.has_pending_proposals === true &&
+    Object.keys(conditions).length === 1;
 
   const commitCreate = (name: string, kind: Collection["kind"], parentId: string | null) => {
     setEditing(null);
@@ -427,7 +435,7 @@ export function Sidebar({
 
   const st = stats.data;
   return (
-    <aside className={s.sidebar}>
+    <aside className={s.sidebar} inert={inert}>
       <div className={s.scroll}>
         <section className={s.section}>
           <h3 className={s.sectionTitle}>{t.library.quickFilters}</h3>
@@ -443,7 +451,12 @@ export function Sidebar({
                 <span className={s.count}>{st ? formatCount(st.active) : ""}</span>
               </button>
             </li>
-            {REVIEW_STATES.map((state) => (
+            {REVIEW_STATES.filter(
+              // derived、sampled 计数为 0 时不显示（plan §4.3）
+              (state) =>
+                !(state === "derived" || state === "sampled") ||
+                (st?.by_review_state[state] ?? 0) > 0,
+            ).map((state) => (
               <li key={state}>
                 <button
                   type="button"
@@ -455,13 +468,36 @@ export function Sidebar({
                   <span className={s.dotSlot}>
                     <StateDot state={state} />
                   </span>
-                  <span className={cx(s.name, s.mono)}>{t.library.reviewState[state]}</span>
+                  <span className={cx(s.name, s.mono)}>
+                    {t.library.reviewState[state]}
+                    {state === "draft" && st && st.draft_protected > 0 ? (
+                      <span className={s.lockCount} title={t.library.protectedLabel}>
+                        <Lock aria-hidden="true" />
+                        {formatCount(st.draft_protected)}
+                      </span>
+                    ) : null}
+                  </span>
                   <span className={s.count}>
                     {st ? formatCount(st.by_review_state[state]) : ""}
                   </span>
                 </button>
               </li>
             ))}
+            <li>
+              <button
+                type="button"
+                className={cx(s.row, s.rowButton, pendingActive && s.active)}
+                onClick={() =>
+                  onScope({ kind: "all" }, { ...emptyFilter, hasPendingProposals: true })
+                }
+              >
+                <span className={s.dotSlot}>
+                  <span className={s.pendingIcon} aria-hidden="true" />
+                </span>
+                <span className={s.name}>{t.library.pendingProposals}</span>
+                <span className={s.count}>{st ? formatCount(st.with_pending_proposals) : ""}</span>
+              </button>
+            </li>
           </ul>
         </section>
 

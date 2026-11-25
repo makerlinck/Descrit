@@ -1,0 +1,61 @@
+.form {
+  display: flex;
+  flex-direction: column;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 0;
+  padding: var(--space-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-default);
+  min-width: 0;
+}
+
+.row:last-of-type {
+  border-bottom: none;
+}
+
+.label {
+  width: 140px;
+  flex: none;
+  padding: 0;
+  float: left;
+  font-weight: var(--font-weight-medium);
+}
+
+.value {
+  font-family: var(--font-mono);
+}
+
+.control {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.checks {
+  display: inline-flex;
+  gap: var(--space-6);
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.number {
+  width: 96px;
+  font-family: var(--font-mono);
+}
+
+.invalid {
+  border-color: var(--issue-default);
+}
+
+.muted {
+  color: var(--text-tertiary);
+}

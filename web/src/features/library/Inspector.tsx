@@ -1,10 +1,12 @@
 // 右侧检查器：单选显示详情，多选显示计数与缩略图（plan §4.3）。
 import { Folder, X } from "lucide-react";
 import { useState } from "react";
+import { useBaseline } from "../../api/annotation";
 import { thumbUrl } from "../../api/client";
 import { errorText } from "../../api/errorText";
 import { useAsset, usePatchAsset } from "../../api/hooks";
 import type { AssetDetail, AssetSummary, Source } from "../../api/types";
+import { BaselineSummary } from "../../components/BaselineSummary";
 import { showToast } from "../../components/toast";
 import { Button, cx, IconButton, StateBadge, StateDot, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
@@ -164,6 +166,8 @@ function TitleEditor({ detail }: { detail: AssetDetail }) {
 
 function Single({ id, onOpenCollection }: { id: string; onOpenCollection: (id: string) => void }) {
   const asset = useAsset(id);
+  const baseline = useBaseline(id);
+  const b = baseline.data?.asset_id === id ? baseline.data : undefined;
   const d = asset.data;
   return (
     <div className={s.single}>
@@ -178,9 +182,24 @@ function Single({ id, onOpenCollection }: { id: string; onOpenCollection: (id: s
               <span className={s.short}>{shortHash(d.asset_id)}</span>
             </div>
             <div className={s.badgeRow}>
-              <StateBadge state={d.review_state} revision={d.revision} />
+              <StateBadge
+                state={b?.review_state ?? d.review_state}
+                revision={b?.revision ?? d.revision}
+                locked={
+                  (b?.protected ?? d.protected) && (b?.review_state ?? d.review_state) === "draft"
+                }
+              />
             </div>
           </div>
+          {b && b.review_state !== "empty" ? (
+            <section className={s.block}>
+              <h4 className={s.blockTitle}>
+                {t.inspector.baseline}{" "}
+                <span className={s.blockCount}>{t.library.revision(b.revision)}</span>
+              </h4>
+              <BaselineSummary content={b.content} terms={b.terms} small />
+            </section>
+          ) : null}
           <section className={s.block}>
             <h4 className={s.blockTitle}>{t.inspector.file}</h4>
             <FileInfo asset={d} />
@@ -239,7 +258,7 @@ function Multi({
           <div key={a.asset_id} className={s.thumb}>
             <img src={thumbUrl(a.asset_id)} alt="" draggable={false} />
             <span className={s.thumbDot}>
-              <StateDot state={a.review_state} small />
+              <StateDot state={a.review_state} small locked={a.protected} />
             </span>
           </div>
         ))}
@@ -259,7 +278,7 @@ function Multi({
         <ul className={s.selectedList}>
           {loadedSelected.slice(0, 200).map((a) => (
             <li key={a.asset_id} className={s.selectedItem}>
-              <StateDot state={a.review_state} small />
+              <StateDot state={a.review_state} small locked={a.protected} />
               <span className={s.selectedTitle}>{a.title}</span>
               <span className={s.selectedMeta}>
                 {t.library.reviewState[a.review_state]} · {t.library.revision(a.revision)}
@@ -282,6 +301,7 @@ export function Inspector({
   onSelectAll,
   onClear,
   onOpenCollection,
+  inert,
 }: {
   singleId: string | null;
   count: number;
@@ -292,9 +312,11 @@ export function Inspector({
   onSelectAll: () => void;
   onClear: () => void;
   onOpenCollection: (id: string) => void;
+  /** 单图视图盖在资源库上时不可交互 */
+  inert?: boolean;
 }) {
   return (
-    <aside className={s.inspector} aria-label={t.inspector.label}>
+    <aside className={s.inspector} aria-label={t.inspector.label} inert={inert}>
       {singleId ? (
         <Single id={singleId} onOpenCollection={onOpenCollection} />
       ) : count > 1 ? (

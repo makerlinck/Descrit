@@ -1,9 +1,10 @@
 // 资源库（S1）：侧栏 · 筛选栏 + 虚拟网格 + 批量操作条 · 检查器；单图视图叠加在上面，
 // 关闭后网格的滚动位置与选择保持不变（plan §4.3）。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { errorText } from "../../api/errorText";
 import {
+  registerListViewport,
   useAssetPages,
   useCollectionMembers,
   useCollections,
@@ -29,7 +30,7 @@ import {
   selectedCount,
   toSelection,
 } from "../../lib/selection";
-import { Viewer } from "../viewer/Viewer";
+import { AnnotateDialog } from "./AnnotateDialog";
 import { AssetGrid, type GridHandle } from "./AssetGrid";
 import { BatchBar } from "./BatchBar";
 import { FilterBar, THUMB_MAX, THUMB_MIN } from "./FilterBar";
@@ -37,7 +38,28 @@ import { Inspector } from "./Inspector";
 import s from "./LibraryPage.module.css";
 import { QuickPreview } from "./QuickPreview";
 import { Sidebar } from "./Sidebar";
+import type { TagFilterHandle } from "./TagFilterInput";
 import { useLibraryView } from "./useLibraryView";
+
+// 单图视图（含标注模式）按需加载（plan §4.4「代码分割」）；资源库显示后空闲时预先加载，
+// 第一次打开时不必等待下载
+const loadViewer = () => import("../viewer/Viewer");
+const Viewer = lazy(() => loadViewer().then((m) => ({ default: m.Viewer })));
+
+function useIdlePreload(load: () => Promise<unknown>) {
+  useEffect(() => {
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(() => void load(), { timeout: 3000 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const id = setTimeout(() => void load(), 2000);
+    return () => clearTimeout(id);
+  }, [load]);
+}
 
 const THUMB_KEY = "descrit.thumbSize";
 const DEFAULT_THUMB = 136;
@@ -53,6 +75,7 @@ function readThumbSize(): number {
 }
 
 export function LibraryPage() {
+  useIdlePreload(loadViewer);
   const { view, scope, setFilter, setSort, goScope, openAssetId } = useLibraryView();
   const navigate = useNavigate();
   const location = useLocation();
@@ -62,6 +85,8 @@ export function LibraryPage() {
   const [selection, setSelection] = useState<SelectionModel>(emptySelection);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [annotateSel, setAnnotateSel] = useState<Selection | null>(null);
+  const tagInput = useRef<TagFilterHandle>(null);
   const cols = useRef(1);
   const grid = useRef<GridHandle>(null);
 
@@ -71,6 +96,28 @@ export function LibraryPage() {
   const pages = useAssetPages(query);
   const { items, total, hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
   const ids = useMemo(() => items.map((a) => a.asset_id), [items]);
+
+  // 刷新不能接上时按视口深度重拉，并按第一个可见资源恢复滚动位置（plan §4.4）
+  const idsRef = useRef(ids);
+  idsRef.current = ids;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 按查询内容登记
+  useEffect(
+    () =>
+      registerListViewport(query, () => {
+        const g = grid.current;
+        if (!g) return null;
+        const { first, last } = g.visibleRange();
+        return {
+          firstId: idsRef.current[first] ?? null,
+          lastIndex: last,
+          restore: (id) => {
+            const i = idsRef.current.indexOf(id);
+            if (i >= 0) grid.current?.scrollToIndexStart(i);
+          },
+        };
+      }),
+    [queryKey],
+  );
 
   // 筛选、范围或排序变化时清空选择
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在查询变化时触发
@@ -133,6 +180,10 @@ export function LibraryPage() {
     runBatch((sel) => restoreMut.mutateAsync(sel), t.selection.countResult.restored);
   const doAdd = (id: string) =>
     runBatch((sel) => addMut.mutateAsync({ id, selection: sel }), t.selection.countResult.added);
+  const doAnnotate = () => {
+    const sel = toSelection(selection, assetFilter);
+    if (sel) setAnnotateSel(sel);
+  };
   const doRemove = () => {
     if (scope.kind !== "collection") return;
     runBatch(
@@ -161,8 +212,20 @@ export function LibraryPage() {
       const q = p.toString();
       navigate(`${location.pathname}${q ? `?${q}` : ""}`, { replace: true });
     }
-    requestAnimationFrame(() => grid.current?.focus());
   }, [navigate, location]);
+
+  // 单图视图关闭之后焦点回到网格。不论怎样关闭（Esc、浏览器后退、在未保存提示中丢弃、进入所属集合），
+  // 都在 openAssetId 变为空、资源库的 inert 已经去掉之后再聚焦：inert 期间 focus() 不生效。
+  // 焦点已经在别处（不是 body）时不抢
+  const viewerWasOpen = useRef(!!openAssetId);
+  useEffect(() => {
+    const open = !!openAssetId;
+    if (viewerWasOpen.current && !open) {
+      const active = document.activeElement;
+      if (!active || active === document.body) grid.current?.focus();
+    }
+    viewerWasOpen.current = open;
+  }, [openAssetId]);
 
   const switchViewer = useCallback(
     (id: string) => {
@@ -264,6 +327,10 @@ export function LibraryPage() {
             doTrashRef.current();
           }
           break;
+        case "/":
+          e.preventDefault();
+          tagInput.current?.focus();
+          break;
       }
     };
     window.addEventListener("keydown", onKey);
@@ -277,8 +344,9 @@ export function LibraryPage() {
 
   return (
     <div className={s.page}>
-      <Sidebar scope={scope} filter={view.filter} onScope={goScope} />
-      <div className={s.center}>
+      {/* 单图视图盖在资源库上时，被遮住的部分不可交互（Tab、读屏都不进入） */}
+      <Sidebar scope={scope} filter={view.filter} onScope={goScope} inert={!!openAssetId} />
+      <div className={s.center} inert={!!openAssetId}>
         <FilterBar
           filter={view.filter}
           sort={view.sort}
@@ -297,6 +365,7 @@ export function LibraryPage() {
           }}
           trash={scope.kind === "trash"}
           onEmptyTrash={() => setConfirmEmpty(true)}
+          tagInput={tagInput}
         />
         <div className={s.gridArea}>
           <AssetGrid
@@ -330,10 +399,12 @@ export function LibraryPage() {
             onTrash={doTrash}
             onRestore={doRestore}
             onClear={() => setSelection(clearSelection())}
+            onAnnotate={doAnnotate}
           />
         </div>
       </div>
       <Inspector
+        inert={!!openAssetId}
         singleId={singleId}
         count={count}
         total={total}
@@ -345,21 +416,30 @@ export function LibraryPage() {
         onOpenCollection={(id) => goScope({ kind: "collection", collectionId: id })}
       />
       {openAssetId ? (
-        <Viewer
-          assetId={openAssetId}
-          items={items}
-          total={total}
-          hasNextPage={hasNextPage}
-          fetchNextPage={fetchMore}
-          queueLabel={scopeLabel}
-          onNavigate={switchViewer}
-          onClose={closeViewer}
-          onOpenCollection={(id) => goScope({ kind: "collection", collectionId: id })}
-        />
+        <Suspense fallback={null}>
+          <Viewer
+            assetId={openAssetId}
+            items={items}
+            total={total}
+            hasNextPage={hasNextPage}
+            fetchNextPage={fetchMore}
+            queueLabel={scopeLabel}
+            onNavigate={switchViewer}
+            onClose={closeViewer}
+            onOpenCollection={(id) => goScope({ kind: "collection", collectionId: id })}
+          />
+        </Suspense>
       ) : null}
       {previewAsset ? (
         <QuickPreview asset={previewAsset} onClose={() => setPreviewId(null)} />
       ) : null}
+      <AnnotateDialog
+        open={annotateSel !== null}
+        selection={annotateSel}
+        count={count}
+        onClose={() => setAnnotateSel(null)}
+        onStarted={() => setSelection(clearSelection())}
+      />
       <ConfirmDialog
         open={confirmEmpty}
         title={t.library.emptyTrashConfirmTitle}

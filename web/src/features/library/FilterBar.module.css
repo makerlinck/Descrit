@@ -1,13 +1,226 @@
-.bar {
+.wrap {
   display: flex;
-  align-items: center;
-  gap: var(--space-5);
-  min-height: 48px;
+  flex-direction: column;
+  gap: var(--space-4);
   padding: var(--space-4) var(--space-6);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
   flex: none;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  min-height: 28px;
   flex-wrap: wrap;
+}
+
+/* 词条 chip 输入（design/ui-v1 S1：通栏，包含 / 排除 chip，带分类色） */
+.tagRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-height: 32px;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-app);
+}
+
+.tagRow:focus-within {
+  border-color: var(--focus-ring);
+}
+
+.tagIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.tagChip {
+  --chip-color: var(--text-primary);
+  --chip-bg: var(--cat-general-bg);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 22px;
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-radius: var(--radius-xs);
+  background: var(--chip-bg);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.tagChip[data-category="character"] {
+  --chip-color: var(--cat-character);
+  --chip-bg: var(--cat-character-bg);
+}
+
+.tagChip[data-category="copyright"] {
+  --chip-color: var(--cat-copyright);
+  --chip-bg: var(--cat-copyright-bg);
+}
+
+.tagChip[data-category="artist"] {
+  --chip-color: var(--cat-artist);
+  --chip-bg: var(--cat-artist-bg);
+}
+
+.tagChip[data-category="meta"] {
+  --chip-color: var(--cat-meta);
+  --chip-bg: var(--cat-meta-bg);
+}
+
+.tagChip[data-category="unknown"] {
+  --chip-color: var(--cat-unknown);
+}
+
+.tagChipExclude {
+  --chip-color: var(--diff-remove);
+  --chip-bg: var(--diff-remove-bg);
+}
+
+.tagChipPrefix {
+  padding: 0 2px;
+  border-radius: 2px;
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+.tagChipPrefix:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.tagChipName {
+  font-family: var(--font-mono);
+  color: var(--chip-color);
+  white-space: pre;
+}
+
+.tagChipExclude .tagChipName {
+  text-decoration: line-through;
+}
+
+.tagChipRemove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 2px;
+  color: var(--text-tertiary);
+}
+
+.tagChipRemove:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.tagChipRemove svg {
+  width: 12px;
+  height: 12px;
+}
+
+.tagInputWrap {
+  position: relative;
+  flex: 1;
+  min-width: 120px;
+}
+
+.tagInput {
+  width: 100%;
+  height: 26px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  outline: none;
+}
+
+.tagSuggest {
+  position: absolute;
+  z-index: 40;
+  left: 0;
+  top: calc(100% + 6px);
+  width: 320px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: var(--space-2);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+
+.tagOption {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: 28px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.tagOptionActive {
+  background: var(--bg-hover);
+}
+
+.tagOptionName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.tagOptionMeta {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+.catDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  flex: none;
+  background: var(--cat-general);
+}
+
+.catDot[data-category="character"] {
+  background: var(--cat-character);
+}
+
+.catDot[data-category="copyright"] {
+  background: var(--cat-copyright);
+}
+
+.catDot[data-category="artist"] {
+  background: var(--cat-artist);
+}
+
+.catDot[data-category="meta"] {
+  background: var(--cat-meta);
+}
+
+.catDot[data-category="unknown"] {
+  background: var(--cat-unknown);
+}
+
+.pendingIcon {
+  width: 8px;
+  height: 8px;
+  border: 1.5px dashed var(--diff-add);
+  border-radius: 50%;
+  flex: none;
 }
 
 .filters {

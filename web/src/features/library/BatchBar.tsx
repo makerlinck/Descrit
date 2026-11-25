@@ -1,5 +1,13 @@
-// 批量操作条：加入集合、移出当前集合（位于手动集合时）、移入回收站；回收站中为恢复（plan §4.3）。
-import { CircleCheck, Folder, FolderMinus, FolderPlus, RotateCcw, Trash2 } from "lucide-react";
+// 批量操作条：加入集合、运行标注、移出当前集合（位于手动集合时）、移入回收站；回收站中为恢复（plan §4.3）。
+import {
+  CircleCheck,
+  Folder,
+  FolderMinus,
+  FolderPlus,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { useCollections } from "../../api/hooks";
 import type { Collection } from "../../api/types";
@@ -38,6 +46,7 @@ export function BatchBar({
   onTrash,
   onRestore,
   onClear,
+  onAnnotate,
 }: {
   count: number;
   total: number;
@@ -49,6 +58,7 @@ export function BatchBar({
   onTrash: () => void;
   onRestore: () => void;
   onClear: () => void;
+  onAnnotate: () => void;
 }) {
   const collections = useCollections();
   const options = useMemo(() => manualOptions(collections.data ?? []), [collections.data]);
@@ -107,6 +117,15 @@ export function BatchBar({
               ))}
             </div>
           </Popover>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Sparkles />}
+            onClick={onAnnotate}
+            disabled={busy}
+          >
+            {t.selection.runAnnotate}
+          </Button>
           {inManualCollection ? (
             <Button
               size="sm"
