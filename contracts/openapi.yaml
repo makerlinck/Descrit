@@ -1792,7 +1792,7 @@ components:
           description: |
             调用 retry 是否有意义：status=failed 的任务，或含有可重试失败项的已结束任务为 true。
             只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
-            annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。
+            annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
         result:
           description: 结束后的结构化结果；界面文案由前端生成
           oneOf:
