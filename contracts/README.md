@@ -26,6 +26,8 @@
 | 鉴权 | 会话 cookie `descrit_session`（浏览器），或 `Authorization: Bearer <token>`（脚本）。`/api/health`、`POST /api/session` 与 `DELETE /api/session` 除外 |
 | 启动 token | 服务启动时打印 `http://<host>:<port>/#token=<token>`；前端读取 URL 片段中的 token 换取会话，然后移除片段 |
 | Host 校验 | 只接受 loopback 名称（`127.0.0.1`、`localhost`、`[::1]`）与配置中的 `allowed_hosts`，防止 DNS rebinding。校验失败时所有路由（含 `/api/health`、`/media`、静态文件）返回 403 `forbidden` |
+| Host 校验的声明方式 | 这是全局规则，不在每个接口上重复声明 403；契约测试单独覆盖 |
+| WebSocket Origin | `/api/events` 握手时校验 Origin，不一致返回 403（已在接口上声明） |
 | 非法路径参数 | `asset_id` 或 ULID 格式不合法时返回 404 `not_found` |
 | ID | `asset_id` 为 SHA-256 小写十六进制；其它 ID 为 ULID |
 | 时间 | RFC 3339 UTC，以 `Z` 结尾 |
