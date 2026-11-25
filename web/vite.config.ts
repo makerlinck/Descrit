@@ -3,9 +3,10 @@ import react from "@vitejs/plugin-react";
 import type { ProxyOptions } from "vite";
 import { defineConfig } from "vitest/config";
 
-/** 许可在构建时从 package.json 读入（关于页显示）；它是构建事实，不来自接口 */
+/** 许可与版本在构建时从 package.json 读入：许可显示在关于页，版本供 mock 的 /api/meta 使用 */
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as {
   license?: string;
+  version?: string;
 };
 
 /** npm run dev 代理到的后端；环境变量 DESCRIT_BACKEND 可以覆盖 */
@@ -27,6 +28,7 @@ export default defineConfig(({ mode }) => ({
   plugins: [react()],
   define: {
     __APP_LICENSE__: JSON.stringify(pkg.license ?? ""),
+    __APP_VERSION__: JSON.stringify(pkg.version ?? ""),
   },
   // mock 模式额外提供 MSW 的 Service Worker 脚本；生产构建不包含它
   publicDir: mode === "mock" ? "public-mock" : false,

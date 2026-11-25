@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Descrit API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）。
 

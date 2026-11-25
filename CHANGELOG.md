@@ -4,7 +4,7 @@
 
 Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`，前端 `package.json` 与之保持一致。
 
-## [Unreleased]
+## [0.2.0] - 2026-11-25
 
 ### 新增（M1 · 资源库，服务器形态）
 

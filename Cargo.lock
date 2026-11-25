@@ -422,7 +422,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "descrit-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "descrit-app",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "descrit-domain",
  "thiserror",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-jobs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "descrit-app",
  "descrit-domain",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-query"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "descrit-app",
  "descrit-domain",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "descrit-app",
  "descrit-domain",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "descrit-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "descrit-app",
  "descrit-domain",
