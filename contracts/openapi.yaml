@@ -3,13 +3,14 @@ info:
   title: Descrit API
   version: 0.3.0-dev
   description: |
-    Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）与 M2a（标注与权威，第一部分）。
+    Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）、M2a 与 M2b（标注与权威）。
 
     - info.version 为下一个发布版本加 `-dev`：契约先于实现合入 main，发布时与 Cargo / package.json 一起改为 0.3.0；
     - 1.0 之前不保证兼容：前后端同仓、同版本发布，契约随时可以不兼容地修改；
     - 契约的修改只在 main 分支上进行，规则见 contracts/README.md；
     - 所有时间为 RFC 3339 UTC（以 Z 结尾）；
-    - asset_id 为原始字节的 SHA-256 小写十六进制；term_id 为正整数；model_id 为模型目录名；其它 ID 为 ULID；
+    - asset_id 为原始字节的 SHA-256 小写十六进制；term_id、reference_term_id 为正整数；model_id 为模型目录名；
+      其它 ID（含 entity_id、batch_id、issue_id、vocabulary_id、group_id）为 ULID；
     - 错误一律返回 Error 结构，HTTP 状态码见各接口。
 
 servers:
@@ -31,6 +32,10 @@ tags:
   - name: annotation
   - name: models
   - name: settings
+  - name: entities
+  - name: references
+  - name: review
+  - name: issues
   - name: media
   - name: events
 
@@ -594,14 +599,37 @@ paths:
       summary: 词条自动补全与浏览
       description: |
         - 提供 `q` 时为自动补全：先匹配前缀，再匹配包含；两组内部都按 usage 降序、name 升序。
-          匹配在「近似键」上进行（见 TermName），同时匹配词条名与别名；通过别名命中时 matched_alias 为该别名。
+          匹配在「近似键」上进行（见 TermName），同时匹配词条名、别名，以及与之等价的参考词条的名称；
+          通过别名命中时 matched_alias 为该别名，通过等价的参考词条命中时 matched_equivalent 为该名称。
           只返回前 `limit` 项，next_cursor 恒为 null；
-        - 不提供 `q` 时按 name 升序浏览，游标分页。
+        - 不提供 `q` 时为浏览（词表浏览器 S9）：按 sort 排序、游标分页，可以用 contains 筛选；
+        - 两种方式默认都不返回已弃用的词条（include_deprecated）；
+        - 这里只有资源库词表（用户建立的、以及基准中用到的词条）。参考词库的建议另由 `GET /api/reference-terms` 提供，
+          两者在客户端合并（资源库词条在前）。
       parameters:
         - name: q
           in: query
           required: false
           schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: in_use
+          in: query
+          required: false
+          description: 为 true 时只返回 usage > 0 的词条（补全范围「仅资源库中使用的词条」，界面的默认值）
+          schema: { type: boolean, default: false }
+        - name: contains
+          in: query
+          required: false
+          description: 只用于浏览（与 q 同时提供时 400）：近似键包含此文本（同样换算为近似键）的词条名或别名
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: sort
+          in: query
+          required: false
+          description: 只用于浏览：name 为按名称升序，usage 为按 usage 降序（同值按名称升序）
+          schema: { type: string, enum: [name, usage], default: name }
+        - name: include_deprecated
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
         - name: category
           in: query
           required: false
@@ -695,7 +723,13 @@ paths:
         - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
         - remove_aliases 中不存在的别名忽略；
         - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环：409 `conflict`；
-        - M2a 不能修改词条名，也不能删除词条。
+        - category 与已关联实体的 kind 不再对应时：409 `conflict`（先解除关联）；
+        - deprecated / replaced_by：弃用不改动任何基准（docs/02 §3.1）。replaced_by 只能在 deprecated 为 true 时设置，
+          不得是自身或已弃用的词条（400）；取消弃用时 replaced_by 一并清除；
+        - mirror_of 是对称的：设置 A 的镜像为 B 时 B 的镜像也设为 A；任一方已有其它镜像：409 `conflict`；null 清除双方；
+          与等价组的约束冲突（互为镜像的词条不能等价）：409 `conflict`；
+        - 不能修改词条名，也不能删除词条。同一个东西的多个写法用等价关系表达（`POST /api/equivalences`），
+          需要时再用「统一资源库中的词条记录」改写基准。
       requestBody:
         required: true
         content:
@@ -741,7 +775,10 @@ paths:
         - 规范化后内容为空的提交，结果状态为 empty；
         - verify / save_draft：当前待审提议中被新内容满足的 open 条目记为 accepted，reject 中列出的记为 rejected，其余保持 open；
         - revert / clear：该资源的全部待审提议标为 superseded；
-        - 内容中的词条名若既不是词条也不是别名，自动建为 `unknown` 分类的词条；别名解析为词条名后去重（保留第一次出现的位置）。
+        - 内容中的名称按顺序解析：资源库词条名 → 资源库别名 → 已启用参考词库（按 priority）中、与某个资源库词条等价的参考词条 → 该资源库词条；
+          解析后去重（保留第一次出现的位置）；
+        - 仍未解析的名称建为新的资源库词条，分类依次取自：本次提交接受的提议条目所属提供方的参考词库、
+          第一个含有同名词条的已启用参考词库（映射后的分类；映射为 exclude 的跳过）；都没有时为 `unknown`。
         响应中的 content 是规范化之后的内容，客户端以它为准。
       requestBody:
         required: true
@@ -900,7 +937,9 @@ paths:
         只处理选择中 status=active 的资源，每个资源一个任务项。没有资源时任务立即 done（total 0）。
         - runs 中的 provider 不得重复（400）；model_id 不存在：404；
         - 提交时模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
-        - 任务开始处理资源之前，先把各 run 所用模型的标签表自动导入词表（该标签表此前没有导入过时；规则见 Model.vocabulary_imported），计入 AnnotateResult.imported_terms；
+        - 模型的标签表是一个参考词库（Model.reference_vocabulary_id），**不会**导入资源库词表。提供方输出的名称按顺序解析：
+          资源库词条名 → 资源库别名 → 该模型参考词库中、与资源库词条等价的参考词条 → 该资源库词条；已弃用的词条换成替代词条，没有替代时保持原样；
+          仍未解析的名称只有在被自动填充时才建为资源库词条（分类取自该模型的参考词库），只进入提议的名称不建词条；
         - 每个资源在一个事务内写入：自动填充（至多一个 auto_fill 修订）或待审提议，规则见 docs/02 §4；
         - 只保留置信度不低于本次阈值的标签（加入条目）；不保存完整的概率分布，WD14 不产生 remove 条目；
         - 任务的 resource_class：使用 GPU 执行提供方时为 gpu，否则 cpu。
@@ -1006,6 +1045,705 @@ paths:
         "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  # ======================= M2b · 等价关系 =======================
+  /api/equivalences:
+    post:
+      tags: [terms]
+      operationId: addEquivalence
+      summary: 记录两个词条等价（指同一个东西）
+      description: |
+        a、b 各是一个资源库词条或一个参考词条。等价是对称、可传递的：a 与 b 所在的等价组合并为一组（docs/01「等价」）。
+        - 合并后的组中，每个参考词库至多一个成员（一对一），否则 409 `conflict`（details.reference_vocabulary_id）；
+        - 组中的资源库词条关联到不同的实体、或其中两个互为镜像：409 `conflict`；
+        - 按等价类计算的蕴含关系会因此形成环：409 `conflict`；
+        - a 与 b 相同：400；已在同一组：200，不变。
+        只是词表层面的记录：**不改动任何基准**，随时可以移除（POST /api/equivalences/remove）。
+        筛选与搜索把同一组中的资源库词条当作同一个词条；编译到某个参考词库的命名时（M3），词条换成组中该参考词库的成员，没有时保持原样。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EquivalenceCreate" }
+      responses:
+        "200":
+          description: 合并后的等价组
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EquivalenceGroup" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/equivalences/remove:
+    post:
+      tags: [terms]
+      operationId: removeEquivalence
+      summary: 把一个成员移出它所在的等价组
+      description: 组中只剩一个成员时解散。成员不存在：404；不在任何组中：409 `conflict`。不改动任何基准。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EquivalenceRemove" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EquivalenceRemoveResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/equivalences/{group_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupIdPath"
+    get:
+      tags: [terms]
+      operationId: getEquivalenceGroup
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EquivalenceGroup" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/equivalences/{group_id}/unify/preview:
+    parameters:
+      - $ref: "#/components/parameters/GroupIdPath"
+    post:
+      tags: [terms]
+      operationId: previewUnify
+      summary: 预览「统一资源库中的词条记录」
+      description: 只读。representative 必须是组中的资源库词条，否则 400。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TermUnifyRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TermUnifyPreview" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/equivalences/{group_id}/unify:
+    parameters:
+      - $ref: "#/components/parameters/GroupIdPath"
+    post:
+      tags: [terms]
+      operationId: unifyTerms
+      summary: 统一资源库中的词条记录（以任务执行）
+      description: |
+        可选的整理工具，编译不依赖它。把基准中组内其它资源库词条改写为 representative（docs/02 §3.1）：
+        - 每个改写的基准产生一个修订，action `term_unify`、actor `human`，**审核状态与 protected 不变**；不算抽检批次的事后缺陷；
+          开放批次成员的入批修订随之更新；
+        - 重复时保留靠前的位置，条目的关联词条同样处理；
+        - 被改写掉的词条仍留在词表与等价组中（usage 变为 0）；deprecate_others 为 true 时，同时把它们设为已弃用、替代为 representative，
+          这样以后的提供方输出也会落到 representative 上；
+        - representative 不是组中的资源库词条：400；组中没有其它资源库词条，或同一组已有进行中的统一任务：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TermUnifyRequest" }
+      responses:
+        "202":
+          description: 已创建任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ======================= M2b · 参考词库 =======================
+  /api/reference-vocabularies:
+    get:
+      tags: [references]
+      operationId: listReferenceVocabularies
+      summary: 参考词库（按 priority 升序）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceVocabularyList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [references]
+      operationId: importReferenceVocabulary
+      summary: 导入一个参考词库（CSV / JSON / 每行一个名称）
+      description: |
+        multipart/form-data：`file` 为文件（不超过 64 MiB、500 000 个名称），`options` 为 JSON（ReferenceVocabularyImport）。
+        - 名称按提供方的清理规则处理（TermName）：删除逗号、合并空白，清理后为空的跳过；清理后重复的保留第一个；
+        - 文件中的分类原样保存为来源分类（没有分类列时为空串），初始映射按 options.category_preset：默认 `booru`
+          （0 → general、1 → artist、3 → copyright、4 → character、5 → meta、9 → exclude，其余 → unknown），`none` 为全部 unknown；
+          之后可以用 PATCH 修改 category_map；
+        - 新导入的参考词库排在最后（priority 最大）；可以同时启用多个参考词库；
+        - 不改动资源库词表（分类为 unknown 的词条除外，见 patchReferenceVocabulary）；名称已存在（name 唯一）：409 `conflict`；
+          文件无法解析：400（details.line）。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, options]
+              properties:
+                file: { type: string, format: binary }
+                options: { $ref: "#/components/schemas/ReferenceVocabularyImport" }
+            encoding:
+              options:
+                contentType: application/json
+      responses:
+        "201":
+          description: 已导入
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceVocabulary" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+
+  /api/reference-vocabularies/order:
+    post:
+      tags: [references]
+      operationId: orderReferenceVocabularies
+      summary: 设置参考词库的优先顺序
+      description: |
+        vocabulary_ids 必须正好是全部参考词库、各出现一次，否则 400。顺序决定 priority（第一个为 0）：
+        多个已启用的参考词库有同名词条时，分类与等价查找取优先的那个。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReferenceVocabularyOrder" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceVocabularyList" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/reference-vocabularies/{vocabulary_id}:
+    parameters:
+      - $ref: "#/components/parameters/VocabularyIdPath"
+    get:
+      tags: [references]
+      operationId: getReferenceVocabulary
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceVocabulary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [references]
+      operationId: patchReferenceVocabulary
+      description: |
+        修改名称、是否启用与分类映射（顺序用 POST /api/reference-vocabularies/order）。category_map 整体替换；没有出现的来源分类映射为 unknown。
+        不改动资源库词表中已有分类的词条（它们的分类是资源库自己的数据）；只有分类为 unknown 的资源库词条，
+        在已启用的参考词库中按优先顺序找到同名、且映射为具体分类的词条时，改为该分类（导入、启用、调整顺序、模型登记后同样如此）。
+        名称重复：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReferenceVocabularyPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceVocabulary" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [references]
+      operationId: deleteReferenceVocabulary
+      description: |
+        删除参考词库及其词条；等价组中它的成员一并移除（组只剩一个成员时解散）。资源库词表与基准不受影响。
+        模型登记的参考词库（origin.kind = model）不能删除，只能停用：409 `conflict`。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/reference-terms:
+    get:
+      tags: [references]
+      operationId: listReferenceTerms
+      summary: 参考词条的补全建议与浏览
+      description: |
+        - 提供 `q` 时为补全建议：在 vocabulary_id 指定的参考词库（省略时为全部已启用的）中，先匹配前缀、再匹配包含（近似键），
+          组内按 count 降序、名称升序；只返回前 limit 项，next_cursor 恒为 null。映射为 exclude 的词条不返回；
+        - 不提供 `q` 时为浏览：必须且只能给一个 vocabulary_id，按名称升序、游标分页；
+        - 每项的 library_term 是同名、以它为别名、或与它等价的资源库词条（没有时为 null），客户端据此决定沿用还是新建。
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: vocabulary_id
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/Ulid" }
+          style: form
+          explode: true
+        - name: category
+          in: query
+          required: false
+          description: 可重复；按映射后的分类筛选
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/TermCategory" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          description: 提供 q 时上限为 50
+          schema: { type: integer, minimum: 1, maximum: 500, default: 20 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferenceTermPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ======================= M2b · 实体 =======================
+  /api/entities:
+    get:
+      tags: [entities]
+      operationId: listEntities
+      summary: 实体列表（按 name 升序，游标分页）
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/EntityKind" }
+          style: form
+          explode: true
+        - name: contains
+          in: query
+          required: false
+          description: 名称包含（不区分大小写）
+          schema: { type: string, minLength: 1, maxLength: 120 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EntityPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [entities]
+      operationId: createEntity
+      description: |
+        - 同一 kind 下名称已存在：409 `conflict`；
+        - terms（身份词条）的分类必须与 kind 对应（character / copyright / artist 对应同名分类，object 对应 general），否则 400；
+          已关联到其它实体的词条：409 `conflict`（details.entity_id）；
+        - intrinsics 不得包含身份词条，否则 400；词条不存在：400。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EntityCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Entity" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/entities/{entity_id}:
+    parameters:
+      - $ref: "#/components/parameters/EntityIdPath"
+    get:
+      tags: [entities]
+      operationId: getEntity
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Entity" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [entities]
+      operationId: patchEntity
+      description: 规则同 createEntity；terms、intrinsics 整体替换。kind 不能修改。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EntityPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Entity" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [entities]
+      operationId: deleteEntity
+      description: 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ======================= M2b · 抽检批次 =======================
+  /api/review-batches:
+    get:
+      tags: [review]
+      operationId: listReviewBatches
+      summary: 抽检批次列表（按 created_at 倒序）
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/ReviewBatchStatus" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatchPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [review]
+      operationId: createReviewBatch
+      summary: 发起抽检批次
+      description: |
+        选择中满足入批条件的资源成为成员（docs/02 §5）：status=active、审核状态为 draft 或 derived、且不在其它 open 批次中；其余跳过。
+        按 sample_seed 确定性抽样：成员按 sha256(sample_seed + asset_id) 排序，取前 ceil(成员数 × sample_rate) 个（至少 1 个）。
+        同步完成；成员上限 100 000，超过时 400。没有可以入批的资源：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewBatchCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatch" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/review-batches/preview:
+    post:
+      tags: [review]
+      operationId: previewReviewBatch
+      summary: 预览入批与抽样数量（只读）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewBatchPreviewRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatchPreview" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/review-batches/{batch_id}:
+    parameters:
+      - $ref: "#/components/parameters/BatchIdPath"
+    get:
+      tags: [review]
+      operationId: getReviewBatch
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/review-batches/{batch_id}/members:
+    parameters:
+      - $ref: "#/components/parameters/BatchIdPath"
+    get:
+      tags: [review]
+      operationId: listReviewBatchMembers
+      summary: 批次成员（抽中的在前，各自按 asset_id 升序）
+      parameters:
+        - name: sampled
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: verdict
+          in: query
+          required: false
+          description: 可重复；只作用于抽中的成员
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/BatchVerdict" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatchMemberPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/review-batches/{batch_id}/decide:
+    parameters:
+      - $ref: "#/components/parameters/BatchIdPath"
+    post:
+      tags: [review]
+      operationId: decideReviewBatch
+      summary: 对批次做出决定
+      description: |
+        只有 ReviewBatch.decidable 为 true 时可以决定，否则 409 `conflict`（含批次不是 open）。
+        - 通过（passed）：创建 review_batch 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived 的 active 成员升为 sampled；
+        - 失败（failed）：未抽中的成员不变，开一个 batch_failed 问题。
+        决定之后成员不再占用「同一时间只能在一个 open 批次中」的名额。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/review-batches/{batch_id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/BatchIdPath"
+    post:
+      tags: [review]
+      operationId: cancelReviewBatch
+      summary: 取消 open 的批次
+      description: 已记录的结论与因此 verified 的资源不变；其余成员不变。批次不是 open：409 `conflict`。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/review-batches/{batch_id}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/BatchIdPath"
+    post:
+      tags: [review]
+      operationId: revokeReviewBatch
+      summary: 撤销已通过的批次
+      description: |
+        批次不是 passed：409 `conflict`（升级任务仍在进行时同样 409）。
+        创建 review_batch 任务：当前仍因本批次处于 sampled 的成员回到 draft，protected 恢复为入批时的值；
+        action 为 `batch_revoke`。本批次的 batch_defects 问题随之自动解决。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewBatch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ======================= M2b · 问题队列 =======================
+  /api/issues:
+    get:
+      tags: [issues]
+      operationId: listIssues
+      summary: 问题列表（按 created_at 倒序，游标分页）
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/IssueKind" }
+          style: form
+          explode: true
+        - name: status
+          in: query
+          required: false
+          description: 可重复；默认 open
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/IssueStatus" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssuePage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/issues/stats:
+    get:
+      tags: [issues]
+      operationId: getIssueStats
+      summary: 问题计数（顶栏、导航与问题队列的分组）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssueStats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/issues/dismiss:
+    post:
+      tags: [issues]
+      operationId: dismissIssues
+      summary: 忽略问题
+      description: 只作用于 open 的问题；返回实际改变的数量。忽略之后，自动问题的条件消失时它保持 dismissed；条件再次出现时开一个新的问题。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssueActionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/issues/resolve:
+    post:
+      tags: [issues]
+      operationId: resolveIssues
+      summary: 手动标为已解决
+      description: 只作用于没有自动解决条件的问题（M2b 中为 batch_failed），且状态为 open 或 dismissed；其它忽略。返回实际改变的数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssueActionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/issues/reopen:
+    post:
+      tags: [issues]
+      operationId: reopenIssues
+      summary: 重新打开已忽略的问题
+      description: 只作用于 dismissed 的问题；自动问题只有在条件仍然成立时才重新打开，其它忽略。返回实际改变的数量。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssueActionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /api/events:
     get:
       tags: [events]
@@ -1054,6 +1792,16 @@ paths:
       tags: [media]
       operationId: getOriginal
       summary: 原始文件（原样字节，支持 Range）
+      parameters:
+        - name: download
+          in: query
+          required: false
+          description: |
+            为 true 时响应另带 `Content-Disposition: attachment; filename="<ASCII 回退名>"; filename*=UTF-8''<名称>`，
+            供拖出导出与下载使用。名称 = 资源标题（把 `\ / : * ? " < > |` 与控制字符换成 `_`，去掉首尾空白与末尾的点，
+            截断到 200 字节以内）+ 按 mime 的扩展名（`.jpg` / `.png` / `.webp`，标题已以它结尾时不重复）；
+            标题处理后为空时用 asset_id 的前 12 位。ASCII 回退名把非 ASCII 字符换成 `_`。其余（缓存头、Range）与不带参数时相同。
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: OK
@@ -1116,6 +1864,26 @@ components:
       in: path
       required: true
       schema: { $ref: "#/components/schemas/ModelId" }
+    EntityIdPath:
+      name: entity_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    VocabularyIdPath:
+      name: vocabulary_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    GroupIdPath:
+      name: group_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    BatchIdPath:
+      name: batch_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
     RevisionPath:
       name: revision
       in: path
@@ -1248,7 +2016,7 @@ components:
     ReviewState:
       type: string
       enum: [empty, draft, derived, sampled, verified]
-      description: 见 docs/02 §1。M2a 只产生 empty、draft、verified；derived（M5）与 sampled（M2b）暂时不会出现。
+      description: 见 docs/02 §1。sampled 由抽检批次产生（M2b）；derived 在 M5 之前不会出现。
     AssetStatus:
       type: string
       enum: [active, trashed]
@@ -1309,7 +2077,7 @@ components:
           description: 基准 tags 的前 8 个（按基准顺序），供卡片悬停显示
           items: { type: string }
         pending_proposals: { type: integer, minimum: 0, description: status=pending 的提议数 }
-        issue_count: { type: integer, minimum: 0, description: 问题队列在 M2b 实现，M2a 恒为 0 }
+        issue_count: { type: integer, minimum: 0, description: 该资源 open 的问题数（M2b 中只有 pending_proposals 关联到资源，所以为 0 或 1） }
     AssetDetail:
       type: object
       description: AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。
@@ -1433,17 +2201,24 @@ components:
           maxItems: 50
           description: |
             每个词条都必须命中（AND）。名称去掉首尾空白后按词条名或别名解析（区分大小写、原样匹配）；
-            命中按蕴含关系展开：资源含有该词条，或含有（直接或间接）蕴含它的词条。例如 long_hair 也命中 very_long_hair。
+            命中按等价与蕴含关系展开：资源含有与该词条等价（同一等价组）的任一资源库词条，或含有（直接或间接）蕴含它们的词条。
+            蕴含关系在等价类之间计算：X 蕴含 Y 视为 X 所在的类蕴含 Y 所在的类。例如 long_hair 也命中 very_long_hair。
             无法解析的名称不命中任何资源。
           items: { $ref: "#/components/schemas/TermName" }
         tags_exclude:
           type: array
           maxItems: 50
-          description: 任一词条命中（同样按蕴含关系展开）的资源被排除；无法解析的名称不排除任何资源。
+          description: 任一词条命中（同样按等价与蕴含关系展开）的资源被排除；无法解析的名称不排除任何资源。
           items: { $ref: "#/components/schemas/TermName" }
         has_pending_proposals:
           type: boolean
           description: true 只包含有待审提议的资源；false 只包含没有的
+        has_issues:
+          type: boolean
+          description: true 只包含有 open 问题的资源（M2b 中即 pending_proposals 问题）；false 只包含没有的
+        review_batch:
+          $ref: "#/components/schemas/AssetBatchFilter"
+          description: 只包含该抽检批次的成员（批次不存在时不命中任何资源）
         imported_after: { $ref: "#/components/schemas/Timestamp" }
         imported_before: { $ref: "#/components/schemas/Timestamp" }
         min_width: { type: integer, minimum: 1 }
@@ -1541,7 +2316,7 @@ components:
             sampled: { type: integer, minimum: 0 }
             verified: { type: integer, minimum: 0 }
         draft_protected: { type: integer, minimum: 0, description: draft 中 protected 的数量（包含在 by_review_state.draft 内） }
-        with_issues: { type: integer, minimum: 0, description: M2a 恒为 0 }
+        with_issues: { type: integer, minimum: 0, description: 有 open 问题的 active 资源数 }
         with_pending_proposals: { type: integer, minimum: 0 }
 
     # ---------- 集合 ----------
@@ -1668,7 +2443,7 @@ components:
     # ---------- 任务 ----------
     JobKind:
       type: string
-      enum: [import, trash_purge, annotate]
+      enum: [import, trash_purge, annotate, review_batch, term_unify]
     JobStatus:
       type: string
       enum: [queued, running, done, failed, cancelled]
@@ -1715,7 +2490,7 @@ components:
         purged: { type: integer, minimum: 0 }
     AnnotateResult:
       type: object
-      required: [kind, auto_filled, proposed, unchanged, failed, new_terms, imported_terms]
+      required: [kind, auto_filled, proposed, unchanged, failed, new_terms]
       additionalProperties: false
       description: |
         auto_filled / proposed / unchanged 按「资源 × 提议类型」计数（例如一张图的 tags 自动填充、rating 进入提议，各计 1）；
@@ -1726,19 +2501,25 @@ components:
         proposed: { type: integer, minimum: 0, description: 新建的待审提议 }
         unchanged: { type: integer, minimum: 0, description: 结果与基准一致，或与上一次相同提供方、模型与参数的提议相同，没有写入 }
         failed: { type: integer, minimum: 0 }
-        new_terms: { type: integer, minimum: 0, description: 自动新建的 unknown 词条数 }
-        imported_terms: { type: integer, minimum: 0, description: 本次任务自动导入模型标签表时新建或改了分类的词条数（标签表已导入过时为 0） }
+        new_terms:
+          type: integer
+          minimum: 0
+          description: 本次运行因自动填充而新建的资源库词条数（分类取自模型的参考词库，不在其中的为 unknown）
     JobResult:
       oneOf:
         - { $ref: "#/components/schemas/ImportResult" }
         - { $ref: "#/components/schemas/TrashPurgeResult" }
         - { $ref: "#/components/schemas/AnnotateResult" }
+        - { $ref: "#/components/schemas/ReviewBatchJobResult" }
+        - { $ref: "#/components/schemas/TermUnifyResult" }
       discriminator:
         propertyName: kind
         mapping:
           import: "#/components/schemas/ImportResult"
           trash_purge: "#/components/schemas/TrashPurgeResult"
           annotate: "#/components/schemas/AnnotateResult"
+          review_batch: "#/components/schemas/ReviewBatchJobResult"
+          term_unify: "#/components/schemas/TermUnifyResult"
     Job:
       type: object
       required:
@@ -1766,6 +2547,7 @@ components:
           description: |
             任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
             annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
+            review_batch：批次标题。term_unify：代表词条的名称。
         status: { $ref: "#/components/schemas/JobStatus" }
         resource_class: { $ref: "#/components/schemas/ResourceClass" }
         progress: { $ref: "#/components/schemas/JobProgress" }
@@ -1855,7 +2637,7 @@ components:
       description: |
         词条名或别名，按输入原样保存（docs/01 §3.2「词条文本」）：只去掉首尾空白（去掉后不得为空），
         不做空格与下划线的转换，不改大小写；不得包含逗号与控制字符，经接口传入的名称含有它们时返回 400 `invalid_request`。
-        提供方与模型标签表给出的标签不走这条校验，而是先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，
+        提供方与参考词库给出的标签不走这条校验，而是先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，
         去掉首尾空白；清理后为空的标签丢弃。
         「近似键」= 转小写（Unicode）并把空格换成下划线；两个名称近似键相同而原文不同，即为近似重复。
     TermCategory:
@@ -1868,7 +2650,7 @@ components:
       description: framing 构图类、directional 方向性、quality 画质类、verbatim 渲染时不做字符转换
     TermBrief:
       type: object
-      required: [term_id, name, category, traits]
+      required: [term_id, name, category, traits, deprecated]
       additionalProperties: false
       properties:
         term_id: { $ref: "#/components/schemas/TermId" }
@@ -1878,9 +2660,10 @@ components:
           type: array
           uniqueItems: true
           items: { $ref: "#/components/schemas/TermTrait" }
+        deprecated: { type: boolean }
     Term:
       type: object
-      required: [term_id, name, category, traits, aliases, implies, usage]
+      required: [term_id, name, category, traits, deprecated, replaced_by, aliases, implies, implied_by, mirror_of, entity, equivalence, usage]
       additionalProperties: false
       properties:
         term_id: { $ref: "#/components/schemas/TermId" }
@@ -1894,14 +2677,42 @@ components:
           type: array
           description: 按名称升序
           items: { type: string }
+        deprecated:
+          type: boolean
+          description: |
+            已弃用：不出现在自动补全中；提供方输出与编译（M3）时换成 replaced_by，没有替代时保持原样（不丢弃）；已有基准不变
+        replaced_by:
+          description: 弃用后的替代词条
+          oneOf:
+            - { $ref: "#/components/schemas/TermBrief" }
+            - { type: "null" }
         implies:
           type: array
           description: 直接蕴含的词条（very_long_hair → long_hair）
           items: { $ref: "#/components/schemas/TermBrief" }
+        implied_by:
+          type: array
+          description: 直接蕴含本词条的词条
+          items: { $ref: "#/components/schemas/TermBrief" }
+        mirror_of:
+          description: 左右镜像对（翻转派生时互换，M5）
+          oneOf:
+            - { $ref: "#/components/schemas/TermBrief" }
+            - { type: "null" }
+        entity:
+          description: 本词条是其身份词条的实体
+          oneOf:
+            - { $ref: "#/components/schemas/EntityRef" }
+            - { type: "null" }
+        equivalence:
+          description: 本词条所在的等价组（含本词条自身）；不在任何组中时为 null
+          oneOf:
+            - { $ref: "#/components/schemas/EquivalenceGroup" }
+            - { type: "null" }
         usage: { type: integer, minimum: 0, description: 当前基准中含有该词条的资源数（含回收站） }
     TermMatch:
       type: object
-      required: [term_id, name, category, traits, usage, matched_alias]
+      required: [term_id, name, category, traits, deprecated, entity, usage, matched_alias, matched_equivalent]
       additionalProperties: false
       properties:
         term_id: { $ref: "#/components/schemas/TermId" }
@@ -1911,10 +2722,18 @@ components:
           type: array
           uniqueItems: true
           items: { $ref: "#/components/schemas/TermTrait" }
+        deprecated: { type: boolean }
+        entity:
+          oneOf:
+            - { $ref: "#/components/schemas/EntityRef" }
+            - { type: "null" }
         usage: { type: integer, minimum: 0 }
         matched_alias:
           type: [string, "null"]
           description: 通过别名命中时为该别名
+        matched_equivalent:
+          type: [string, "null"]
+          description: 通过等价的参考词条命中时为该参考词条的名称
     TermPage:
       type: object
       required: [items, next_cursor]
@@ -1971,6 +2790,15 @@ components:
           uniqueItems: true
           description: 整体替换直接蕴含关系
           items: { $ref: "#/components/schemas/TermId" }
+        deprecated: { type: boolean }
+        replaced_by:
+          oneOf:
+            - { $ref: "#/components/schemas/TermId" }
+            - { type: "null" }
+        mirror_of:
+          oneOf:
+            - { $ref: "#/components/schemas/TermId" }
+            - { type: "null" }
     TermResolveRequest:
       type: object
       required: [names]
@@ -1990,7 +2818,7 @@ components:
           type: array
           items:
             type: object
-            required: [name, exact, alias_of, near]
+            required: [name, exact, alias_of, equivalent_of, references, near]
             additionalProperties: false
             properties:
               name: { type: string, description: 去掉首尾空白后的输入 }
@@ -2004,6 +2832,15 @@ components:
                 oneOf:
                   - { $ref: "#/components/schemas/TermBrief" }
                   - { type: "null" }
+              equivalent_of:
+                description: 已启用参考词库中有同名的参考词条、且它与这个资源库词条等价（按 priority 取第一个）
+                oneOf:
+                  - { $ref: "#/components/schemas/TermBrief" }
+                  - { type: "null" }
+              references:
+                type: array
+                description: 已启用参考词库中同名的参考词条，按参考词库的 priority 排序；新建词条时取第一个的分类
+                items: { $ref: "#/components/schemas/ReferenceTermRef" }
               near:
                 type: array
                 description: 词条名或某个别名与之近似重复（近似键相同、原文不同）的词条；不含 exact 与 alias_of
@@ -2104,6 +2941,27 @@ components:
           oneOf:
             - { $ref: "#/components/schemas/Timestamp" }
             - { type: "null" }
+        review_batch:
+          description: |
+            与该资源当前相关的抽检批次：资源是某个 open 批次的成员时为该批次；否则状态为 sampled 时为使它升级的批次；其余为 null
+          oneOf:
+            - { $ref: "#/components/schemas/BaselineReviewBatch" }
+            - { type: "null" }
+    BaselineReviewBatch:
+      type: object
+      required: [batch_id, title, status, sampled, verdict, entry_revision]
+      additionalProperties: false
+      properties:
+        batch_id: { $ref: "#/components/schemas/Ulid" }
+        title: { type: string }
+        status: { $ref: "#/components/schemas/ReviewBatchStatus" }
+        sampled: { type: boolean, description: 是否为该批次抽中的成员 }
+        verdict:
+          description: 抽中成员的结论；未抽中的成员为 null
+          oneOf:
+            - { $ref: "#/components/schemas/BatchVerdict" }
+            - { type: "null" }
+        entry_revision: { type: integer, minimum: 0, description: 入批修订（统一词条记录会把它更新为统一产生的修订） }
     ProposalRejection:
       type: object
       required: [proposal_id, keys]
@@ -2123,6 +2981,9 @@ components:
         - revert（回退）：用 to_revision 的内容生成新修订，状态 verified；
         - clear（清空）：内容清空，状态 empty。
         以上动作在规范化后内容为空时，结果状态都是 empty。
+        抽检：资源是某个 open 批次中尚无结论的抽中成员时，结果为 verified 的提交（verify、revert）与 clear 记录结论：
+        内容与入批修订相同为 pass，否则为 fixed（BaselineCommitResult.batch_verdict）。save_draft 不记录结论。
+        事后缺陷：资源为 sampled 时，任何改变内容的人工提交记为使它升级的批次的一次事后缺陷。
       oneOf:
         - { $ref: "#/components/schemas/BaselineVerify" }
         - { $ref: "#/components/schemas/BaselineSaveDraft" }
@@ -2179,17 +3040,25 @@ components:
         expected_revision: { type: integer, minimum: 0 }
     BaselineCommitResult:
       type: object
-      required: [changed, baseline]
+      required: [changed, baseline, batch_verdict]
       additionalProperties: false
       properties:
         changed: { type: boolean, description: 是否产生了新修订 }
         baseline: { $ref: "#/components/schemas/Baseline" }
+        batch_verdict:
+          description: 本次提交为抽检批次记录的结论；没有记录时为 null
+          oneOf:
+            - { type: string, enum: [pass, fixed] }
+            - { type: "null" }
     RevisionAction:
       type: string
-      enum: [auto_fill, verify, edit, save_draft, revert, clear, batch_pass, batch_fail, derive, rederive]
+      enum: [auto_fill, verify, edit, save_draft, revert, clear, batch_pass, batch_revoke, term_unify, derive, rederive]
       description: |
         auto_fill 自动填充；verify 人工确认（之前不是 verified）；edit 对已 verified 基准的人工修改；
-        save_draft 人工保存为草稿；revert 回退；clear 清空。batch_pass / batch_fail（M2b）、derive / rederive（M5）暂不出现。
+        save_draft 人工保存为草稿；revert 回退；clear 清空；
+        batch_pass 抽检批次通过后升为 sampled；batch_revoke 批次撤销后回到 draft；
+        term_unify 「统一资源库中的词条记录」把等价词条改写为代表词条（状态不变）。
+        derive / rederive（M5）暂不出现。
     RevisionSummary:
       type: object
       required: [revision, action, actor, review_state, protected, proposal_ids, tag_count, item_count, has_nl, rating, created_at]
@@ -2199,7 +3068,7 @@ components:
         action: { $ref: "#/components/schemas/RevisionAction" }
         actor:
           type: string
-          description: "`human` 或提供方 id（如 `builtin:wd14`）"
+          description: "`human`、提供方 id（如 `builtin:wd14`）或 `batch:<batch_id>`"
         review_state: { $ref: "#/components/schemas/ReviewState" }
         protected: { type: boolean }
         proposal_ids:
@@ -2240,7 +3109,7 @@ components:
         content: { $ref: "#/components/schemas/BaselineContent" }
         terms:
           type: array
-          description: content.tags 中仍存在的词条的当前信息，顺序与 content.tags 相同
+          description: content.tags 中词条的当前信息，顺序与 content.tags 相同（词条不会被删除，所以总能找到）
           items: { $ref: "#/components/schemas/TermBrief" }
     NlLanguageRequest:
       type: object
@@ -2276,7 +3145,7 @@ components:
       enum: [open, accepted, rejected, applied]
     TagProposalEntry:
       type: object
-      required: [key, op, tag, category, confidence, resolution]
+      required: [key, op, tag, category, in_library, confidence, resolution]
       additionalProperties: false
       description: |
         相对于生成时基准（base_revision）的差异。add：提供方给出（置信度不低于本次阈值）、基准中没有的词条；
@@ -2285,8 +3154,11 @@ components:
       properties:
         key: { type: string, description: "`add:<tag>` 或 `remove:<tag>`" }
         op: { type: string, enum: [add, remove] }
-        tag: { type: string, description: 已按别名解析的词条名 }
-        category: { $ref: "#/components/schemas/TermCategory", description: 读取时的词表分类；不在词表中为 unknown }
+        tag: { type: string, description: 按 annotateAssets 的规则解析后的名称（资源库词条名，或尚未进入资源库的提供方原名） }
+        category:
+          $ref: "#/components/schemas/TermCategory"
+          description: 读取时：在资源库词表中时为词条的分类；否则为提供方参考词库中该名称映射后的分类；都没有时为 unknown
+        in_library: { type: boolean, description: tag 是否已是资源库词条；不是时，接受它会新建词条（分类同 category） }
         confidence: { type: number, minimum: 0, maximum: 1 }
         resolution: { $ref: "#/components/schemas/EntryResolution" }
     RatingProposalEntry:
@@ -2469,7 +3341,7 @@ components:
             - { type: "null" }
     Model:
       type: object
-      required: [model_id, name, task, provider, status, problem, manifest, path, sha256, input_size, tag_count, thresholds, vocabulary_imported, loaded, license, source_url]
+      required: [model_id, name, task, provider, status, problem, manifest, path, sha256, input_size, tag_count, thresholds, reference_vocabulary_id, loaded, license, source_url]
       additionalProperties: false
       properties:
         model_id: { $ref: "#/components/schemas/ModelId" }
@@ -2499,12 +3371,14 @@ components:
           properties:
             general: { type: number }
             character: { type: number }
-        vocabulary_imported:
-          type: boolean
+        reference_vocabulary_id:
           description: |
-            当前标签表（按其 sha256 识别）是否已导入词表。模型第一次用于标注任务时，在处理任何资源之前自动导入（这是唯一的导入时机）：
-            general / character 标签按标签表分类建词条（rating 类不导入），已有的同名 unknown 词条改为标签表的分类，
-            其它已有名称不改动；verbatim 名单（WD14 的颜文字）中的标签带 verbatim 特征。标签表变化后再次导入。
+            模型标签表登记成的参考词库（origin.kind = model）。扫描到模型时自动登记：默认启用、排在最后、预置 booru 分类映射
+            （WD14 的标签表即 booru 标签：0 → general、4 → character，rating 行不登记），新用户不需要任何设置。标签表变化后按名称更新
+            （reference_term_id 对仍存在的名称保持不变）；它**不会**导入资源库词表。标签表无法解析时为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
         loaded: { type: boolean, description: 会话当前是否常驻内存 }
         license: { type: [string, "null"] }
         source_url: { type: [string, "null"] }
@@ -2610,6 +3484,779 @@ components:
                 - { $ref: "#/components/schemas/ProviderId" }
                 - { type: "null" }
 
+    # ---------- 等价关系与统一（M2b） ----------
+    EquivalenceMemberRef:
+      description: 等价组成员的引用：一个资源库词条，或一个参考词条
+      oneOf:
+        - { $ref: "#/components/schemas/LibraryMemberRef" }
+        - { $ref: "#/components/schemas/ReferenceMemberRef" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          library: "#/components/schemas/LibraryMemberRef"
+          reference: "#/components/schemas/ReferenceMemberRef"
+    LibraryMemberRef:
+      type: object
+      required: [kind, term_id]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: library }
+        term_id: { $ref: "#/components/schemas/TermId" }
+    ReferenceMemberRef:
+      type: object
+      required: [kind, reference_term_id]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: reference }
+        reference_term_id: { $ref: "#/components/schemas/ReferenceTermId" }
+    EquivalenceMember:
+      oneOf:
+        - { $ref: "#/components/schemas/LibraryMember" }
+        - { $ref: "#/components/schemas/ReferenceMember" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          library: "#/components/schemas/LibraryMember"
+          reference: "#/components/schemas/ReferenceMember"
+    LibraryMember:
+      type: object
+      required: [kind, term, usage]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: library }
+        term: { $ref: "#/components/schemas/TermBrief" }
+        usage: { type: integer, minimum: 0 }
+    ReferenceMember:
+      type: object
+      required: [kind, reference_term]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: reference }
+        reference_term: { $ref: "#/components/schemas/ReferenceTermRef" }
+    EquivalenceGroup:
+      type: object
+      required: [group_id, members]
+      additionalProperties: false
+      description: 一组指同一个东西的词条。资源库成员在前（按名称），参考成员在后（按参考词库的 priority）；每个参考词库至多一个成员
+      properties:
+        group_id: { $ref: "#/components/schemas/Ulid" }
+        members:
+          type: array
+          minItems: 2
+          items: { $ref: "#/components/schemas/EquivalenceMember" }
+    EquivalenceCreate:
+      type: object
+      required: [a, b]
+      additionalProperties: false
+      properties:
+        a: { $ref: "#/components/schemas/EquivalenceMemberRef" }
+        b: { $ref: "#/components/schemas/EquivalenceMemberRef" }
+    EquivalenceRemove:
+      type: object
+      required: [member]
+      additionalProperties: false
+      properties:
+        member: { $ref: "#/components/schemas/EquivalenceMemberRef" }
+    EquivalenceRemoveResult:
+      type: object
+      required: [group]
+      additionalProperties: false
+      properties:
+        group:
+          description: 移除后剩下的组；组已解散时为 null
+          oneOf:
+            - { $ref: "#/components/schemas/EquivalenceGroup" }
+            - { type: "null" }
+    TermUnifyRequest:
+      type: object
+      required: [representative]
+      additionalProperties: false
+      properties:
+        representative: { $ref: "#/components/schemas/TermId" }
+        deprecate_others:
+          type: boolean
+          default: false
+          description: 只用于 unifyTerms：同时把组中其它资源库词条设为已弃用、替代为 representative
+    TermUnifyPreview:
+      type: object
+      required: [group, representative, rewrites, total, open_batch_members]
+      additionalProperties: false
+      properties:
+        group: { $ref: "#/components/schemas/EquivalenceGroup" }
+        representative: { $ref: "#/components/schemas/TermBrief" }
+        rewrites:
+          type: array
+          description: 组中其它资源库词条各自会被改写的基准数（含回收站中的资源），按当前审核状态拆分；统一不改变这些状态
+          items:
+            type: object
+            required: [term, total, trashed, draft, derived, sampled, verified]
+            additionalProperties: false
+            properties:
+              term: { $ref: "#/components/schemas/TermBrief" }
+              total: { type: integer, minimum: 0 }
+              trashed: { type: integer, minimum: 0 }
+              draft: { type: integer, minimum: 0 }
+              derived: { type: integer, minimum: 0 }
+              sampled: { type: integer, minimum: 0 }
+              verified: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0, description: 将被改写的基准数（一个基准含多个成员时只计一次） }
+        open_batch_members: { type: integer, minimum: 0, description: 其中是 open 批次成员的资源数 }
+    TermUnifyResult:
+      type: object
+      required: [kind, rewritten, skipped]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: term_unify }
+        rewritten: { type: integer, minimum: 0, description: 产生了 term_unify 修订的基准数 }
+        skipped: { type: integer, minimum: 0, description: 处理时已不含需要改写的词条的基准数 }
+
+    # ---------- 参考词库（M2b） ----------
+    ReferenceTermId:
+      type: integer
+      minimum: 1
+      description: 在所属参考词库中按名称稳定：模型标签表更新时，仍然存在的名称保留原来的 ID（等价关系不受影响），消失的名称连同它的等价成员一并移除
+    ReferenceCategory:
+      type: string
+      enum: [general, character, copyright, artist, meta, unknown, exclude]
+      description: 参考词库的来源分类映射到的 Descrit 分类；exclude 表示该来源分类的词条不参与建议与分类（例如分级、画质词）
+    ReferenceTermRef:
+      type: object
+      required: [reference_term_id, vocabulary_id, vocabulary_name, name, category]
+      additionalProperties: false
+      properties:
+        reference_term_id: { $ref: "#/components/schemas/ReferenceTermId" }
+        vocabulary_id: { $ref: "#/components/schemas/Ulid" }
+        vocabulary_name: { type: string }
+        name: { type: string }
+        category: { $ref: "#/components/schemas/ReferenceCategory" }
+    ReferenceTermMatch:
+      type: object
+      required: [reference_term_id, vocabulary_id, vocabulary_name, name, category, count, library_term]
+      additionalProperties: false
+      properties:
+        reference_term_id: { $ref: "#/components/schemas/ReferenceTermId" }
+        vocabulary_id: { $ref: "#/components/schemas/Ulid" }
+        vocabulary_name: { type: string }
+        name: { type: string }
+        category: { $ref: "#/components/schemas/TermCategory", description: 映射后的分类 }
+        count: { type: [integer, "null"], minimum: 0, description: 来源中的使用次数（文件提供时） }
+        library_term:
+          description: 同名、以它为别名、或与它等价的资源库词条
+          oneOf:
+            - { $ref: "#/components/schemas/TermBrief" }
+            - { type: "null" }
+    ReferenceTermPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReferenceTermMatch" }
+        next_cursor: { type: [string, "null"] }
+    ReferenceVocabulary:
+      type: object
+      required: [vocabulary_id, name, origin, enabled, priority, term_count, source_categories, note, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        vocabulary_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        origin:
+          type: object
+          required: [kind, model_id, file_name, format]
+          additionalProperties: false
+          properties:
+            kind:
+              type: string
+              enum: [model, file]
+              description: model 为模型标签表（扫描时自动登记）；file 为用户导入的文件
+            model_id:
+              oneOf:
+                - { $ref: "#/components/schemas/ModelId" }
+                - { type: "null" }
+            file_name: { type: [string, "null"] }
+            format:
+              oneOf:
+                - { type: string, enum: [csv, json, lines] }
+                - { type: "null" }
+        enabled:
+          type: boolean
+          description: |
+            参考词库的两种用途：① 审核辅助——只有启用的参与补全建议、新词条的分类、unknown 的判定与名称解析（提供方自己的参考词库除外）；
+            ② 编译的命名基准——数据集的目标可以选择任一参考词库作为输出命名（M3），与是否启用无关
+        priority: { type: integer, minimum: 0, description: 用户排定的顺序（0 最优先，见 orderReferenceVocabularies）；多个已启用的参考词库都有同名词条时取优先的 }
+        term_count: { type: integer, minimum: 0 }
+        source_categories:
+          type: array
+          description: 文件中出现的来源分类及其词条数，以及映射到的分类（没有分类列时为一个空串分类）
+          items:
+            type: object
+            required: [value, count, maps_to]
+            additionalProperties: false
+            properties:
+              value: { type: string }
+              count: { type: integer, minimum: 0 }
+              maps_to: { $ref: "#/components/schemas/ReferenceCategory" }
+        note: { type: [string, "null"] }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    ReferenceVocabularyList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReferenceVocabulary" }
+    ReferenceVocabularyImport:
+      type: object
+      required: [name, format]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        format:
+          type: string
+          enum: [csv, json, lines]
+          description: |
+            csv：按列读取（见 csv）；json：数组，元素为 {name, category?, count?}（category 可以是字符串或数字，原样转成字符串）；
+            lines：每行一个名称，没有分类
+        csv:
+          type: object
+          additionalProperties: false
+          description: 只用于 csv；列号从 0 开始
+          properties:
+            has_header: { type: boolean, default: false }
+            name_column: { type: integer, minimum: 0, default: 0 }
+            category_column: { type: [integer, "null"], minimum: 0, default: 1 }
+            count_column: { type: [integer, "null"], minimum: 0, default: 2 }
+        enabled: { type: boolean, default: true }
+        category_preset:
+          type: string
+          enum: [booru, none]
+          default: booru
+          description: 初始分类映射。booru 为 booru 标签的数字分类（见 importReferenceVocabulary）；none 为全部 unknown
+        note: { type: [string, "null"], maxLength: 2000 }
+    ReferenceVocabularyOrder:
+      type: object
+      required: [vocabulary_ids]
+      additionalProperties: false
+      properties:
+        vocabulary_ids:
+          type: array
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/Ulid" }
+    ReferenceVocabularyPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        enabled: { type: boolean }
+        category_map:
+          type: object
+          description: 来源分类 → 映射到的分类；整体替换
+          additionalProperties: { $ref: "#/components/schemas/ReferenceCategory" }
+        note: { type: [string, "null"], maxLength: 2000 }
+
+    # ---------- 实体（M2b） ----------
+    EntityKind:
+      type: string
+      enum: [character, copyright, artist, object]
+    EntityRef:
+      type: object
+      required: [entity_id, kind, name]
+      additionalProperties: false
+      properties:
+        entity_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { $ref: "#/components/schemas/EntityKind" }
+        name: { type: string }
+    EntityListItem:
+      type: object
+      required: [entity_id, kind, name, terms, intrinsic_count, asset_count]
+      additionalProperties: false
+      properties:
+        entity_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { $ref: "#/components/schemas/EntityKind" }
+        name: { type: string }
+        terms:
+          type: array
+          description: 身份词条
+          items: { $ref: "#/components/schemas/TermBrief" }
+        intrinsic_count: { type: integer, minimum: 0 }
+        asset_count: { type: integer, minimum: 0, description: 当前基准中含有任一身份词条的 active 资源数 }
+    Entity:
+      type: object
+      required: [entity_id, kind, name, note, terms, intrinsics, asset_count, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        entity_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { $ref: "#/components/schemas/EntityKind" }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        note: { type: [string, "null"], maxLength: 2000 }
+        terms:
+          type: array
+          description: 身份词条（character / copyright / artist 分类的词条，object 实体为 general 词条）
+          items: { $ref: "#/components/schemas/TermBrief" }
+        intrinsics:
+          type: array
+          description: 固有属性词条（编译时「删除实体固有特征」的依据，docs/03）；按名称升序
+          items: { $ref: "#/components/schemas/TermBrief" }
+        asset_count: { type: integer, minimum: 0 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    EntityPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/EntityListItem" }
+        next_cursor: { type: [string, "null"] }
+    EntityCreate:
+      type: object
+      required: [kind, name]
+      additionalProperties: false
+      properties:
+        kind: { $ref: "#/components/schemas/EntityKind" }
+        name: { type: string, minLength: 1, maxLength: 120, description: 去掉首尾空白；同一 kind 内唯一 }
+        note: { type: [string, "null"], maxLength: 2000 }
+        terms:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/TermId" }
+        intrinsics:
+          type: array
+          maxItems: 500
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/TermId" }
+    EntityPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        note: { type: [string, "null"], maxLength: 2000 }
+        terms:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: 整体替换
+          items: { $ref: "#/components/schemas/TermId" }
+        intrinsics:
+          type: array
+          maxItems: 500
+          uniqueItems: true
+          description: 整体替换
+          items: { $ref: "#/components/schemas/TermId" }
+
+    # ---------- 抽检批次（M2b） ----------
+    ReviewBatchStatus:
+      type: string
+      enum: [open, passed, failed, cancelled, revoked]
+      description: open 审核中；passed 通过（未抽中的成员升为 sampled）；failed 未通过；cancelled 已取消；revoked 通过后被撤销
+    BatchVerdict:
+      type: string
+      enum: [pending, pass, fixed]
+      description: 抽中成员的结论。pending 尚未审核；pass 确认时内容与入批时相同；fixed 修改后确认，或被清空
+    ReviewBatchRef:
+      type: object
+      required: [batch_id, title, status]
+      additionalProperties: false
+      properties:
+        batch_id: { $ref: "#/components/schemas/Ulid" }
+        title: { type: string }
+        status: { $ref: "#/components/schemas/ReviewBatchStatus" }
+    ReviewBatch:
+      type: object
+      required:
+        - batch_id
+        - title
+        - status
+        - sample_rate
+        - sample_seed
+        - pass_threshold
+        - defect_threshold
+        - member_count
+        - sampled_count
+        - verdicts
+        - excluded
+        - pass_rate
+        - decidable
+        - outcome_if_decided
+        - promotion
+        - defects
+        - defect_rate
+        - job_id
+        - issue_id
+        - created_at
+        - decided_at
+        - closed_at
+      additionalProperties: false
+      properties:
+        batch_id: { $ref: "#/components/schemas/Ulid" }
+        title: { type: string }
+        status: { $ref: "#/components/schemas/ReviewBatchStatus" }
+        sample_rate: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        sample_seed: { type: string }
+        pass_threshold: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        defect_threshold: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        member_count: { type: integer, minimum: 1 }
+        sampled_count: { type: integer, minimum: 1 }
+        verdicts:
+          type: object
+          required: [pending, pass, fixed]
+          additionalProperties: false
+          properties:
+            pending: { type: integer, minimum: 0 }
+            pass: { type: integer, minimum: 0 }
+            fixed: { type: integer, minimum: 0 }
+        excluded:
+          type: integer
+          minimum: 0
+          description: 抽中、尚无结论、且已不是 active 的成员（移入回收站等），不计入合格率的分母
+        pass_rate:
+          type: [number, "null"]
+          description: pass / (抽中数 − excluded)；还没有任何结论时为 null
+        decidable:
+          type: boolean
+          description: |
+            status 为 open，且抽中数 − excluded ≥ 1，且满足其一：没有 pending 的成员；或者即使 pending 全部为 pass，合格率也达不到阈值（可以提前判定失败）
+        outcome_if_decided:
+          description: decidable 时现在决定的结果；否则为 null
+          oneOf:
+            - { type: string, enum: [passed, failed] }
+            - { type: "null" }
+        promotion:
+          type: object
+          required: [promoted, skipped, revoked, still_sampled]
+          additionalProperties: false
+          description: 未抽中成员的升级情况（批次通过后由 review_batch 任务处理）
+          properties:
+            promoted: { type: integer, minimum: 0, description: 升为 sampled 的成员数 }
+            skipped: { type: integer, minimum: 0, description: 入批后被修改、状态变化或不再 active，而没有升级的成员数 }
+            revoked: { type: integer, minimum: 0, description: 撤销时回到 draft 的成员数 }
+            still_sampled: { type: integer, minimum: 0, description: 当前仍因本批次处于 sampled 的成员数 }
+        defects: { type: integer, minimum: 0, description: 事后缺陷数：升级后的成员被人工修改内容的次数（每个资源至多计一次） }
+        defect_rate:
+          type: [number, "null"]
+          description: defects / promotion.promoted；没有升级的成员时为 null
+        job_id:
+          description: 最近一次升级或撤销任务
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        issue_id:
+          description: 本批次 open 的 batch_failed 或 batch_defects 问题
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        decided_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        closed_at:
+          description: 取消或撤销的时间
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+    ReviewBatchPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReviewBatch" }
+        next_cursor: { type: [string, "null"] }
+    ReviewBatchCreate:
+      type: object
+      required: [title, selection, sample_rate, pass_threshold]
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+        selection: { $ref: "#/components/schemas/Selection" }
+        sample_rate: { type: number, exclusiveMinimum: 0, maximum: 1 }
+        pass_threshold: { type: number, exclusiveMinimum: 0, maximum: 1, description: 如 0.95 }
+        defect_threshold:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 1
+          description: 省略时为 max(1 − pass_threshold, 0.01)
+        sample_seed:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 省略时服务端生成 16 位十六进制随机串
+    ReviewBatchPreviewRequest:
+      type: object
+      required: [selection, sample_rate]
+      additionalProperties: false
+      properties:
+        selection: { $ref: "#/components/schemas/Selection" }
+        sample_rate: { type: number, exclusiveMinimum: 0, maximum: 1 }
+    ReviewBatchPreview:
+      type: object
+      required: [eligible, skipped, sample_count]
+      additionalProperties: false
+      properties:
+        eligible: { type: integer, minimum: 0, description: 可以入批的资源数 }
+        skipped:
+          type: object
+          required: [state, in_open_batch, inactive]
+          additionalProperties: false
+          properties:
+            state: { type: integer, minimum: 0, description: 审核状态不是 draft / derived }
+            in_open_batch: { type: integer, minimum: 0, description: 已是其它 open 批次的成员 }
+            inactive: { type: integer, minimum: 0, description: 不是 active（只在 Selection.ids 中出现） }
+        sample_count: { type: integer, minimum: 0, description: 将被抽中的数量；eligible 为 0 时为 0 }
+    ReviewBatchMember:
+      type: object
+      required: [asset_id, title, sampled, entry_revision, entry_protected, verdict, verdict_revision, promotion]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string }
+        sampled: { type: boolean }
+        entry_revision: { type: integer, minimum: 0 }
+        entry_protected: { type: boolean, description: 入批时是否为 protected 的 draft；撤销时恢复 }
+        verdict:
+          description: 抽中成员的结论；未抽中的成员为 null
+          oneOf:
+            - { $ref: "#/components/schemas/BatchVerdict" }
+            - { type: "null" }
+        verdict_revision:
+          description: 记录结论的那次提交产生的修订
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: "null" }
+        promotion:
+          description: 未抽中成员在批次通过后的结果；尚未处理或抽中的成员为 null
+          oneOf:
+            - { type: string, enum: [promoted, skipped, revoked] }
+            - { type: "null" }
+    ReviewBatchMemberPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReviewBatchMember" }
+        next_cursor: { type: [string, "null"] }
+    ReviewBatchJobResult:
+      type: object
+      required: [kind, operation, changed, skipped]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: review_batch }
+        operation: { type: string, enum: [promote, revoke] }
+        changed: { type: integer, minimum: 0, description: 升为 sampled（promote）或回到 draft（revoke）的成员数 }
+        skipped: { type: integer, minimum: 0 }
+    AssetBatchFilter:
+      type: object
+      required: [batch_id]
+      additionalProperties: false
+      properties:
+        batch_id: { $ref: "#/components/schemas/Ulid" }
+        sampled: { type: boolean, description: 只包含抽中（true）或未抽中（false）的成员 }
+        verdicts:
+          type: array
+          description: 只包含结论在其中的抽中成员；空数组不限制
+          items: { $ref: "#/components/schemas/BatchVerdict" }
+
+    # ---------- 问题队列（M2b） ----------
+    IssueKind:
+      type: string
+      enum: [pending_proposals, unknown_terms, batch_failed, batch_defects]
+      description: |
+        M2b 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
+        - pending_proposals（自动）：active 资源的基准为 verified 或 sampled，且有待审提议；条件消失时自动解决；
+        - unknown_terms（自动）：分类为 unknown、且 usage > 0 的资源库词条（每个词条一个问题）；改分类或 usage 降为 0 时自动解决；
+        - batch_failed（手动）：抽检批次未通过；只能手动解决或忽略；
+        - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略。
+    IssueStatus:
+      type: string
+      enum: [open, resolved, dismissed]
+    PendingProposalsIssue:
+      type: object
+      required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, asset]
+      additionalProperties: false
+      properties:
+        issue_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { type: string, const: pending_proposals }
+        status: { $ref: "#/components/schemas/IssueStatus" }
+        resolved_by:
+          oneOf:
+            - { type: string, enum: [system, human] }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        closed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        asset:
+          type: object
+          required: [asset_id, title, review_state, revision, pending_proposals]
+          additionalProperties: false
+          description: 读取时的当前值（资源已被清除时该问题不再返回）
+          properties:
+            asset_id: { $ref: "#/components/schemas/AssetId" }
+            title: { type: string }
+            review_state: { $ref: "#/components/schemas/ReviewState" }
+            revision: { type: integer, minimum: 0 }
+            pending_proposals: { type: integer, minimum: 0 }
+    UnknownTermsIssue:
+      type: object
+      required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, term, usage]
+      additionalProperties: false
+      properties:
+        issue_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { type: string, const: unknown_terms }
+        status: { $ref: "#/components/schemas/IssueStatus" }
+        resolved_by:
+          oneOf:
+            - { type: string, enum: [system, human] }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        closed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        term: { $ref: "#/components/schemas/TermBrief" }
+        usage: { type: integer, minimum: 0, description: 读取时的 usage }
+    BatchFailedIssue:
+      type: object
+      required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, batch, pass_rate, pass_threshold]
+      additionalProperties: false
+      properties:
+        issue_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { type: string, const: batch_failed }
+        status: { $ref: "#/components/schemas/IssueStatus" }
+        resolved_by:
+          oneOf:
+            - { type: string, enum: [system, human] }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        closed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        batch: { $ref: "#/components/schemas/ReviewBatchRef" }
+        pass_rate: { type: number, minimum: 0, maximum: 1 }
+        pass_threshold: { type: number, minimum: 0, maximum: 1 }
+    BatchDefectsIssue:
+      type: object
+      required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, batch, defects, promoted, defect_rate, defect_threshold]
+      additionalProperties: false
+      properties:
+        issue_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { type: string, const: batch_defects }
+        status: { $ref: "#/components/schemas/IssueStatus" }
+        resolved_by:
+          oneOf:
+            - { type: string, enum: [system, human] }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        closed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        batch: { $ref: "#/components/schemas/ReviewBatchRef" }
+        defects: { type: integer, minimum: 0 }
+        promoted: { type: integer, minimum: 0 }
+        defect_rate: { type: number, minimum: 0 }
+        defect_threshold: { type: number, minimum: 0, maximum: 1 }
+    Issue:
+      oneOf:
+        - { $ref: "#/components/schemas/PendingProposalsIssue" }
+        - { $ref: "#/components/schemas/UnknownTermsIssue" }
+        - { $ref: "#/components/schemas/BatchFailedIssue" }
+        - { $ref: "#/components/schemas/BatchDefectsIssue" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          pending_proposals: "#/components/schemas/PendingProposalsIssue"
+          unknown_terms: "#/components/schemas/UnknownTermsIssue"
+          batch_failed: "#/components/schemas/BatchFailedIssue"
+          batch_defects: "#/components/schemas/BatchDefectsIssue"
+    IssuePage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Issue" }
+        next_cursor: { type: [string, "null"] }
+    IssueKindCounts:
+      type: object
+      required: [pending_proposals, unknown_terms, batch_failed, batch_defects]
+      additionalProperties: false
+      properties:
+        pending_proposals: { type: integer, minimum: 0 }
+        unknown_terms: { type: integer, minimum: 0 }
+        batch_failed: { type: integer, minimum: 0 }
+        batch_defects: { type: integer, minimum: 0 }
+    IssueStats:
+      type: object
+      required: [open, open_by_kind, dismissed_by_kind]
+      additionalProperties: false
+      properties:
+        open: { type: integer, minimum: 0, description: 顶栏与导航显示的计数 }
+        open_by_kind: { $ref: "#/components/schemas/IssueKindCounts" }
+        dismissed_by_kind: { $ref: "#/components/schemas/IssueKindCounts" }
+    IssueSelection:
+      description: 批量处理的问题：显式 ID，或按类型与状态筛选的全部问题
+      oneOf:
+        - { $ref: "#/components/schemas/IssueSelectionIds" }
+        - { $ref: "#/components/schemas/IssueSelectionFilter" }
+      discriminator:
+        propertyName: kind
+        mapping:
+          ids: "#/components/schemas/IssueSelectionIds"
+          filter: "#/components/schemas/IssueSelectionFilter"
+    IssueSelectionIds:
+      type: object
+      required: [kind, ids]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: ids }
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/Ulid" }
+    IssueSelectionFilter:
+      type: object
+      required: [kind, filter]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: filter }
+        filter:
+          type: object
+          required: [status]
+          additionalProperties: false
+          properties:
+            kinds:
+              type: array
+              description: 省略或空数组表示全部类型
+              items: { $ref: "#/components/schemas/IssueKind" }
+            status: { $ref: "#/components/schemas/IssueStatus" }
+    IssueActionRequest:
+      type: object
+      required: [selection]
+      additionalProperties: false
+      properties:
+        selection: { $ref: "#/components/schemas/IssueSelection" }
+
     # ---------- 事件 ----------
     Event:
       oneOf:
@@ -2621,6 +4268,10 @@ components:
         - { $ref: "#/components/schemas/ProposalsChangedEvent" }
         - { $ref: "#/components/schemas/TermsChangedEvent" }
         - { $ref: "#/components/schemas/SettingsChangedEvent" }
+        - { $ref: "#/components/schemas/IssuesChangedEvent" }
+        - { $ref: "#/components/schemas/ReviewBatchesChangedEvent" }
+        - { $ref: "#/components/schemas/EntitiesChangedEvent" }
+        - { $ref: "#/components/schemas/ReferenceVocabulariesChangedEvent" }
       discriminator:
         propertyName: type
         mapping:
@@ -2632,6 +4283,10 @@ components:
           proposals.changed: "#/components/schemas/ProposalsChangedEvent"
           terms.changed: "#/components/schemas/TermsChangedEvent"
           settings.changed: "#/components/schemas/SettingsChangedEvent"
+          issues.changed: "#/components/schemas/IssuesChangedEvent"
+          review_batches.changed: "#/components/schemas/ReviewBatchesChangedEvent"
+          entities.changed: "#/components/schemas/EntitiesChangedEvent"
+          reference_vocabularies.changed: "#/components/schemas/ReferenceVocabulariesChangedEvent"
     JobUpdatedEvent:
       type: object
       required: [type, job]
@@ -2701,7 +4356,7 @@ components:
       type: object
       required: [type]
       additionalProperties: false
-      description: 词表变化（新建、修改、自动导入模型标签表，或提交时自动新建 unknown 词条），客户端让词条相关的缓存失效
+      description: 资源库词表变化（新建、修改、等价关系变化，或提交与自动填充时新建词条），客户端让词条相关的缓存失效
       properties:
         type: { type: string, const: terms.changed }
     SettingsChangedEvent:
@@ -2711,3 +4366,41 @@ components:
       description: 设置或模型注册表变化（PATCH /api/settings、重新扫描、模型加载或卸载），客户端重新拉取 /api/settings 与 /api/models
       properties:
         type: { type: string, const: settings.changed }
+    IssuesChangedEvent:
+      type: object
+      required: [type]
+      additionalProperties: false
+      description: |
+        问题被打开、解决、忽略或重新打开，客户端重新拉取 /api/issues/stats 与可见的问题列表。
+        关联到资源的问题变化时，另外推送这些资源的 assets.changed（issue_count）与 library.changed（with_issues）。
+        同一个写事务或同一任务的一批变化只推送一条。
+      properties:
+        type: { type: string, const: issues.changed }
+    ReviewBatchesChangedEvent:
+      type: object
+      required: [type, batch_ids]
+      additionalProperties: false
+      description: |
+        这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷）。
+        批次中资源的基准变化另有 baseline.changed。批次任务中按批合并，同一任务至多每秒一条。
+      properties:
+        type: { type: string, const: review_batches.changed }
+        batch_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Ulid" }
+    EntitiesChangedEvent:
+      type: object
+      required: [type]
+      additionalProperties: false
+      description: 实体新建、修改或删除，客户端让实体相关的缓存失效（同时推送 terms.changed，因为 Term.entity 随之变化）
+      properties:
+        type: { type: string, const: entities.changed }
+    ReferenceVocabulariesChangedEvent:
+      type: object
+      required: [type]
+      additionalProperties: false
+      description: 参考词库被导入、修改、删除，或模型扫描时登记 / 更新了标签表；客户端让参考词库与建议的缓存失效
+      properties:
+        type: { type: string, const: reference_vocabularies.changed }
