@@ -600,9 +600,9 @@ paths:
       description: |
         - 提供 `q` 时为自动补全：先匹配前缀，再匹配包含；两组内部都按 usage 降序、name 升序。
           匹配在「近似键」上进行（见 TermName），同时匹配词条名、别名，以及与之等价的参考词条的名称；
-          通过别名命中时 matched_alias 为该别名，通过等价的参考词条命中时 matched_equivalent 为该名称。
-          只返回前 `limit` 项，next_cursor 恒为 null；
-        - 不提供 `q` 时为浏览（词表浏览器 S9）：按 sort 排序、游标分页，可以用 contains 筛选；
+          通过别名命中时 matched_alias 为该别名，通过等价的参考词条命中时 matched_equivalent 为该名称
+          （只看已启用参考词库中、未映射为 exclude 的参考词条）。只返回前 `limit` 项，next_cursor 恒为 null；sort 被忽略；
+        - 不提供 `q` 时为浏览（词表浏览器 S9）：按 sort 排序、游标分页，可以用 contains 筛选；游标与 sort 不一致时 400；
         - 两种方式默认都不返回已弃用的词条（include_deprecated）；
         - 这里只有资源库词表（用户建立的、以及基准中用到的词条）。参考词库的建议另由 `GET /api/reference-terms` 提供，
           两者在客户端合并（资源库词条在前）。
@@ -722,10 +722,12 @@ paths:
       description: |
         - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
         - remove_aliases 中不存在的别名忽略；
-        - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环：409 `conflict`；
+        - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环（按等价类计算，蕴含与自己等价的词条也算环）：409 `conflict`；
         - category 与已关联实体的 kind 不再对应时：409 `conflict`（先解除关联）；
-        - deprecated / replaced_by：弃用不改动任何基准（docs/02 §3.1）。replaced_by 只能在 deprecated 为 true 时设置，
-          不得是自身或已弃用的词条（400）；取消弃用时 replaced_by 一并清除；
+        - deprecated / replaced_by：弃用不改动任何基准（docs/02 §3.1）。replaced_by 只能在修改后 deprecated 为 true 时设置
+          （已弃用的词条可以只改 replaced_by），不得是自身或已弃用的词条（400）；取消弃用时 replaced_by 一并清除；
+          弃用一个仍是其它词条 replaced_by 的词条：409 `conflict`（先修改那些词条的替代）；
+        - replaced_by、mirror_of、implies 指向不存在的词条：400（details.path）；
         - mirror_of 是对称的：设置 A 的镜像为 B 时 B 的镜像也设为 A；任一方已有其它镜像：409 `conflict`；null 清除双方；
           与等价组的约束冲突（互为镜像的词条不能等价）：409 `conflict`；
         - 不能修改词条名，也不能删除词条。同一个东西的多个写法用等价关系表达（`POST /api/equivalences`），
@@ -1056,7 +1058,10 @@ paths:
         - 合并后的组中，每个参考词库至多一个成员（一对一），否则 409 `conflict`（details.reference_vocabulary_id）；
         - 组中的资源库词条关联到不同的实体、或其中两个互为镜像：409 `conflict`；
         - 按等价类计算的蕴含关系会因此形成环：409 `conflict`；
-        - a 与 b 相同：400；已在同一组：200，不变。
+        - a 与 b 相同：400；已在同一组：200，不变；
+        - 合并两个组时保留 a 所在组的 group_id；a 不在组中时保留 b 所在组的；都不在组中时新建一组。
+        组中有多个资源库词条、需要取一个作为「该组对应的资源库词条」时（TermResolution.equivalent_of、ReferenceTermMatch.library_term、
+        名称解析），取未弃用的中名称最小的；全部弃用时取名称最小的。
         只是词表层面的记录：**不改动任何基准**，随时可以移除（POST /api/equivalences/remove）。
         筛选与搜索把同一组中的资源库词条当作同一个词条；编译到某个参考词库的命名时（M3），词条换成组中该参考词库的成员，没有时保持原样。
       requestBody:
