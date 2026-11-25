@@ -2719,7 +2719,7 @@ components:
         usage: { type: integer, minimum: 0, description: 当前基准中含有该词条的资源数（含回收站） }
     TermMatch:
       type: object
-      required: [term_id, name, category, traits, deprecated, entity, usage, matched_alias, matched_equivalent]
+      required: [term_id, name, category, traits, deprecated, entity, equivalence_group_id, usage, matched_alias, matched_equivalent]
       additionalProperties: false
       properties:
         term_id: { $ref: "#/components/schemas/TermId" }
@@ -2730,6 +2730,11 @@ components:
           uniqueItems: true
           items: { $ref: "#/components/schemas/TermTrait" }
         deprecated: { type: boolean }
+        equivalence_group_id:
+          description: 词条所在的等价组（GET /api/equivalences/{group_id}）；不在任何等价组中时为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
         entity:
           oneOf:
             - { $ref: "#/components/schemas/EntityRef" }
