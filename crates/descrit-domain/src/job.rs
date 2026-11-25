@@ -1,0 +1,663 @@
+//! 持久任务：状态机、逐项结果与计数。
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AssetId, CollectionId, DomainError, JobId, Timestamp, UploadSessionId};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Import,
+    TrashPurge,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::TrashPurge => "trash_purge",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub const ALL: [JobStatus; 5] = [
+        Self::Queued,
+        Self::Running,
+        Self::Done,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Pending,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl ItemStatus {
+    pub const ALL: [ItemStatus; 4] = [Self::Pending, Self::Done, Self::Failed, Self::Skipped];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceClass {
+    Cpu,
+    Gpu,
+    Net,
+    Llm,
+}
+
+impl ResourceClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Net => "net",
+            Self::Llm => "llm",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "net" => Some(Self::Net),
+            "llm" => Some(Self::Llm),
+            _ => None,
+        }
+    }
+}
+
+/// 契约 `ErrorCode`。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unauthorized,
+    Forbidden,
+    PathNotAllowed,
+    NotFound,
+    InvalidRequest,
+    Conflict,
+    PayloadTooLarge,
+    UnsupportedMedia,
+    MediaTooLarge,
+    Internal,
+}
+
+impl ErrorCode {
+    /// 只取决于内容本身的失败：同样的内容再处理一次仍会失败，这类失败项不可重试（契约 `Job.retryable`）。
+    /// 上传的暂存文件不会改变，这类失败的上传项也不保留暂存文件。
+    pub const CONTENT_ERRORS: [ErrorCode; 2] = [Self::UnsupportedMedia, Self::MediaTooLarge];
+
+    pub fn is_content_error(self) -> bool {
+        Self::CONTENT_ERRORS.contains(&self)
+    }
+
+    /// 契约中的名字（`snake_case`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::PathNotAllowed => "path_not_allowed",
+            Self::NotFound => "not_found",
+            Self::InvalidRequest => "invalid_request",
+            Self::Conflict => "conflict",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::UnsupportedMedia => "unsupported_media",
+            Self::MediaTooLarge => "media_too_large",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// SQL 条件：任务项的错误（`job_items.error`，JobError 的 JSON）不是只取决于内容的失败。
+/// 存储层（重试时重置）与查询层（`Job.retryable`）共用，保证两边判断一致。
+pub fn retryable_item_error_sql(column: &str) -> String {
+    let codes: Vec<String> = ErrorCode::CONTENT_ERRORS
+        .iter()
+        .map(|c| format!("'{}'", c.as_str()))
+        .collect();
+    format!(
+        "json_extract({column}, '$.code') NOT IN ({})",
+        codes.join(", ")
+    )
+}
+
+/// 任务或任务项的错误（契约 `JobError`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl JobError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// 任务参数，持久化在 `jobs.params_json`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobParams {
+    Import {
+        source: ImportSource,
+        collection_id: Option<CollectionId>,
+    },
+    TrashPurge,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImportSource {
+    /// 服务器本地路径（已解析为绝对路径）
+    Paths { paths: Vec<String>, recursive: bool },
+    /// 浏览器上传
+    Upload { session_id: UploadSessionId },
+}
+
+impl JobParams {
+    pub fn kind(&self) -> JobKind {
+        match self {
+            Self::Import { .. } => JobKind::Import,
+            Self::TrashPurge => JobKind::TrashPurge,
+        }
+    }
+}
+
+/// 结束后的结构化结果（契约 `JobResult`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobResult {
+    Import {
+        added: u64,
+        duplicates: u64,
+        failed: u64,
+    },
+    TrashPurge {
+        purged: u64,
+    },
+}
+
+/// 单项处理成功时的结果分类，用于累计任务结果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemOutcome {
+    /// 新增资源
+    Added,
+    /// 内容已存在，只合并了来源
+    Duplicate,
+    /// 已从回收站清除
+    Purged,
+}
+
+impl ItemOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Duplicate => "duplicate",
+            Self::Purged => "purged",
+        }
+    }
+}
+
+/// 单项的处理结果。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemResult {
+    Done {
+        outcome: ItemOutcome,
+        asset_id: Option<AssetId>,
+    },
+    Failed(JobError),
+    Skipped,
+}
+
+impl ItemResult {
+    pub fn status(&self) -> ItemStatus {
+        match self {
+            Self::Done { .. } => ItemStatus::Done,
+            Self::Failed(_) => ItemStatus::Failed,
+            Self::Skipped => ItemStatus::Skipped,
+        }
+    }
+}
+
+/// 任务项（契约 `JobItem`），`key` 在任务内唯一。
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobItem {
+    pub key: String,
+    pub label: String,
+}
+
+/// 取消请求的效果。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CancelEffect {
+    /// queued：立即变为 cancelled
+    Immediate,
+    /// running：当前项处理完后变为 cancelled
+    Deferred,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: JobId,
+    pub params: JobParams,
+    pub resource_class: ResourceClass,
+    pub status: JobStatus,
+    /// 任务对象的数据标签（目录路径、集合名）
+    pub subject: Option<String>,
+    /// 未知时为 None（例如目录仍在扫描）
+    pub total: Option<u64>,
+    pub done: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub added: u64,
+    pub duplicates: u64,
+    pub purged: u64,
+    /// status=failed 时的整体错误
+    pub error: Option<JobError>,
+    pub cancel_requested: bool,
+    /// 上传会话 finish 之前为 true：状态为 queued，但不参与排队
+    pub held: bool,
+    /// 任务项是否已经生成（目录扫描完成、回收站清单已确定）
+    pub planned: bool,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+}
+
+impl Job {
+    pub fn new(id: JobId, params: JobParams, subject: Option<String>, now: Timestamp) -> Self {
+        Self {
+            id,
+            params,
+            resource_class: ResourceClass::Cpu,
+            status: JobStatus::Queued,
+            subject,
+            total: None,
+            done: 0,
+            failed: 0,
+            skipped: 0,
+            added: 0,
+            duplicates: 0,
+            purged: 0,
+            error: None,
+            cancel_requested: false,
+            held: false,
+            planned: false,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    pub fn kind(&self) -> JobKind {
+        self.params.kind()
+    }
+
+    /// 已处理的项数（不含 pending）。
+    pub fn processed(&self) -> u64 {
+        self.done + self.failed + self.skipped
+    }
+
+    pub fn start(&mut self, now: Timestamp) -> Result<(), DomainError> {
+        if self.status != JobStatus::Queued || self.held {
+            return Err(DomainError::Conflict(format!(
+                "job {} is not runnable",
+                self.id
+            )));
+        }
+        self.status = JobStatus::Running;
+        self.started_at.get_or_insert(now);
+        Ok(())
+    }
+
+    /// 进程重启：running 改回 queued，续跑未完成项。
+    pub fn requeue(&mut self) {
+        if self.status == JobStatus::Running {
+            self.status = JobStatus::Queued;
+        }
+    }
+
+    /// 任务项已生成。
+    pub fn plan(&mut self, total: u64) {
+        self.planned = true;
+        self.total = Some(total);
+    }
+
+    pub fn request_cancel(&mut self, now: Timestamp) -> Result<CancelEffect, DomainError> {
+        match self.status {
+            JobStatus::Queued => {
+                self.status = JobStatus::Cancelled;
+                self.held = false;
+                self.finished_at = Some(now);
+                Ok(CancelEffect::Immediate)
+            }
+            JobStatus::Running => {
+                self.cancel_requested = true;
+                Ok(CancelEffect::Deferred)
+            }
+            _ => Err(DomainError::Conflict(format!(
+                "job {} has already finished",
+                self.id
+            ))),
+        }
+    }
+
+    /// 剩余的 pending 项被标记为 skipped。
+    pub fn skip_pending(&mut self, count: u64) {
+        self.skipped += count;
+    }
+
+    /// 重试：有失败项的已结束任务，或整体失败的任务。调用方负责把失败项置回 pending。
+    pub fn retry(&mut self) -> Result<(), DomainError> {
+        let allowed = match self.status {
+            JobStatus::Failed => true,
+            JobStatus::Done | JobStatus::Cancelled => self.failed > 0,
+            JobStatus::Queued | JobStatus::Running => false,
+        };
+        if !allowed {
+            return Err(DomainError::Conflict(format!(
+                "job {} has nothing to retry",
+                self.id
+            )));
+        }
+        self.status = JobStatus::Queued;
+        self.failed = 0;
+        self.error = None;
+        self.cancel_requested = false;
+        self.started_at = None;
+        self.finished_at = None;
+        Ok(())
+    }
+
+    pub fn record(&mut self, result: &ItemResult) {
+        match result {
+            ItemResult::Done { outcome, .. } => {
+                self.done += 1;
+                match outcome {
+                    ItemOutcome::Added => self.added += 1,
+                    ItemOutcome::Duplicate => self.duplicates += 1,
+                    ItemOutcome::Purged => self.purged += 1,
+                }
+            }
+            ItemResult::Failed(_) => self.failed += 1,
+            ItemResult::Skipped => self.skipped += 1,
+        }
+    }
+
+    /// 没有剩余项，或者收到取消请求后结束。
+    pub fn finish(&mut self, now: Timestamp) {
+        self.status = if self.cancel_requested {
+            JobStatus::Cancelled
+        } else {
+            JobStatus::Done
+        };
+        self.cancel_requested = false;
+        self.finished_at = Some(now);
+    }
+
+    pub fn fail(&mut self, error: JobError, now: Timestamp) {
+        self.status = JobStatus::Failed;
+        self.error = Some(error);
+        self.cancel_requested = false;
+        self.finished_at = Some(now);
+    }
+
+    pub fn result(&self) -> Option<JobResult> {
+        if !self.status.is_finished() {
+            return None;
+        }
+        Some(match self.kind() {
+            JobKind::Import => JobResult::Import {
+                added: self.added,
+                duplicates: self.duplicates,
+                failed: self.failed,
+            },
+            JobKind::TrashPurge => JobResult::TrashPurge {
+                purged: self.purged,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UploadState {
+    Open,
+    Finished,
+    Cancelled,
+}
+
+impl UploadState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Finished => "finished",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(Self::Open),
+            "finished" => Some(Self::Finished),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// 会话空闲（自创建或最近一批上传起）超过 1 小时仍未 finish，则自动取消。
+pub const UPLOAD_IDLE_TIMEOUT_MS: i64 = 60 * 60 * 1000;
+
+/// 浏览器上传会话：一次用户导入动作对应一个会话和一个任务。
+#[derive(Clone, Debug, PartialEq)]
+pub struct UploadSession {
+    pub id: UploadSessionId,
+    pub job_id: JobId,
+    pub state: UploadState,
+    pub created_at: Timestamp,
+    pub last_activity_at: Timestamp,
+}
+
+impl UploadSession {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
+        self.state == UploadState::Open
+            && now.unix_millis() - self.last_activity_at.unix_millis() > UPLOAD_IDLE_TIMEOUT_MS
+    }
+
+    /// 接收文件前的检查：会话必须仍然打开。
+    pub fn ensure_open(&self, now: Timestamp) -> Result<(), DomainError> {
+        if self.state != UploadState::Open || self.is_expired(now) {
+            return Err(DomainError::Conflict(format!(
+                "upload session {} is not open",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Job {
+        Job::new(
+            JobId(ulid::Ulid(1)),
+            JobParams::TrashPurge,
+            None,
+            Timestamp::from_unix_millis(0),
+        )
+    }
+
+    fn t(ms: i64) -> Timestamp {
+        Timestamp::from_unix_millis(ms)
+    }
+
+    #[test]
+    fn cancel_queued_is_immediate_running_is_deferred() {
+        let mut j = job();
+        assert_eq!(j.request_cancel(t(1)).unwrap(), CancelEffect::Immediate);
+        assert_eq!(j.status, JobStatus::Cancelled);
+        assert!(j.request_cancel(t(2)).is_err());
+
+        let mut j = job();
+        j.start(t(1)).unwrap();
+        assert_eq!(j.request_cancel(t(2)).unwrap(), CancelEffect::Deferred);
+        assert_eq!(j.status, JobStatus::Running);
+        j.finish(t(3));
+        assert_eq!(j.status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn held_jobs_do_not_start() {
+        let mut j = job();
+        j.held = true;
+        assert!(j.start(t(1)).is_err());
+        j.held = false;
+        j.start(t(1)).unwrap();
+        assert_eq!(j.started_at, Some(t(1)));
+        j.requeue();
+        j.start(t(5)).unwrap();
+        assert_eq!(j.started_at, Some(t(1)), "续跑保留首次开始时间");
+    }
+
+    #[test]
+    fn retry_rules() {
+        let mut j = job();
+        assert!(j.retry().is_err(), "queued");
+        j.start(t(1)).unwrap();
+        assert!(j.retry().is_err(), "running");
+        j.record(&ItemResult::Done {
+            outcome: ItemOutcome::Purged,
+            asset_id: None,
+        });
+        j.finish(t(2));
+        assert!(j.retry().is_err(), "done without failures");
+
+        j.status = JobStatus::Running;
+        j.record(&ItemResult::Failed(JobError::new(ErrorCode::Internal, "x")));
+        j.finish(t(3));
+        assert_eq!(j.failed, 1);
+        j.retry().unwrap();
+        assert_eq!(
+            (j.status, j.failed, j.done, j.finished_at),
+            (JobStatus::Queued, 0, 1, None)
+        );
+
+        let mut j = job();
+        j.start(t(1)).unwrap();
+        j.fail(JobError::new(ErrorCode::NotFound, "gone"), t(2));
+        j.retry().unwrap();
+        assert_eq!(j.status, JobStatus::Queued);
+        assert!(j.error.is_none());
+    }
+
+    #[test]
+    fn result_only_when_finished() {
+        let mut j = Job::new(
+            JobId(ulid::Ulid(2)),
+            JobParams::Import {
+                source: ImportSource::Paths {
+                    paths: vec!["/x".into()],
+                    recursive: true,
+                },
+                collection_id: None,
+            },
+            None,
+            t(0),
+        );
+        assert!(j.result().is_none());
+        j.start(t(1)).unwrap();
+        j.record(&ItemResult::Done {
+            outcome: ItemOutcome::Added,
+            asset_id: None,
+        });
+        j.record(&ItemResult::Done {
+            outcome: ItemOutcome::Duplicate,
+            asset_id: None,
+        });
+        j.record(&ItemResult::Failed(JobError::new(
+            ErrorCode::UnsupportedMedia,
+            "gif",
+        )));
+        j.finish(t(2));
+        assert_eq!(
+            j.result(),
+            Some(JobResult::Import {
+                added: 1,
+                duplicates: 1,
+                failed: 1
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(j.result().unwrap()).unwrap(),
+            serde_json::json!({"kind": "import", "added": 1, "duplicates": 1, "failed": 1})
+        );
+    }
+
+    #[test]
+    fn upload_session_idle_timeout() {
+        let s = UploadSession {
+            id: UploadSessionId(ulid::Ulid(3)),
+            job_id: JobId(ulid::Ulid(4)),
+            state: UploadState::Open,
+            created_at: t(0),
+            last_activity_at: t(1000),
+        };
+        assert!(!s.is_expired(t(1000 + UPLOAD_IDLE_TIMEOUT_MS)));
+        assert!(s.is_expired(t(1001 + UPLOAD_IDLE_TIMEOUT_MS)));
+        assert!(s.ensure_open(t(2000)).is_ok());
+        assert!(s.ensure_open(t(1001 + UPLOAD_IDLE_TIMEOUT_MS)).is_err());
+    }
+}
