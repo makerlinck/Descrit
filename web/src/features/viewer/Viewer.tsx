@@ -1,241 +1,139 @@
-// 单图视图 · 查看模式（基础版，plan §4.3；docs/07 S2）。
-// 视图条（返回、标题、状态）· 工具栏 + 画布（缩放、平移、适应窗口、1:1）+ 信息面板 · 胶片条（J / K 切换）。
-// 标注与派生两个模式的切换在 M1 隐藏。
-import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Expand, Hand, ZoomIn } from "lucide-react";
+// 单图视图（docs/07 S2，plan §4.3）：视图条（返回、标题、模式切换「查看 1」「标注 3」、状态与修订号）·
+// 工具栏 + 画布 + 右侧面板（随模式切换）· 胶片条（J / K 切换）。
+// 标注模式的修改是本地草稿（lib/draft）：切换模式时保留；切换图片或离开时有未保存修改则询问
+// 「确认 / 存草稿 / 丢弃 / 取消」；409 revision_conflict 时保留草稿并显示冲突横幅。
+import { useQueryClient } from "@tanstack/react-query";
 import {
-  type PointerEvent as ReactPointerEvent,
+  ArrowLeft,
+  Expand,
+  Eye,
+  EyeOff,
+  Hand,
+  MousePointer2,
+  SquareDashed,
+  ZoomIn,
+} from "lucide-react";
+import {
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import { originalUrl, thumbUrl } from "../../api/client";
-import { useAsset } from "../../api/hooks";
-import type { AssetSummary } from "../../api/types";
-import { Button, cx, Kbd, StateBadge, StateDot } from "../../components/ui";
-import { t } from "../../i18n/zh";
+import { type BlockerFunction, useBlocker } from "react-router";
 import {
-  formatBytes,
-  formatDateTime,
-  formatDimensions,
-  formatMime,
-  formatPercent,
-  shortHash,
-} from "../../lib/format";
+  annotationKeys,
+  baselineQuery,
+  prefetchAnnotation,
+  useBaseline,
+  useCommitBaseline,
+  useProposals,
+} from "../../api/annotation";
+import { ApiRequestError } from "../../api/client";
+import { errorText } from "../../api/errorText";
+import { useAsset } from "../../api/hooks";
+import type { AssetSummary, BaselineCommit, BaselineItem, Proposal } from "../../api/types";
+import { Dialog } from "../../components/Dialog";
+import { showToast } from "../../components/toast";
+import { Button, cx, Kbd, StateBadge } from "../../components/ui";
+import { t } from "../../i18n/zh";
+import type { Box } from "../../lib/bbox";
+import { nextItemId } from "../../lib/bbox";
+import {
+  acceptAll,
+  afterCommit,
+  commitBody,
+  createDraft,
+  type Draft,
+  draftStore,
+  edit,
+  isDirty,
+  rebase,
+  redo,
+  syncWithServer,
+  undo,
+  useDraft,
+} from "../../lib/draft";
+import { formatPercent, shortHash } from "../../lib/format";
 import { isModalOpen, isTypingTarget } from "../../lib/keys";
-import { CollectionChips, SourceList } from "../library/Inspector";
+import {
+  getAdvanceAfterConfirm,
+  lastViewerMode,
+  rememberViewerMode,
+  type ViewerMode,
+} from "../../lib/reviewPrefs";
+import { AnnotatePanel } from "./annotate/AnnotatePanel";
+import { type AnnotateTool, BboxOverlay, type OverlayHandle } from "./annotate/BboxOverlay";
+import type { TermInputHandle } from "./annotate/TermInput";
+import { Canvas, fitScale, type ViewState } from "./Canvas";
+import { Filmstrip } from "./Filmstrip";
 import s from "./Viewer.module.css";
+import { ViewPanel, type ViewPanelHandle } from "./ViewPanel";
 
-const MIN_SCALE = 0.02;
-const MAX_SCALE = 16;
-const FILM_ITEM = 52;
-const FILM_GAP = 6;
+const NO_PROPOSALS: readonly Proposal[] = [];
+const FIT: ViewState = { scale: null, x: 0, y: 0 };
 
-type Tool = "pan" | "zoom";
-
-interface ViewState {
-  /** 缩放比例；null 表示「适应窗口」 */
-  scale: number | null;
-  /** 图像中心相对画布中心的偏移（屏幕像素） */
-  x: number;
-  y: number;
-}
-
-function clampScale(v: number) {
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, v));
-}
-
-function Canvas({
-  asset,
-  tool,
-  view,
-  onView,
-  onSize,
-}: {
-  asset: { asset_id: string; width: number; height: number };
-  tool: Tool;
-  view: ViewState;
-  onView: (v: ViewState) => void;
-  onSize: (w: number, h: number) => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ w: 800, h: 600 });
-  const [loaded, setLoaded] = useState<string | null>(null);
-  const drag = useRef<{ x: number; y: number; vx: number; vy: number; moved: boolean } | null>(
-    null,
+/** 按键是否属于控件本身（Enter、空格、Delete、方向键不作为快捷键） */
+function isControl(target: HTMLElement | null, root: HTMLElement | null): boolean {
+  if (!target || target === root || target === document.body) return false;
+  return !!target.closest(
+    'button,a[href],select,[role="option"],[role="radio"],[role="menuitem"],[role="tab"]',
   );
+}
 
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const update = () => {
-      if (el.clientWidth > 0 && el.clientHeight > 0) {
-        setSize({ w: el.clientWidth, h: el.clientHeight });
-        onSize(el.clientWidth, el.clientHeight);
-      }
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [onSize]);
+/**
+ * 按方向找相邻的资源（at 为它在列表中的下标）。当前资源已离开列表时，优先它原来的邻居，
+ * 否则取占了它原位置的资源。
+ */
+function neighbour(
+  items: readonly AssetSummary[],
+  index: number,
+  left: { index: number; prev: string | null; next: string | null } | null,
+  delta: number,
+): { id: string | undefined; at: number } {
+  if (index >= 0) return { id: items[index + delta]?.asset_id, at: index + delta };
+  if (!left) return { id: undefined, at: -1 };
+  const remembered = delta > 0 ? left.next : left.prev;
+  const at = remembered ? items.findIndex((a) => a.asset_id === remembered) : -1;
+  if (at >= 0) return { id: remembered ?? undefined, at };
+  const fallback = delta > 0 ? left.index : left.index - 1;
+  return { id: fallback >= 0 ? items[fallback]?.asset_id : undefined, at: fallback };
+}
 
-  const fit = fitScale(asset, size.w, size.h);
-  const scale = view.scale ?? fit;
-  const w = asset.width * scale;
-  const h = asset.height * scale;
-  const left = size.w / 2 - w / 2 + view.x;
-  const top = size.h / 2 - h / 2 + view.y;
+/** 单图视图之外的控件或区域（顶栏、导航、浮层与弹窗中的元素） */
+function isOutsideControl(target: HTMLElement): boolean {
+  return !!target.closest(
+    'button,a[href],input,select,textarea,[contenteditable="true"],header,nav,[role="dialog"],[role="menu"]',
+  );
+}
 
-  const zoomAt = (factor: number, clientX: number, clientY: number) => {
-    const rect = ref.current?.getBoundingClientRect();
-    const next = clampScale(scale * factor);
-    const k = next / scale;
-    // 以光标为中心缩放
-    const px = clientX - (rect?.left ?? 0) - size.w / 2;
-    const py = clientY - (rect?.top ?? 0) - size.h / 2;
-    onView({ scale: next, x: px - (px - view.x) * k, y: py - (py - view.y) * k });
-  };
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const factor = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015));
-      zoomAt(factor, e.clientX, e.clientY);
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  });
-
-  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 && e.button !== 1) return;
-    drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-  };
-  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const d = drag.current;
-    if (!d) return;
-    const dx = e.clientX - d.x;
-    const dy = e.clientY - d.y;
-    if (!d.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
-    d.moved = true;
-    onView({ scale, x: d.vx + dx, y: d.vy + dy });
-  };
-  const onPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const d = drag.current;
-    drag.current = null;
-    if (d && !d.moved && tool === "zoom") zoomAt(e.altKey ? 1 / 1.5 : 1.5, e.clientX, e.clientY);
-  };
-
+function ToolButton({
+  label,
+  active,
+  kbd,
+  onClick,
+  children,
+}: {
+  label: string;
+  active?: boolean;
+  kbd?: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
-    <div
-      ref={ref}
-      className={cx(s.canvas, tool === "zoom" ? s.zoomCursor : s.panCursor)}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={() => {
-        drag.current = null;
-      }}
-      onDoubleClick={() => onView({ scale: null, x: 0, y: 0 })}
+    <button
+      type="button"
+      className={cx(s.tool, active && s.toolActive)}
+      aria-pressed={active}
+      aria-label={label}
+      title={label}
+      onClick={onClick}
     >
-      <div className={s.imageBox} style={{ left, top, width: w, height: h }}>
-        <img className={s.layer} src={thumbUrl(asset.asset_id, 512)} alt="" draggable={false} />
-        <img
-          className={cx(s.layer, loaded !== asset.asset_id && s.hidden)}
-          src={originalUrl(asset.asset_id)}
-          alt=""
-          draggable={false}
-          onLoad={() => setLoaded(asset.asset_id)}
-        />
-      </div>
-    </div>
-  );
-}
-
-export function fitScale(asset: { width: number; height: number }, cw: number, ch: number): number {
-  const margin = 32;
-  return Math.min(
-    1,
-    Math.max(MIN_SCALE, Math.min((cw - margin) / asset.width, (ch - margin) / asset.height)),
-  );
-}
-
-function Filmstrip({
-  items,
-  index,
-  total,
-  queueLabel,
-  onPick,
-  onNeedMore,
-}: {
-  items: readonly AssetSummary[];
-  index: number;
-  total: number;
-  queueLabel: string;
-  onPick: (id: string) => void;
-  onNeedMore: () => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const virtualizer = useVirtualizer({
-    horizontal: true,
-    count: items.length,
-    getScrollElement: () => ref.current,
-    estimateSize: () => FILM_ITEM + FILM_GAP,
-    overscan: 8,
-    initialRect: { width: 1000, height: 72 },
-  });
-  useEffect(() => {
-    if (index >= 0) virtualizer.scrollToIndex(index, { align: "center" });
-  }, [index, virtualizer]);
-  const virtualItems = virtualizer.getVirtualItems();
-  const last = virtualItems[virtualItems.length - 1]?.index ?? 0;
-  useEffect(() => {
-    if (last >= items.length - 10) onNeedMore();
-  }, [last, items.length, onNeedMore]);
-
-  return (
-    <footer className={s.filmstrip}>
-      <div className={s.queue}>
-        <span className={s.queueLabel}>
-          {t.viewer.queue} · {queueLabel}
-        </span>
-        <span className={s.position}>
-          {index >= 0 ? t.viewer.position(index + 1, total) : t.viewer.position(0, total)}
-          <Kbd>K</Kbd>
-          <Kbd>J</Kbd>
-        </span>
-      </div>
-      <div ref={ref} className={s.film} role="listbox" aria-label={t.viewer.filmstripLabel}>
-        <div style={{ width: virtualizer.getTotalSize(), height: "100%", position: "relative" }}>
-          {virtualItems.map((v) => {
-            const a = items[v.index];
-            if (!a) return null;
-            return (
-              <button
-                key={a.asset_id}
-                type="button"
-                role="option"
-                aria-selected={v.index === index}
-                aria-label={a.title}
-                className={cx(s.filmItem, v.index === index && s.filmCurrent)}
-                style={{ transform: `translateX(${v.start}px)` }}
-                onClick={() => onPick(a.asset_id)}
-              >
-                <img src={thumbUrl(a.asset_id)} alt="" draggable={false} loading="lazy" />
-                <span className={s.filmDot}>
-                  <StateDot state={a.review_state} small />
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </footer>
+      {children}
+      {kbd ? <Kbd>{kbd}</Kbd> : null}
+    </button>
   );
 }
 
@@ -260,42 +158,121 @@ export function Viewer({
   onClose: () => void;
   onOpenCollection: (id: string) => void;
 }) {
+  const qc = useQueryClient();
   const detail = useAsset(assetId);
   const index = items.findIndex((a) => a.asset_id === assetId);
+  // 当前资源在来源列表中的位置与前后的资源。列表刷新后它可能不再属于列表（例如按「有待审提议」
+  // 筛选时确认了它），这时按记下的位置继续导航，胶片条的位置也照旧显示
+  const lastPos = useRef<{
+    assetId: string;
+    index: number;
+    prev: string | null;
+    next: string | null;
+  } | null>(null);
+  if (index >= 0) {
+    lastPos.current = {
+      assetId,
+      index,
+      prev: items[index - 1]?.asset_id ?? null,
+      next: items[index + 1]?.asset_id ?? null,
+    };
+  }
+  const leftPos = index < 0 && lastPos.current?.assetId === assetId ? lastPos.current : null;
   const summary = index >= 0 ? items[index] : undefined;
   const asset = detail.data ?? summary;
-  const [tool, setTool] = useState<Tool>("pan");
-  const [view, setView] = useState<ViewState>({ scale: null, x: 0, y: 0 });
+  const baselineQ = useBaseline(assetId);
+  const baseline = baselineQ.data;
+  const proposalsQ = useProposals(assetId);
+  const proposals = proposalsQ.data ?? NO_PROPOSALS;
+  // 提议读到之前不能提交：否则本地的接受 / 拒绝与服务端的待审提议对不上。
+  // 读取失败（没有可用的数据）时面板显示原因与重试，并允许提交：基准照常保存，不带拒绝，
+  // 待审提议留在服务端以后再审。重新读取失败但有上次的数据时照常使用上次的数据。
+  // 重试期间查询回到 pending（没有数据时），按「失败过且仍没有数据」判断，提示与提交在重试期间保持
+  const proposalsFailed = proposalsQ.data === undefined && proposalsQ.errorUpdateCount > 0;
+  const proposalsReady = proposalsQ.data !== undefined || proposalsFailed;
+  const commit = useCommitBaseline();
+
+  const [mode, setModeState] = useState<ViewerMode>(lastViewerMode);
+  const [viewTool, setViewTool] = useState<"pan" | "zoom">("pan");
+  const [tool, setTool] = useState<AnnotateTool>("select");
+  const [layerHidden, setLayerHidden] = useState(false);
+  const [view, setView] = useState<ViewState>(FIT);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [committing, setCommitting] = useState(false);
+  const committingRef = useRef(false);
+  /** 离开时的未保存提示：run 继续离开，cancel 取消（被拦下的路由跳转需要复位） */
+  const [leave, setLeave] = useState<{ run: () => void; cancel?: () => void } | null>(null);
+  const cancelLeave = useCallback(() => {
+    // 复位被拦下的跳转不放进状态更新函数：更新函数应当没有副作用（严格模式下会执行两次）
+    leave?.cancel?.();
+    setLeave(null);
+  }, [leave]);
   const canvasSize = useRef({ w: 800, h: 600 });
-  // 打开时把焦点移入单图视图（关闭时资源库把焦点还给网格）
   const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  const overlay = useRef<OverlayHandle>(null);
+  const termInput = useRef<TermInputHandle | null>(null);
+  const viewPanel = useRef<ViewPanelHandle>(null);
+
+  const stored = useDraft(assetId);
+  const draft: Draft | undefined =
+    stored ?? (baseline && baseline.asset_id === assetId ? createDraft(baseline) : undefined);
+
+  const setMode = useCallback((m: ViewerMode) => {
+    setModeState(m);
+    rememberViewerMode(m);
+  }, []);
+
+  // 打开时把焦点移入单图视图（关闭时资源库把焦点还给网格）；在绘制之前，按键不会落到下面的网格上
+  useLayoutEffect(() => {
     root.current?.focus({ preventScroll: true });
   }, []);
 
-  // 换图时回到「适应窗口」
+  // 换图时回到「适应窗口」，取消选中
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在切换资源时重置
-  useEffect(() => setView({ scale: null, x: 0, y: 0 }), [assetId]);
+  useEffect(() => {
+    setView(FIT);
+    setSelectedId(null);
+  }, [assetId]);
+
+  // 本地草稿：第一次读到基准时建立；之后服务端有更新的修订时同步（plan §4.4「冲突」）
+  useEffect(() => {
+    if (!baseline || baseline.asset_id !== assetId) return;
+    if (!draftStore.get(assetId)) {
+      draftStore.set(createDraft(baseline));
+      return;
+    }
+    if (committingRef.current) return;
+    draftStore.update(assetId, (d) => syncWithServer(d, baseline));
+  }, [baseline, assetId]);
+
+  // 预取胶片条前后各一张的基准与提议（F4）
+  const prev = neighbour(items, index, leftPos, -1).id;
+  const next = neighbour(items, index, leftPos, 1).id;
+  useEffect(() => {
+    if (prev) prefetchAnnotation(qc, prev);
+    if (next) prefetchAnnotation(qc, next);
+  }, [qc, prev, next]);
+
+  // ---------- 导航 ----------
 
   // J 越过已加载内容的末尾时：先加载下一页，到达后再前进（仍停留在原资源时）
   const pending = useRef<{ from: string; index: number } | null>(null);
 
-  const go = useCallback(
+  const goRaw = useCallback(
     (delta: number) => {
-      // 不在已加载的列表中（例如通过链接打开）：没有前后，不跳到第一项
-      if (index < 0) return;
-      const next = index + delta;
-      if (next < 0) return;
-      const target = items[next];
-      if (target) {
+      // 从来不在已加载的列表中（例如通过链接打开）：没有前后，不跳到第一项
+      if (index < 0 && !leftPos) return;
+      const { id, at } = neighbour(items, index, leftPos, delta);
+      if (at < 0) return;
+      if (id) {
         pending.current = null;
-        onNavigate(target.asset_id);
+        onNavigate(id);
       } else if (hasNextPage) {
-        pending.current = { from: assetId, index: next };
+        pending.current = { from: assetId, index: at };
       }
-      if (next >= items.length - 5 && hasNextPage) fetchNextPage();
+      if (at >= items.length - 5 && hasNextPage) fetchNextPage();
     },
-    [index, items, assetId, onNavigate, hasNextPage, fetchNextPage],
+    [index, items, assetId, onNavigate, hasNextPage, fetchNextPage, leftPos],
   );
 
   useEffect(() => {
@@ -314,58 +291,331 @@ export function Viewer({
     }
   }, [items, hasNextPage, assetId, onNavigate]);
 
-  const onSize = useCallback((w: number, h: number) => {
-    canvasSize.current = { w, h };
+  /** 离开当前图片（J / K / Esc / 胶片条）：有未保存修改时先询问 */
+  const guard = useCallback(
+    (run: () => void) => {
+      if (draftStore.isDirty(assetId)) {
+        setLeave({ run });
+        return;
+      }
+      draftStore.delete(assetId);
+      run();
+    },
+    [assetId],
+  );
+
+  const go = useCallback((delta: number) => guard(() => goRaw(delta)), [guard, goRaw]);
+
+  // 其它会卸下单图视图的跳转（所属集合、顶栏、导航、浏览器的后退）：有未保存修改时同样询问
+  const shouldBlock = useCallback<BlockerFunction>(
+    ({ nextLocation }) =>
+      draftStore.isDirty(assetId) &&
+      new URLSearchParams(nextLocation.search).get("asset") !== assetId,
+    [assetId],
+  );
+  const blocker = useBlocker(shouldBlock);
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    setLeave({ run: () => blocker.proceed(), cancel: () => blocker.reset() });
+  }, [blocker]);
+
+  // 关闭或刷新页面：有未保存修改时由浏览器询问
+  useEffect(() => {
+    const onUnload = (e: BeforeUnloadEvent) => {
+      if (!draftStore.anyDirty()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
   }, []);
 
+  // ---------- 提交 ----------
+
+  const send = useCallback(
+    async (body: BaselineCommit, opts: { advance: boolean; sent?: Draft }): Promise<boolean> => {
+      if (committingRef.current) return false;
+      committingRef.current = true;
+      setCommitting(true);
+      try {
+        const res = await commit.mutateAsync({ assetId, body });
+        let kept = false;
+        if (opts.sent) {
+          // 提交期间做的修改不被响应覆盖
+          const next = afterCommit(draftStore.get(assetId), opts.sent, res.baseline);
+          kept = next.kept;
+          draftStore.set(next.draft);
+        } else {
+          // 回退 / 清空：有未保存修改时不覆盖草稿，按冲突处理
+          draftStore.update(assetId, (d) =>
+            isDirty(d)
+              ? { ...d, conflict: { serverRevision: res.baseline.revision, action: null } }
+              : createDraft(res.baseline),
+          );
+        }
+        setSelectedId((sel) =>
+          sel && res.baseline.content.items.some((it) => it.id === sel) ? sel : null,
+        );
+        // 提交期间又有了修改：留在这张图上，不跳转
+        if (body.action === "verify" && opts.advance && !kept && getAdvanceAfterConfirm()) goRaw(1);
+        return true;
+      } catch (e) {
+        if (e instanceof ApiRequestError && e.code === "revision_conflict") {
+          const cur = Number(e.details?.current_revision);
+          const action =
+            body.action === "verify" || body.action === "save_draft" ? body.action : null;
+          // 回退与清空在查看模式中发起，没有冲突横幅：提示一次，随后载入最新的修订
+          if (action === null) showToast({ kind: "error", title: errorText(e) });
+          // 保留本地草稿，只标记冲突
+          draftStore.update(assetId, (d) => ({
+            ...d,
+            conflict: { serverRevision: Number.isFinite(cur) ? cur : d.baseRevision, action },
+          }));
+          void qc.invalidateQueries({ queryKey: annotationKeys.baseline(assetId) });
+          void qc.invalidateQueries({ queryKey: annotationKeys.proposals(assetId) });
+        } else {
+          showToast({ kind: "error", title: errorText(e) });
+        }
+        return false;
+      } finally {
+        committingRef.current = false;
+        setCommitting(false);
+      }
+    },
+    [assetId, commit, goRaw, qc],
+  );
+
+  const submit = useCallback(
+    (action: "verify" | "save_draft", opts: { advance?: boolean; expected?: number } = {}) => {
+      const d = draftStore.get(assetId) ?? draft;
+      if (!d || !proposalsReady) return Promise.resolve(false);
+      const expected = opts.expected ?? d.baseRevision;
+      const body = commitBody(d, action, proposals, expected);
+      if (proposalsFailed && "reject" in body) delete body.reject;
+      return send(body, { advance: opts.advance ?? true, sent: d });
+    },
+    [assetId, draft, proposals, proposalsReady, proposalsFailed, send],
+  );
+
+  const latestBaseline = useCallback(async () => {
+    return qc.fetchQuery({ ...baselineQuery(qc, assetId), staleTime: 0 });
+  }, [qc, assetId]);
+
+  const onConflictReload = useCallback(() => {
+    void latestBaseline().then((b) => draftStore.set(createDraft(b)));
+  }, [latestBaseline]);
+
+  const onConflictResubmit = useCallback(() => {
+    const d = draftStore.get(assetId);
+    const c = d?.conflict;
+    if (!d || !c) return;
+    if (c.action) {
+      void submit(c.action, { expected: c.serverRevision });
+    } else {
+      void latestBaseline().then((b) => draftStore.update(assetId, (x) => rebase(x, b)));
+    }
+  }, [assetId, submit, latestBaseline]);
+
+  const onDraft = useCallback(
+    (fn: (d: Draft) => Draft) => {
+      const d = draftStore.get(assetId) ?? draft;
+      if (!d) return;
+      draftStore.set(fn(d));
+    },
+    [assetId, draft],
+  );
+
+  // ---------- 键盘 ----------
+
+  const onEscapeKey = useCallback(() => {
+    if (overlay.current?.cancelDrawing()) return;
+    if (selectedId) {
+      setSelectedId(null);
+      return;
+    }
+    guard(onClose);
+  }, [selectedId, guard, onClose]);
+
+  const setFit = useCallback(() => setView(FIT), []);
   const setActual = useCallback(() => setView({ scale: 1, x: 0, y: 0 }), []);
-  const setFit = useCallback(() => setView({ scale: null, x: 0, y: 0 }), []);
+
+  const deleteSelected = useCallback(() => {
+    if (!selectedId) return;
+    const id = selectedId;
+    setSelectedId(null);
+    onDraft((d) =>
+      edit(d, { content: { ...d.content, items: d.content.items.filter((it) => it.id !== id) } }),
+    );
+  }, [selectedId, onDraft]);
+
+  const keyState = useRef({ mode, onEscapeKey, go, submit, deleteSelected, proposals });
+  keyState.current = { mode, onEscapeKey, go, submit, deleteSelected, proposals };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || isModalOpen()) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isModalOpen()) return;
+      const el = root.current;
+      const target =
+        e.target instanceof HTMLElement || e.target instanceof SVGElement
+          ? (e.target as HTMLElement)
+          : null;
+      // 快捷键只在焦点位于单图视图内（或没有焦点）时生效，不从顶栏、浮层等处的控件漏进来；
+      // 打开视图之前留在下面网格上的焦点（卡片不是控件）不影响
+      if (target && target !== document.body && !el?.contains(target) && isOutsideControl(target)) {
+        return;
+      }
+      const st = keyState.current;
+      const annotate = st.mode === "annotate";
+      const typing = isTypingTarget(target);
+      const mod = e.ctrlKey || e.metaKey;
+      const control = isControl(target, el);
+      // 按住不放产生的重复按键不提交、不删除：否则按住 Enter 会一张接一张地确认下去
+      if (e.repeat && (e.key === "Enter" || e.key === "Delete" || e.key === "Backspace")) {
+        if (!typing && !control) e.preventDefault();
+        return;
+      }
+      if (e.key === "Enter" && annotate && !e.altKey && (mod || (!typing && !control))) {
+        e.preventDefault();
+        void st.submit(e.shiftKey ? "save_draft" : "verify");
+        return;
+      }
+      if (mod && !e.altKey && annotate && !typing && /^[zZyY]$/.test(e.key)) {
+        e.preventDefault();
+        draftStore.update(assetId, e.shiftKey || e.key === "y" || e.key === "Y" ? redo : undo);
+        return;
+      }
+      if (typing || mod || e.altKey) return;
       switch (e.key) {
         case "Escape":
           e.preventDefault();
-          onClose();
-          break;
+          st.onEscapeKey();
+          return;
         case "j":
         case "J":
-        case "ArrowRight":
           e.preventDefault();
-          go(1);
-          break;
+          st.go(1);
+          return;
         case "k":
         case "K":
-        case "ArrowLeft":
           e.preventDefault();
-          go(-1);
+          st.go(-1);
+          return;
+        case "ArrowRight":
+        case "ArrowLeft":
+          if (control) return;
+          e.preventDefault();
+          st.go(e.key === "ArrowRight" ? 1 : -1);
+          return;
+        case "1":
+          setMode("view");
+          return;
+        case "3":
+          setMode("annotate");
+          return;
+        case "f":
+        case "F":
+          setFit();
+          return;
+        case "0":
+          setActual();
+          return;
+      }
+      if (!annotate) {
+        if (e.key === "h" || e.key === "H") setViewTool("pan");
+        else if (e.key === "z" || e.key === "Z") setViewTool("zoom");
+        return;
+      }
+      switch (e.key) {
+        case "a":
+        case "A":
+          e.preventDefault();
+          draftStore.update(assetId, (d) => acceptAll(d, st.proposals));
+          break;
+        case "b":
+        case "B":
+          setTool("draw");
+          break;
+        case "v":
+        case "V":
+          setTool("select");
           break;
         case "h":
         case "H":
           setTool("pan");
           break;
-        case "z":
-        case "Z":
-          setTool("zoom");
+        case "t":
+        case "T":
+          e.preventDefault();
+          termInput.current?.focus();
           break;
-        case "f":
-        case "F":
-          setFit();
-          break;
-        case "0":
-          setActual();
+        case "Delete":
+        case "Backspace":
+          if (control) return;
+          e.preventDefault();
+          st.deleteSelected();
           break;
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go, onClose, setFit, setActual]);
+  }, [assetId, setMode, setFit, setActual]);
+
+  const onSize = useCallback((w: number, h: number) => {
+    canvasSize.current = { w, h };
+  }, []);
 
   const shownScale = asset
     ? (view.scale ?? fitScale(asset, canvasSize.current.w, canvasSize.current.h))
     : 1;
+  const annotate = mode === "annotate";
+  const state = baseline?.review_state ?? asset?.review_state ?? "empty";
+  const revision = baseline?.revision ?? asset?.revision ?? 0;
+  const locked = baseline?.protected ?? asset?.protected ?? false;
+  const size =
+    baseline?.reference_size ?? (asset ? { width: asset.width, height: asset.height } : null);
+  const ready = !!draft && !!baseline && baseline.asset_id === assetId;
+
+  const showHistory = useCallback(() => {
+    setMode("view");
+    requestAnimationFrame(() => viewPanel.current?.showHistory());
+  }, [setMode]);
+
+  const onCreateBox = useCallback(
+    (box: Box) => {
+      const d = draftStore.get(assetId) ?? draft;
+      if (!d) return;
+      const item: BaselineItem = {
+        id: nextItemId(d.content.items),
+        label: "object",
+        text: "",
+        bbox: box,
+        terms: [],
+      };
+      draftStore.set(edit(d, { content: { ...d.content, items: [...d.content.items, item] } }));
+      setSelectedId(item.id);
+      setTool("select");
+    },
+    [assetId, draft],
+  );
+
+  const onChangeBox = useCallback(
+    (id: string, box: Box, coalesce?: string) =>
+      onDraft((d) =>
+        edit(
+          d,
+          {
+            content: {
+              ...d.content,
+              items: d.content.items.map((it) => (it.id === id ? { ...it, bbox: box } : it)),
+            },
+          },
+          coalesce ? `${coalesce}:${id}` : undefined,
+        ),
+      ),
+    [onDraft],
+  );
+
+  const overlayItems = useMemo(() => draft?.content.items ?? [], [draft]);
 
   return (
     <div
@@ -376,63 +626,144 @@ export function Viewer({
       tabIndex={-1}
     >
       <div className={s.viewbar}>
-        <Button variant="ghost" size="sm" icon={<ArrowLeft />} kbd="Esc" onClick={onClose}>
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={<ArrowLeft />}
+          kbd="Esc"
+          onClick={() => guard(onClose)}
+        >
           {t.viewer.back}
         </Button>
         <span className={s.viewbarSep} />
         <span className={s.viewTitle}>{asset?.title ?? ""}</span>
         {asset ? <span className={s.viewHash}>{shortHash(asset.asset_id)}</span> : null}
         <span className={s.spacer} />
-        {asset ? <StateBadge state={asset.review_state} revision={asset.revision} /> : null}
+        <fieldset className={s.modes} aria-label={t.viewer.modeLabel}>
+          {(
+            [
+              ["view", "1"],
+              ["annotate", "3"],
+            ] as const
+          ).map(([m, key]) => (
+            <button
+              key={m}
+              type="button"
+              className={cx(s.mode, mode === m && s.modeActive)}
+              aria-pressed={mode === m}
+              onClick={() => setMode(m)}
+            >
+              {t.viewer.modes[m]}
+              <Kbd>{key}</Kbd>
+            </button>
+          ))}
+        </fieldset>
+        <span className={s.spacer} />
+        {asset ? (
+          <StateBadge
+            state={state}
+            revision={revision}
+            locked={state === "draft" && locked}
+            onRevision={showHistory}
+            revisionLabel={`${t.viewer.historySection} ${t.viewer.revision(revision)}`}
+          />
+        ) : null}
       </div>
       <div className={s.body}>
-        <div className={s.tools} role="toolbar" aria-label={t.viewer.tools.pan}>
-          <button
-            type="button"
-            className={cx(s.tool, tool === "pan" && s.toolActive)}
-            aria-pressed={tool === "pan"}
-            aria-label={t.viewer.tools.pan}
-            title={t.viewer.tools.pan}
-            onClick={() => setTool("pan")}
-          >
-            <Hand />
-            <Kbd>H</Kbd>
-          </button>
-          <button
-            type="button"
-            className={cx(s.tool, tool === "zoom" && s.toolActive)}
-            aria-pressed={tool === "zoom"}
-            aria-label={t.viewer.tools.zoom}
-            title={t.viewer.tools.zoom}
-            onClick={() => setTool("zoom")}
-          >
-            <ZoomIn />
-            <Kbd>Z</Kbd>
-          </button>
-          <button
-            type="button"
-            className={s.tool}
-            aria-label={t.viewer.tools.fit}
-            title={t.viewer.tools.fit}
-            onClick={setFit}
-          >
+        <div className={s.tools} role="toolbar" aria-label={t.viewer.toolsLabel}>
+          {annotate ? (
+            <>
+              <ToolButton
+                label={t.viewer.annotateTools.select}
+                active={tool === "select"}
+                kbd="V"
+                onClick={() => setTool("select")}
+              >
+                <MousePointer2 />
+              </ToolButton>
+              <ToolButton
+                label={t.viewer.annotateTools.draw}
+                active={tool === "draw"}
+                kbd="B"
+                onClick={() => setTool("draw")}
+              >
+                <SquareDashed />
+              </ToolButton>
+              <ToolButton
+                label={t.viewer.annotateTools.pan}
+                active={tool === "pan"}
+                kbd="H"
+                onClick={() => setTool("pan")}
+              >
+                <Hand />
+              </ToolButton>
+              <span className={s.toolSep} />
+              <ToolButton
+                label={t.review.items}
+                active={!layerHidden}
+                onClick={() => setLayerHidden((v) => !v)}
+              >
+                {layerHidden ? <EyeOff /> : <Eye />}
+              </ToolButton>
+            </>
+          ) : (
+            <>
+              <ToolButton
+                label={t.viewer.tools.pan}
+                active={viewTool === "pan"}
+                kbd="H"
+                onClick={() => setViewTool("pan")}
+              >
+                <Hand />
+              </ToolButton>
+              <ToolButton
+                label={t.viewer.tools.zoom}
+                active={viewTool === "zoom"}
+                kbd="Z"
+                onClick={() => setViewTool("zoom")}
+              >
+                <ZoomIn />
+              </ToolButton>
+            </>
+          )}
+          <ToolButton label={t.viewer.tools.fit} kbd="F" onClick={setFit}>
             <Expand />
-            <Kbd>F</Kbd>
-          </button>
-          <button
-            type="button"
-            className={s.tool}
-            aria-label={t.viewer.tools.actual}
-            title={t.viewer.tools.actual}
-            onClick={setActual}
-          >
+          </ToolButton>
+          <ToolButton label={t.viewer.tools.actual} kbd="0" onClick={setActual}>
             <span className={s.toolText}>{t.viewer.tools.actual}</span>
-            <Kbd>0</Kbd>
-          </button>
+          </ToolButton>
         </div>
         <div className={s.stage}>
           {asset ? (
-            <Canvas asset={asset} tool={tool} view={view} onView={setView} onSize={onSize} />
+            <Canvas
+              asset={asset}
+              cursor={
+                annotate ? (tool === "pan" ? "pan" : tool === "draw" ? "draw" : "select") : viewTool
+              }
+              panOnPrimary={!annotate || tool === "pan"}
+              zoomOnClick={!annotate && viewTool === "zoom"}
+              view={view}
+              onView={setView}
+              onSize={onSize}
+              overlay={
+                annotate && ready && size
+                  ? (scale) => (
+                      <BboxOverlay
+                        handle={overlay}
+                        items={overlayItems}
+                        size={size}
+                        scale={scale}
+                        tool={tool}
+                        selectedId={selectedId}
+                        hidden={layerHidden}
+                        onSelect={setSelectedId}
+                        onChangeBox={onChangeBox}
+                        onCreate={onCreateBox}
+                      />
+                    )
+                  : undefined
+              }
+            />
           ) : detail.isError ? (
             <div className={s.notFound}>{t.viewer.notFound}</div>
           ) : null}
@@ -454,55 +785,131 @@ export function Viewer({
             </button>
           </div>
         </div>
-        <aside className={s.panel}>
-          {detail.data ? (
-            <>
-              <section className={s.section}>
-                <div className={s.panelTitle}>
-                  <span className={s.panelName}>{detail.data.title}</span>
-                  <span className={s.viewHash}>{shortHash(detail.data.asset_id)}</span>
-                </div>
-                <dl className={s.rows}>
-                  <dt>{t.viewer.fileSection}</dt>
-                  <dd>
-                    {formatDimensions(detail.data.width, detail.data.height)} ·{" "}
-                    {formatMime(detail.data.mime)} · {formatBytes(detail.data.byte_size)}
-                  </dd>
-                  <dt>{t.inspector.imported}</dt>
-                  <dd>{formatDateTime(detail.data.imported_at)}</dd>
-                  <dt>{t.inspector.origin}</dt>
-                  <dd>{t.library.origin[detail.data.origin]}</dd>
-                  <dt>{t.inspector.hash}</dt>
-                  <dd className={s.hash} title={detail.data.asset_id}>
-                    {detail.data.asset_id}
-                  </dd>
-                </dl>
-              </section>
-              <section className={s.section}>
-                <h3 className={s.sectionTitle}>
-                  {t.viewer.sourcesSection}{" "}
-                  <span className={s.sectionCount}>{detail.data.sources.length}</span>
-                </h3>
-                <SourceList sources={detail.data.sources} />
-              </section>
-              <section className={s.section}>
-                <h3 className={s.sectionTitle}>{t.viewer.collectionsSection}</h3>
-                <CollectionChips detail={detail.data} onOpenCollection={onOpenCollection} />
-              </section>
-            </>
-          ) : null}
+        <aside className={cx(s.panel, annotate && s.panelAnnotate)}>
+          {annotate ? (
+            ready && draft && baseline ? (
+              <AnnotatePanel
+                // 每张图一个面板：输入框中未加入的词条等局部状态不会带到下一张
+                key={assetId}
+                baseline={baseline}
+                draft={draft}
+                proposals={proposals}
+                proposalsError={
+                  proposalsFailed
+                    ? {
+                        reason: errorText(proposalsQ.error),
+                        retrying: proposalsQ.isFetching,
+                        onRetry: () => void proposalsQ.refetch(),
+                      }
+                    : null
+                }
+                selectedId={selectedId}
+                drawing={tool === "draw"}
+                committing={committing || !proposalsReady}
+                onSelect={setSelectedId}
+                onDraft={onDraft}
+                onCommit={(action) => void submit(action)}
+                onDraw={() => setTool("draw")}
+                onConflictReload={onConflictReload}
+                onConflictResubmit={onConflictResubmit}
+                onEscape={() => root.current?.focus({ preventScroll: true })}
+                inputHandle={termInput}
+              />
+            ) : null
+          ) : (
+            <ViewPanel
+              handle={viewPanel}
+              detail={detail.data}
+              baseline={baseline && baseline.asset_id === assetId ? baseline : undefined}
+              busy={committing}
+              onRevert={(to) =>
+                void send(
+                  { action: "revert", expected_revision: revision, to_revision: to },
+                  { advance: false },
+                )
+              }
+              onClear={() =>
+                void send({ action: "clear", expected_revision: revision }, { advance: false })
+              }
+              onOpenCollection={onOpenCollection}
+            />
+          )}
         </aside>
       </div>
       <Filmstrip
         items={items}
         index={index}
+        position={index >= 0 ? index : (leftPos?.index ?? -1)}
         total={total}
         queueLabel={queueLabel}
-        onPick={onNavigate}
+        onPick={(id) => {
+          if (id !== assetId) guard(() => onNavigate(id));
+        }}
         onNeedMore={() => {
           if (hasNextPage) fetchNextPage();
         }}
       />
+      <Dialog
+        open={leave !== null}
+        title={t.review.leaveTitle}
+        onClose={cancelLeave}
+        style={{ width: 460 }}
+        footer={
+          <>
+            <Button onClick={cancelLeave}>{t.common.cancel}</Button>
+            <Button
+              danger
+              onClick={() => {
+                const l = leave;
+                setLeave(null);
+                draftStore.delete(assetId);
+                l?.run();
+              }}
+            >
+              {t.review.discard}
+            </Button>
+            <Button
+              disabled={committing || !proposalsReady}
+              onClick={() => {
+                const l = leave;
+                void submit("save_draft", { advance: false }).then((ok) => {
+                  setLeave(null);
+                  if (ok) {
+                    draftStore.delete(assetId);
+                    l?.run();
+                  } else {
+                    l?.cancel?.();
+                  }
+                });
+              }}
+            >
+              {t.review.saveDraft}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={committing || !proposalsReady}
+              onClick={() => {
+                const l = leave;
+                void submit("verify", { advance: false }).then((ok) => {
+                  setLeave(null);
+                  if (ok) {
+                    draftStore.delete(assetId);
+                    l?.run();
+                  } else {
+                    l?.cancel?.();
+                  }
+                });
+              }}
+            >
+              {t.review.verify}
+            </Button>
+          </>
+        }
+      >
+        <span className={s.leaveTarget}>
+          {asset?.title ?? ""} · {t.viewer.revision(draft?.baseRevision ?? revision)}
+        </span>
+      </Dialog>
     </div>
   );
 }
