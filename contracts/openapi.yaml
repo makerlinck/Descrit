@@ -433,7 +433,7 @@ paths:
       tags: [jobs]
       operationId: listJobs
       summary: 任务列表（任务队列浮层与任务中心）
-      description: 按 created_at 倒序；默认返回全部状态。
+      description: 按 created_at 倒序；默认返回全部状态。各筛选条件取交集。
       parameters:
         - name: status
           in: query
@@ -444,6 +444,11 @@ paths:
             items: { $ref: "#/components/schemas/JobStatus" }
           style: form
           explode: true
+        - name: with_failed_items
+          in: query
+          required: false
+          description: 为 true 时只返回有失败项（progress.failed > 0）的任务，用于任务队列的「失败」组
+          schema: { type: boolean }
         - name: limit
           in: query
           required: false
