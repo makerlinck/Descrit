@@ -211,7 +211,7 @@ export class MockDb {
     this.token = opts.token ?? "mock-token";
     this.itemDelayMs = opts.itemDelayMs ?? 30;
     this.meta = {
-      version: "0.1.0",
+      version: __APP_VERSION__,
       mode: opts.mode ?? "server",
       library_path: "/srv/descrit/library",
       limits: {
@@ -1156,6 +1156,9 @@ export class MockDb {
   }
 
   private sleep(ms: number): Promise<void> {
+    // 延迟为 0 时不走定时器：setTimeout(0) 的实际间隔取决于平台（Windows 约 15.6ms），
+    // 逐项累积会让「立即完成」的测试场景在不同平台上耗时相差十几倍
+    if (ms <= 0) return Promise.resolve();
     return new Promise((resolve) => this.later(resolve, ms));
   }
 

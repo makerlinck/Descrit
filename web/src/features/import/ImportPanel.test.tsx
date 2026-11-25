@@ -144,7 +144,9 @@ describe("导入面板 · 服务器目录：响应时任务已在运行或已结
           const created = db.importPaths(body);
           jobId = created.job_id;
           expect(created.status).toBe("running");
-          await waitFor(() => expect(["done", "failed"]).toContain(db.getJob(jobId).status));
+          await waitFor(() => expect(["done", "failed"]).toContain(db.getJob(jobId).status), {
+            timeout: 5000,
+          });
           await new Promise((r) => setTimeout(r, 100));
           return HttpResponse.json<Job>(mode === "stale" ? created : db.getJob(jobId), {
             status: 202,
