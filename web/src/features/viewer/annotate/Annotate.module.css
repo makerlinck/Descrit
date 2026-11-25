@@ -492,11 +492,13 @@
   height: 13px;
 }
 
-/* 分级 */
+/* 分级：标题与分段控件一行；有分级提议时提议在分段控件下方单独一行（不挤占分段控件） */
 .ratingSection {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: var(--space-5);
+  column-gap: var(--space-5);
+  row-gap: var(--space-3);
   border-bottom: none;
   border-top: 1px solid var(--border-subtle);
   flex: none;
@@ -504,15 +506,20 @@
 
 .ratingTitle {
   margin: 0;
+  flex: none;
+  white-space: nowrap;
   font-size: var(--font-size-sm);
   font-weight: var(--font-weight-regular);
   color: var(--text-secondary);
 }
 
+/* 面板更窄时分段控件换行，不被裁掉 */
 .rating {
   margin: 0;
   min-width: 0;
+  justify-self: start;
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
   padding: 2px;
@@ -521,32 +528,31 @@
   border: 1px solid var(--border-subtle);
 }
 
-.ratingOption {
-  display: inline-flex;
-  align-items: center;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-}
-
-.ratingSuggested {
-  border: 1px dashed var(--diff-add);
-  color: var(--diff-add);
-}
-
 .ratingButton {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   height: 24px;
   padding: 0 var(--space-4);
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
+  white-space: nowrap;
 }
 
-.ratingSuggested .ratingButton {
+/* 提议建议的分级：绿色虚线描边（同词条提议） */
+.ratingSuggested {
+  border: 1px dashed var(--diff-add);
   color: var(--diff-add);
+}
+
+.ratingProposalRow {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  min-width: 0;
 }
 
 .ratingButton:hover {

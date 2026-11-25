@@ -254,6 +254,7 @@ export function RatingControl({
     if (r) onChange(r);
     refs.current[next]?.focus();
   };
+  const suggestedRating = proposal?.entry.rating ?? null;
   return (
     <section className={cx(s.section, s.ratingSection)} aria-labelledby="annotate-rating-title">
       <h3 id="annotate-rating-title" className={s.ratingTitle}>
@@ -261,53 +262,62 @@ export function RatingControl({
       </h3>
       <fieldset className={s.rating} aria-labelledby="annotate-rating-title">
         {RATINGS.map((r, i) => {
-          const suggested = proposal?.entry.rating === r;
+          const suggested = suggestedRating === r;
           return (
-            <span key={r} className={cx(s.ratingOption, suggested && s.ratingSuggested)}>
-              <button
-                ref={(el) => {
-                  refs.current[i] = el;
-                }}
-                type="button"
-                aria-pressed={value === r}
-                tabIndex={i === current ? 0 : -1}
-                className={cx(s.ratingButton, value === r && s.ratingActive)}
-                onClick={() => onChange(value === r ? null : r)}
-                onKeyDown={(e) => onKey(e, i)}
-              >
-                {t.rating[r]}
-                {suggested && proposal ? (
-                  <span className={s.ratingConfidence}>
-                    {t.review.confidence(proposal.entry.confidence)}
-                  </span>
-                ) : null}
-              </button>
-              {suggested ? (
-                <>
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    className={chipStyles.action}
-                    aria-label={`${t.review.accept} ${t.rating[r]}`}
-                    onClick={onAccept}
-                  >
-                    <Check />
-                  </button>
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    className={cx(chipStyles.action, chipStyles.reject)}
-                    aria-label={`${t.review.reject} ${t.rating[r]}`}
-                    onClick={onReject}
-                  >
-                    <X />
-                  </button>
-                </>
-              ) : null}
-            </span>
+            <button
+              key={r}
+              ref={(el) => {
+                refs.current[i] = el;
+              }}
+              type="button"
+              aria-pressed={value === r}
+              aria-describedby={suggested ? "annotate-rating-proposal" : undefined}
+              tabIndex={i === current ? 0 : -1}
+              className={cx(
+                s.ratingButton,
+                suggested && s.ratingSuggested,
+                value === r && s.ratingActive,
+              )}
+              onClick={() => onChange(value === r ? null : r)}
+              onKeyDown={(e) => onKey(e, i)}
+            >
+              {t.rating[r]}
+            </button>
           );
         })}
       </fieldset>
+      {/* 分级提议单独一行（与词条提议的 chip 同样的样式）：分段控件保持原宽度，窄面板中不溢出。
+          键盘仍在分段控件上操作：建议的分级上 Enter / 空格接受，Delete / Backspace 拒绝 */}
+      {proposal && suggestedRating ? (
+        <div className={s.ratingProposalRow}>
+          <span className={cx(chipStyles.chip, chipStyles.small, chipStyles.add)}>
+            <span id="annotate-rating-proposal">
+              + {t.rating[suggestedRating]}{" "}
+              <span className={s.ratingConfidence}>
+                {t.review.confidence(proposal.entry.confidence)}
+              </span>
+            </span>
+            <button
+              type="button"
+              tabIndex={-1}
+              className={chipStyles.action}
+              aria-label={`${t.review.accept} ${t.rating[suggestedRating]}`}
+              onClick={onAccept}
+            >
+              <Check />
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              className={cx(chipStyles.action, chipStyles.reject)}
+              aria-label={`${t.review.reject} ${t.rating[suggestedRating]}`}
+              onClick={onReject}
+            >
+              <X />
+            </button>
+          </span>
+        </div>
+      ) : null}
     </section>
   );
 }

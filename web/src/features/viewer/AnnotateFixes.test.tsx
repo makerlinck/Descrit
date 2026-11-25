@@ -416,7 +416,15 @@ describe("评审修复 · 分级提议的键盘操作", () => {
     const reject = await screen.findByRole("button", {
       name: `${t.review.reject} ${t.rating[suggested]}`,
     });
-    const option = reject.parentElement?.querySelector("button[aria-pressed]") as HTMLElement;
+    // 分段控件中建议的分级（描述为提议的内容）
+    const option = within(screen.getByRole("group", { name: t.review.rating })).getByRole(
+      "button",
+      { name: t.rating[suggested] },
+    );
+    expect(option).toHaveAccessibleDescription(
+      new RegExp(`${t.rating[suggested]} ${t.review.confidence(p.entries[0]?.confidence ?? 0)}`),
+    );
+    expect(reject).toBeInTheDocument();
     act(() => option.focus());
     const user = userEvent.setup();
     await user.keyboard("{Delete}");
