@@ -6,7 +6,18 @@
 | --- | --- | --- |
 | Rust | 1.100.0 | 由 `rust-toolchain.toml` 固定，组件 rustfmt、clippy |
 | Node.js | 24 LTS | npm 管理依赖，`package-lock.json` 入库 |
-| C 工具链 | build-essential、pkg-config | rusqlite 打包编译 SQLite 需要 |
+| C 工具链 | Linux：build-essential、pkg-config；Windows：MSVC 编译器 + Windows SDK | rusqlite 打包编译 SQLite 与链接需要 |
+
+### 平台
+
+- **Linux（WSL）**：主要开发与验证环境，每次提交都必须在这里通过全部检查命令；
+- **Windows**：用 MSVC 工具链（`x86_64-pc-windows-msvc`）验证。安装 Visual Studio Build Tools 2022 的「使用 C++ 的桌面开发」工作负载（含 MSVC 与 Windows SDK）；
+- **代码必须跨平台**：
+  - 只在 Unix 上可用的能力（符号链接、命名管道、`O_NOFOLLOW`、目录 fsync、Unix 信号等）用 `cfg` 隔离，并提供 Windows 下的等价实现或明确的降级；
+  - 依赖这类能力的测试在 Windows 上跳过，并注明原因；
+  - 路径一律用 `Path`/`PathBuf` 处理，比较前统一规范化（注意 Windows 的 `\\?\` 前缀）；
+  - npm 脚本不得依赖 Unix shell 语法（`rm -rf`、`VAR=x cmd` 等），需要时用 Node 脚本或跨平台工具；
+- 仓库通过 `.gitattributes` 统一使用 LF 换行。
 
 ## 目录
 

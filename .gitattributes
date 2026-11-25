@@ -1,0 +1,7 @@
+# 统一使用 LF，避免 Windows 检出后格式检查与生成文件比对出现差异
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.icns binary
