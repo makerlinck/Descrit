@@ -1,4 +1,5 @@
-// F6 走查：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列全流程。
+// 走查（M1 F6、M2a F9）：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列，
+// 以及运行标注、标注模式逐张审核、按词条与状态筛选、修订历史回退、设置中的模型与审核偏好。
 // 用真实的鼠标与键盘事件（Input.dispatch*），上传用 DOM.setFileInputFiles 选择真实文件，
 // 因此会经过浏览器的 XHR 与 MSW 的 Service Worker。每一步记录结果并截图。
 //
@@ -172,6 +173,19 @@ async function mouse({ x, y }, { modifiers = 0, clickCount = 1 } = {}) {
     await send("Input.dispatchMouseEvent", { ...ev, type: "mousePressed" });
     await send("Input.dispatchMouseEvent", { ...ev, type: "mouseReleased", buttons: 0 });
   }
+}
+
+/** 把元素滚到视口中间，确认该点命中的就是它，再用真实的鼠标事件点击 */
+async function clickExact(expr, label) {
+  const p = await waitFor(
+    `(() => { const el = ${expr}; if (!el || el.disabled) return null;
+      el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      return el.contains(hit) ? { x, y } : null; })()`,
+    `clickable ${label}`,
+  );
+  await mouse(p);
 }
 
 async function click(role, name, opts = {}) {
@@ -385,8 +399,12 @@ try {
     await waitFor(`location.search.includes("asset=${id}")`, "viewer url");
     await locate("listbox", "胶片条");
     await shot("viewer");
+    const label = `document.querySelector('[role=dialog][tabindex="-1"]')?.getAttribute("aria-label")`;
+    const before = await evaluate(label);
     await key("j");
     await waitFor(`!location.search.includes("asset=${id}")`, "J next");
+    // 等单图视图换到下一张（标题更新）之后再按 K
+    await waitFor(`${label} !== ${J(before)}`, "viewer updated");
     await key("k");
     await waitFor(`location.search.includes("asset=${id}")`, "K back");
     await key("Escape");
@@ -689,11 +707,312 @@ try {
     return `${await evaluate(`document.querySelectorAll("tbody tr").length`)} 行`;
   });
 
+  // ----- 标注（M2a） -----
+
+  const draftCount = () => evaluate(`window.__descritMock.stats().by_review_state.draft`);
+  const emptyCount = () => evaluate(`window.__descritMock.stats().by_review_state.empty`);
+  const currentAsset = () => evaluate(`new URLSearchParams(location.search).get("asset")`);
+  const baselineOf = (id) => evaluate(`window.__descritMock.getBaseline(${J(id)})`);
+  // 单图视图的根元素（role=dialog、tabindex=-1，不是模态弹窗）
+  const focusViewer = () =>
+    evaluate(`document.querySelector('[role=dialog][tabindex="-1"]:not([aria-modal])')?.focus()`);
+  const annotateReady = (id) =>
+    waitFor(`!!document.querySelector('[data-annotate-asset="${id}"]')`, `annotate ${id}`);
+
+  await step("运行标注：empty 中选 20 张 → 运行标注（默认设置）→ 全部变为 draft", async () => {
+    await go("/library?mock-assets=3000&mock-idle");
+    await waitFor("__w.cards().length > 20", "cards");
+    await clickSidebar("empty");
+    await waitFor(`location.search.includes("state=empty")`, "empty filter");
+    await sleep(400);
+    const before = { empty: await emptyCount(), draft: await draftCount() };
+    await clickCard(0);
+    await clickCard(19, { modifiers: SHIFT });
+    await waitFor(`__w.all("toolbar", "批量操作")[0]?.textContent.includes("已选 20 项")`, "20");
+    await click("button", "运行标注", ["toolbar", "批量操作"]);
+    await locate("dialog", "运行标注");
+    await waitFor(`!!__w.all("dialog", "运行标注")[0]?.querySelector("select")`, "model select");
+    await shot("annotate-dialog");
+    await click("button", "运行", ["dialog", "运行标注"]);
+    await toastWith("标注 · 20 项");
+    await waitFor(
+      `window.__descritMock.stats().by_review_state.empty === ${before.empty - 20}`,
+      "empty -20",
+      20000,
+    );
+    await waitFor(`__w.total() === ${before.empty - 20}`, "list refreshed", 10000);
+    const after = { empty: await emptyCount(), draft: await draftCount() };
+    if (after.draft !== before.draft + 20)
+      throw new Error(`draft ${before.draft} → ${after.draft}`);
+    await toastWith("标注");
+    return `empty ${before.empty} → ${after.empty} · draft ${before.draft} → ${after.draft}`;
+  });
+
+  await step(
+    "标注模式：有待审提议 → 打开 → 3 切到标注；接受一条、拒绝一条，J 离开时确认",
+    async () => {
+      await clickSidebar("有待审提议");
+      await waitFor(`location.search.includes("pending=1")`, "pending filter");
+      await sleep(400);
+      await clickCard(1);
+      await key("Enter");
+      await waitFor(`location.search.includes("asset=")`, "viewer");
+      await locate("listbox", "胶片条");
+      await key("3");
+      const id = await currentAsset();
+      await annotateReady(id);
+      await shot("annotate-mode");
+      const accept = await waitFor(
+        `[...document.querySelectorAll('[data-annotate-asset] button[aria-label^="接受 "]')].map((b) => b.getAttribute("aria-label"))`,
+        "accept buttons",
+      );
+      if (accept.length < 2) throw new Error(`entries ${accept.length}`);
+      const acceptedTag = accept[0].slice(3);
+      const rejectedTag = accept[1].slice(3);
+      await click("button", accept[0]);
+      await click("button", `拒绝 ${rejectedTag}`);
+      await key("j");
+      await locate("dialog", "未保存的修改");
+      await shot("leave-dialog");
+      await click("button", "确认", ["dialog", "未保存的修改"]);
+      await waitFor(`!location.search.includes("asset=${id}")`, "next");
+      const b = await baselineOf(id);
+      if (b.review_state !== "verified" || !b.content.tags.includes(acceptedTag)) {
+        throw new Error(`baseline ${b.review_state} ${b.content.tags.join(",")}`);
+      }
+      if (b.content.tags.includes(rejectedTag)) throw new Error("rejected tag in content");
+      return `r${b.revision} · +${acceptedTag} · ✕${rejectedTag}`;
+    },
+  );
+
+  await step(
+    "标注模式：编辑词条（自动补全）/ NL（EN 标记）/ 画框并关联词条 / 分级；Shift+Enter 存草稿不跳转",
+    async () => {
+      const id = await currentAsset();
+      await annotateReady(id);
+      await key("t");
+      await typeKeys("very_lo");
+      // 等到显示的是当前输入的建议（aria-busy 为 false）：之前按 Enter 只打开列表
+      await waitFor(
+        `(() => { const l = document.querySelector('[role=listbox][aria-label="添加词条"]');
+          return l?.getAttribute("aria-busy") === "false" && l.querySelector('[role=option]')?.textContent.startsWith("very_long_hair"); })()`,
+        "suggestion",
+      );
+      await key("Enter");
+      await waitFor(
+        `!!document.querySelector('[data-annotate-asset] button[aria-label^="very_long_hair · "]')`,
+        "chip added",
+      );
+      await click("textbox", "NL");
+      await key("a", CTRL);
+      await typeKeys("A girl with very long hair stands in the rain at night.");
+      await waitFor(
+        `document.querySelector('[data-verdict]')?.dataset.verdict === "english"`,
+        "EN ✓",
+        5000,
+      );
+      // 画框：B，在图像中拖出一个框
+      await key("Escape");
+      await key("b");
+      const img =
+        await evaluate(`(() => { const r = document.querySelector('svg[role=application]').getBoundingClientRect();
+      return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+      const p0 = { x: img.x + img.w * 0.3, y: img.y + img.h * 0.3 };
+      const p1 = { x: img.x + img.w * 0.6, y: img.y + img.h * 0.7 };
+      const before = await evaluate(
+        `document.querySelectorAll('svg[role=application] g[data-item]').length`,
+      );
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...p0 });
+      await send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        ...p0,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+      });
+      for (let i = 1; i <= 8; i++) {
+        await send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: p0.x + ((p1.x - p0.x) * i) / 8,
+          y: p0.y + ((p1.y - p0.y) * i) / 8,
+          button: "left",
+          buttons: 1,
+        });
+      }
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        ...p1,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+      });
+      await waitFor(
+        `document.querySelectorAll('svg[role=application] g[data-item]').length === ${before + 1}`,
+        "box drawn",
+      );
+      // 选中新条目后点击词条 chip：建立关联（Grounding）
+      await waitFor(`document.body.textContent.includes("已选 it_")`, "grounding banner");
+      await click("button", "~very_long_hair · ");
+      await waitFor(
+        `document.body.textContent.match(/已选 it_\\d+ object · 关联词条 1/)`,
+        "linked 1",
+      );
+      // 分级：选一个与当前不同的（点当前的分级不改变内容），点中之后确认已按下
+      const current = (await baselineOf(id)).content.rating;
+      const want = ["sensitive", "questionable", "general"].find((r) => r !== current);
+      const ratingButton = `[...document.querySelectorAll("fieldset button[aria-pressed]")].find((x) => x.textContent.startsWith(${J(want)}))`;
+      await clickExact(ratingButton, `rating ${want}`);
+      await waitFor(
+        `${ratingButton}?.getAttribute("aria-pressed") === "true"`,
+        `rating ${want} pressed`,
+      );
+      await shot("annotate-edited");
+      await key("Escape");
+      await focusViewer();
+      await key("Enter", SHIFT);
+      await waitFor(`window.__descritMock.getBaseline(${J(id)}).protected === true`, "saved draft");
+      const b = await baselineOf(id);
+      if ((await currentAsset()) !== id) throw new Error("navigated after save_draft");
+      const item = b.content.items[b.content.items.length - 1];
+      if (
+        !b.content.tags.includes("very_long_hair") ||
+        b.content.rating !== want ||
+        !item?.terms.includes("very_long_hair")
+      ) {
+        throw new Error(JSON.stringify(b.content));
+      }
+      return `draft r${b.revision} · ${b.content.items.length} 条目 · nl ${b.nl_language}`;
+    },
+  );
+
+  await step("Enter 确认后跳到下一张；关掉「确认后跳到下一张」后停在当前图", async () => {
+    const id = await currentAsset();
+    await key("Enter");
+    await waitFor(`!location.search.includes("asset=${id}")`, "advanced");
+    if ((await baselineOf(id)).review_state !== "verified") throw new Error("not verified");
+    // 设置 · 审核：关掉
+    await click("button", "Descrit 菜单");
+    await click("menuitem", "设置");
+    await click("button", "审核");
+    await click("input[role=switch]", null);
+    await waitFor(`localStorage.getItem("descrit.advanceAfterConfirm") === "false"`, "pref off");
+    await shot("settings-review");
+    await key("Escape");
+    const here = await currentAsset();
+    await annotateReady(here);
+    await focusViewer();
+    await key("Enter");
+    await waitFor(
+      `window.__descritMock.getBaseline(${J(here)}).review_state === "verified"`,
+      "verified",
+    );
+    await sleep(300);
+    if ((await currentAsset()) !== here) throw new Error("advanced with pref off");
+    await evaluate(`localStorage.setItem("descrit.advanceAfterConfirm", "true")`);
+    return "on → 下一张 · off → 停留";
+  });
+
+  await step("资源库按词条与状态筛选（URL 参数、计数）", async () => {
+    await key("Escape");
+    await waitFor(`!location.search.includes("asset=")`, "closed");
+    await clickSidebar("全部资源");
+    await sleep(300);
+    const all = await waitFor("__w.total()", "total");
+    await click("textbox", "词条筛选");
+    await typeKeys("very_long_hair");
+    await key("Enter");
+    await waitFor(`location.search.includes("tag=very_long_hair")`, "tag param");
+    await waitFor(`__w.total() !== null && __w.total() < ${all}`, "filtered");
+    const withTag = await evaluate("__w.total()");
+    await clickSidebar("verified");
+    await waitFor(`location.search.includes("state=verified")`, "state param");
+    await click("textbox", "词条筛选");
+    await typeKeys("very_long_hair");
+    await key("Enter");
+    await waitFor(
+      `location.search.includes("tag=very_long_hair") && location.search.includes("state=verified")`,
+      "both",
+    );
+    await sleep(500);
+    const both = await evaluate("__w.total()");
+    const expected = await evaluate(
+      `window.__descritMock.queryAssets({ filter: { status: "active", review_states: ["verified"], tags_include: ["very_long_hair"] }, limit: 1 }).total`,
+    );
+    if (both !== expected) throw new Error(`${both} ≠ ${expected}`);
+    await shot("library-tag-filter");
+    return `全部 ${all} → 含 very_long_hair ${withTag} → 且 verified ${both}`;
+  });
+
+  await step("修订历史：查看模式中展开修订、回退（确认对话框），修订号 +1", async () => {
+    await clickCard(0);
+    await key("Enter");
+    await waitFor(`location.search.includes("asset=")`, "viewer");
+    await locate("listbox", "胶片条");
+    const id = await currentAsset();
+    await key("1");
+    await waitFor(`document.body.textContent.includes("修订历史")`, "view mode");
+    const before = await baselineOf(id);
+    if (before.revision < 2) throw new Error(`revision ${before.revision}`);
+    // 右下角的轻提示可能盖住面板底部的按钮：等它们消失
+    await waitFor(`__w.toasts().length === 0`, "no toasts", 10000);
+    await clickExact(
+      `[...document.querySelectorAll("button[aria-expanded]")].find((b) => (b.getAttribute("aria-label") ?? "").startsWith("r1 "))`,
+      "r1",
+    );
+    await clickExact(
+      `[...document.querySelectorAll("aside button")].find((b) => b.textContent === "回退到此修订")`,
+      "revert",
+    );
+    await locate("dialog", "回退");
+    await clickExact(
+      `[...document.querySelectorAll("[aria-modal=true] button")].find((b) => b.textContent === "回退到此修订")`,
+      "confirm",
+    );
+    await waitFor(
+      `window.__descritMock.getBaseline(${J(id)}).revision === ${before.revision + 1}`,
+      "reverted",
+    );
+    await waitFor(`document.body.textContent.includes("r${before.revision + 1}")`, "badge");
+    await shot("revision-revert");
+    const after = await baselineOf(id);
+    return `r${before.revision} → r${after.revision}（${after.review_state}）`;
+  });
+
+  await step("设置 · 模型：测试推理、重新扫描；自动填充来源", async () => {
+    await key("Escape");
+    await click("button", "Descrit 菜单");
+    await click("menuitem", "设置");
+    await click("button", "~模型");
+    await waitFor(`document.body.textContent.includes("ONNX Runtime 1.22.0")`, "runtime");
+    const row = await waitFor(
+      `(() => { const tr = [...document.querySelectorAll("tr")].find((r) => r.textContent.includes("wd-vit-tagger-v3"));
+        const b = tr?.querySelector("button"); if (!b) return null; const r = b.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      "test button",
+    );
+    await mouse(row);
+    await waitFor(
+      `/CPU · 加载 \\d+ ms · 推理 \\d+ ms/.test(document.body.textContent)`,
+      "test result",
+    );
+    await click("button", "重新扫描");
+    await shot("settings-models");
+    await click("button", "自动填充来源");
+    await waitFor(`!!document.querySelector("#settings-autofill-tags")`, "autofill");
+    await shot("settings-autofill");
+    await key("Escape");
+    return await evaluate(
+      `document.body.textContent.match(/CPU · 加载 \\d+ ms · 推理 \\d+ ms/)?.[0] ?? ""`,
+    );
+  });
+
   // ----- 设置与主题 -----
 
   await step("设置：外观（浅色 / 深色）与关于", async () => {
     await click("button", "Descrit 菜单");
     await click("menuitem", "设置");
+    // 设置弹窗定位到上次所在的分区（之前的步骤停在「自动填充来源」）
+    await click("button", "外观");
     await click("button", "浅色");
     await waitFor(`document.documentElement.dataset.theme === "light"`, "light");
     await key("Escape");
@@ -703,7 +1022,10 @@ try {
     await shot("library-light");
     await click("button", "Descrit 菜单");
     await click("menuitem", "关于");
-    await waitFor(`__w.all("dialog")[0]?.textContent.includes("0.1.0")`, "about version");
+    await waitFor(
+      `__w.all("dialog")[0]?.textContent.includes(window.__descritMock.meta.version)`,
+      "about version",
+    );
     await shot("about");
     await click("button", "外观");
     await click("button", "深色");

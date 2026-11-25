@@ -3,6 +3,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { createQueryClient, routes } from "../App";
+import { setCurrentRouter } from "../lib/currentLocation";
 import type { MockDbOptions } from "../mocks/db";
 import { installMockDb, server } from "../mocks/node";
 
@@ -16,6 +17,8 @@ export function renderApp(path = "/library", dbOpts: Partial<MockDbOptions> = {}
   const db = installMockDb(dbOpts);
   const queryClient = createQueryClient();
   const router = createMemoryRouter(routes, { initialEntries: [path] });
+  // 同 App：写地址栏时读取这个路由的当前地址（测试结束时取消登记）
+  setCurrentRouter(router);
   const utils = render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />

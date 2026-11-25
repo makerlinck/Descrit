@@ -3,11 +3,16 @@
 import { HttpResponse, http, ws } from "msw";
 import { eventsUrl } from "../api/client";
 import type {
+  AnnotateRequest,
+  AnnotatorList,
   ApiError,
   AssetDetail,
   AssetPage,
   AssetPatch,
   AssetQuery,
+  Baseline,
+  BaselineCommit,
+  BaselineCommitResult,
   CollectionCreate,
   CollectionList,
   CollectionPatch,
@@ -22,14 +27,34 @@ import type {
   JobStatus,
   LibraryStats,
   Meta,
+  ModelList,
+  ModelTestRequest,
+  ModelTestResult,
+  NlLanguageRequest,
+  NlLanguageResult,
   PathImportRequest,
+  Proposal,
+  ProposalList,
+  ProposalRejectRequest,
+  ProposalStatus,
+  RevisionDetail,
+  RevisionPage,
   SelectionRequest,
   SessionCreate,
+  Settings,
+  SettingsPatch,
+  Term,
+  TermCategory,
+  TermCreate,
+  TermPage,
+  TermPatch,
+  TermResolution,
+  TermResolveRequest,
   UploadBatchResult,
   UploadSession,
   UploadSessionCreate,
 } from "../api/types";
-import { JOB_ITEM_STATUSES, JOB_STATUSES } from "../api/types";
+import { JOB_ITEM_STATUSES, JOB_STATUSES, PROPOSAL_STATUSES, TERM_CATEGORIES } from "../api/types";
 import { type MockDb, MockHttpError } from "./db";
 import { renderOriginal, renderThumbnail } from "./images";
 import { parseMultipart } from "./multipart";
@@ -38,13 +63,19 @@ const ASSET_ID = /^[0-9a-f]{64}$/;
 /** 合成缩略图的画面变体数 */
 const THUMB_VARIANTS = 64;
 const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-function errorBody(code: ErrorCode, message: string): ApiError {
-  return { error: { code, message } };
+function errorBody(code: ErrorCode, message: string, details?: Record<string, unknown>): ApiError {
+  return { error: details ? { code, message, details } : { code, message } };
 }
 
-function errorResponse(status: number, code: ErrorCode, message: string) {
-  return HttpResponse.json<ApiError>(errorBody(code, message), { status });
+function errorResponse(
+  status: number,
+  code: ErrorCode,
+  message: string,
+  details?: Record<string, unknown>,
+) {
+  return HttpResponse.json<ApiError>(errorBody(code, message, details), { status });
 }
 
 type Handler = (args: {
@@ -59,7 +90,7 @@ function guarded(db: MockDb, fn: Handler, auth = true): Handler {
     try {
       return await fn(args);
     } catch (e) {
-      if (e instanceof MockHttpError) return errorResponse(e.status, e.code, e.message);
+      if (e instanceof MockHttpError) return errorResponse(e.status, e.code, e.message, e.details);
       if (e instanceof SyntaxError) return errorResponse(400, "invalid_request", "malformed JSON");
       return errorResponse(500, "internal", String(e));
     }
@@ -78,6 +109,12 @@ function assetId(params: Record<string, string | readonly string[] | undefined>)
   const id = param(params, "asset_id");
   if (!ASSET_ID.test(id)) throw new MockHttpError(404, "not_found", "invalid asset id");
   return id;
+}
+
+function termId(params: Record<string, string | readonly string[] | undefined>): number {
+  const raw = param(params, "term_id");
+  if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new MockHttpError(404, "not_found", "invalid term id");
+  return Number(raw);
 }
 
 function ulidParam(
@@ -398,6 +435,162 @@ export function createHandlers(db: MockDb) {
     http.post(
       "*/api/jobs/:job_id/retry",
       guarded(db, ({ params }) => HttpResponse.json<Job>(db.retryJob(ulidParam(params, "job_id")))),
+    ),
+
+    // ---------- M2a · 词表 ----------
+    http.get(
+      "*/api/terms",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get("q");
+        if (q !== null && (q.length < 1 || q.length > 200)) {
+          throw new MockHttpError(400, "invalid_request", "q");
+        }
+        const categories = enumList<TermCategory>(url, "category", TERM_CATEGORIES);
+        const limit = intParam(url, "limit", 20);
+        if (limit < 1 || limit > 500) throw new MockHttpError(400, "invalid_request", "limit");
+        return HttpResponse.json<TermPage>(
+          db.terms.list(q, categories, limit, url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/terms",
+      guarded(db, async ({ request }) => {
+        const body = await json<TermCreate>(request);
+        return HttpResponse.json<Term>(db.createTerm(body), { status: 201 });
+      }),
+    ),
+    http.post(
+      "*/api/terms/resolve",
+      guarded(db, async ({ request }) => {
+        const body = await json<TermResolveRequest>(request);
+        return HttpResponse.json<TermResolution>({ items: db.terms.resolve(body.names) });
+      }),
+    ),
+    http.get(
+      "*/api/terms/:term_id",
+      guarded(db, ({ params }) => {
+        const row = db.terms.get(termId(params));
+        if (!row) throw new MockHttpError(404, "not_found", "term not found");
+        return HttpResponse.json<Term>(db.terms.term(row));
+      }),
+    ),
+    http.patch(
+      "*/api/terms/:term_id",
+      guarded(db, async ({ request, params }) => {
+        const id = termId(params);
+        const body = await json<TermPatch>(request);
+        return HttpResponse.json<Term>(db.patchTerm(id, body));
+      }),
+    ),
+
+    // ---------- M2a · 基准 ----------
+    http.get(
+      "*/api/assets/:asset_id/baseline",
+      guarded(db, ({ params }) => HttpResponse.json<Baseline>(db.getBaseline(assetId(params)))),
+    ),
+    http.post(
+      "*/api/assets/:asset_id/baseline",
+      guarded(db, async ({ request, params }) => {
+        const id = assetId(params);
+        const body = await json<BaselineCommit>(request);
+        return HttpResponse.json<BaselineCommitResult>(db.commitBaseline(id, body));
+      }),
+    ),
+    http.get(
+      "*/api/assets/:asset_id/baseline/revisions",
+      guarded(db, ({ request, params }) => {
+        const id = assetId(params);
+        const url = new URL(request.url);
+        return HttpResponse.json<RevisionPage>(
+          db.listRevisions(id, intParam(url, "limit", 50), url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/assets/:asset_id/baseline/revisions/:revision",
+      guarded(db, ({ params }) => {
+        const id = assetId(params);
+        const raw = param(params, "revision");
+        if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new MockHttpError(404, "not_found", "revision");
+        return HttpResponse.json<RevisionDetail>(db.getRevision(id, Number(raw)));
+      }),
+    ),
+    http.post(
+      "*/api/nl/language",
+      guarded(db, async ({ request }) => {
+        const body = await json<NlLanguageRequest>(request);
+        return HttpResponse.json<NlLanguageResult>(db.nlLanguage(body.text));
+      }),
+    ),
+
+    // ---------- M2a · 提议 ----------
+    http.get(
+      "*/api/assets/:asset_id/proposals",
+      guarded(db, ({ request, params }) => {
+        const id = assetId(params);
+        const url = new URL(request.url);
+        const status = enumList<ProposalStatus>(url, "status", PROPOSAL_STATUSES);
+        return HttpResponse.json<ProposalList>({ items: db.listProposals(id, status) });
+      }),
+    ),
+    http.post(
+      "*/api/proposals/:proposal_id/reject",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "proposal_id");
+        const text = await request.text();
+        const body = (text ? JSON.parse(text) : {}) as ProposalRejectRequest;
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          throw new MockHttpError(400, "invalid_request", "body must be an object");
+        }
+        return HttpResponse.json<Proposal>(db.rejectProposal(id, body.keys));
+      }),
+    ),
+
+    // ---------- M2a · 标注、模型与设置 ----------
+    http.get(
+      "*/api/annotators",
+      guarded(db, () => HttpResponse.json<AnnotatorList>({ items: db.annotators() })),
+    ),
+    http.post(
+      "*/api/annotate",
+      guarded(db, async ({ request }) => {
+        const body = await json<AnnotateRequest>(request);
+        return HttpResponse.json<Job>(db.annotate(body), { status: 202 });
+      }),
+    ),
+    http.get(
+      "*/api/models",
+      guarded(db, () => HttpResponse.json<ModelList>(db.modelList())),
+    ),
+    http.post(
+      "*/api/models/rescan",
+      guarded(db, () => HttpResponse.json<ModelList>(db.rescanModels())),
+    ),
+    http.post(
+      "*/api/models/:model_id/test",
+      guarded(db, async ({ request, params }) => {
+        const id = param(params, "model_id");
+        if (!MODEL_ID.test(id)) throw new MockHttpError(404, "not_found", "invalid model id");
+        const text = await request.text();
+        const body = (text ? JSON.parse(text) : {}) as ModelTestRequest;
+        if (body.asset_id !== undefined && !ASSET_ID.test(body.asset_id)) {
+          throw new MockHttpError(400, "invalid_request", "asset_id");
+        }
+        return HttpResponse.json<ModelTestResult>(db.testModel(id, body.asset_id));
+      }),
+    ),
+    http.get(
+      "*/api/settings",
+      guarded(db, () => HttpResponse.json<Settings>(db.settings())),
+    ),
+    http.patch(
+      "*/api/settings",
+      guarded(db, async ({ request }) => {
+        const body = await json<SettingsPatch>(request);
+        return HttpResponse.json<Settings>(db.patchSettings(body));
+      }),
     ),
 
     // ---------- 媒体 ----------
