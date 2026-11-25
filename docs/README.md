@@ -86,7 +86,7 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 | [05-architecture.md](05-architecture.md) | 技术栈、进程模型、存储、任务调度、ML/LLM、安全 |
 | [06-plugins.md](06-plugins.md) | JS 插件运行时、权限、扩展点接口 |
 | [07-ui-workflows.md](07-ui-workflows.md) | 主要界面与工作流（视觉设计输入） |
-| [08-roadmap.md](08-roadmap.md) | 里程碑、tagger-hub 导入脚本、指标、已决问题 |
+| [08-roadmap.md](08-roadmap.md) | 里程碑、指标、已决问题 |
 | [plans/](plans/) | 各里程碑的实施计划与实现记录 |
 
 ## 6. 沿用 tagger-hub 的决策
@@ -114,7 +114,5 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 | HTTP API | 前后端同仓、同版本发布；不保留旧接口，也不设弃用过渡期 |
 | 插件 API | `descrit.plugin.v1` 不保证跨版本兼容；核心升级后，插件按新 API 修改 |
 | 代码 | 不写"旧字段兼容读取"、legacy 标记、双写这类过渡代码 |
-
-tagger-hub 的数据通过一次性脚本导入（见 08 §2）。脚本不属于产品代码，只针对 Descrit 当时的 schema，需要时再调整。
 
 从 1.0.0 起：schema 变更必须附带迁移；格式标识随不兼容变更升号；对外接口遵循 SemVer 的兼容承诺。

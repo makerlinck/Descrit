@@ -112,16 +112,22 @@ CREATE TABLE sources (
 
 ### 3.2 词表与实体
 
+booru 标签是默认用法：命名沿用 booru 的写法（下划线、`verbatim`），模型的标签表（booru 标签）在安装模型时登记为参考词库，默认启用并预置 booru 分类映射，新用户不需要任何设置。Descrit 只是不把词表硬绑定在某一种标签体系上，需要时可以导入自定义词库。词表分两层：
+
+- **资源库词表**（`terms`）：用户建立的词条，以及基准中用到的词条，属于用户；分类用 Descrit 自己的分类集；
+- **参考词库**（`reference_vocabularies`、`reference_terms`）：标签集，例如模型的标签表（默认）、图站标签导出、自定义列表。它们是参考，不是资源库词表：用于补全建议、新词条的分类、unknown 的判定、等价映射的目标，以及（M3）数据集目标的输出命名基准。
+
 ```sql
-CREATE TABLE terms (
+CREATE TABLE terms (                        -- 资源库词表
   term_id       INTEGER PRIMARY KEY,
   name          TEXT NOT NULL UNIQUE,       -- 原样保存，见下方「词条文本」
   category      TEXT NOT NULL CHECK (category IN
                 ('general','character','copyright','artist','meta','unknown')),
-  entity_id     TEXT REFERENCES entities(entity_id),   -- character/copyright/artist 词条指向实体
+  entity_id     TEXT REFERENCES entities(entity_id),   -- 身份词条指向实体（kind 与分类对应，见下方「实体」）
   traits        TEXT NOT NULL DEFAULT '',   -- 逗号分隔：framing（构图类）、directional（方向性）、quality（画质类）、verbatim（渲染时不做字符转换）
-  mirror_of     INTEGER REFERENCES terms(term_id),     -- 左右镜像对，供翻转派生互换
-  deprecated_by INTEGER REFERENCES terms(term_id)
+  mirror_of     INTEGER REFERENCES terms(term_id),     -- 左右镜像对，供翻转派生互换（对称维护）
+  deprecated    INTEGER NOT NULL DEFAULT 0,            -- 已弃用：不再推荐使用，已有基准不变
+  replaced_by   INTEGER REFERENCES terms(term_id)      -- 弃用后的替代词条（可选）
 );
 CREATE TABLE term_aliases (
   alias    TEXT PRIMARY KEY,
@@ -140,10 +146,11 @@ CREATE TABLE term_implications (            -- very_long_hair → long_hair
 );
 
 CREATE TABLE entities (
-  entity_id  TEXT PRIMARY KEY,              -- 'char:alice'、'copy:xxx'、'artist:yyy'、'obj:windmill'
+  entity_id  TEXT PRIMARY KEY,              -- ULID；名称可以随时修改
   kind       TEXT NOT NULL CHECK (kind IN ('character','copyright','artist','object')),
-  name       TEXT NOT NULL,
-  note       TEXT
+  name       TEXT NOT NULL,                 -- 同一 kind 内唯一
+  note       TEXT,
+  UNIQUE (kind, name)
 );
 -- 实体固有属性：编译时"删除某实体固有特征"的依据，是需要长期维护的资产
 CREATE TABLE entity_intrinsics (
@@ -151,12 +158,43 @@ CREATE TABLE entity_intrinsics (
   term_id    INTEGER NOT NULL REFERENCES terms(term_id),
   PRIMARY KEY (entity_id, term_id)
 );
+
+-- 参考词库：外部标签集，可以导入多个、同时启用
+CREATE TABLE reference_vocabularies (
+  vocabulary_id  TEXT PRIMARY KEY,            -- ULID
+  name           TEXT NOT NULL UNIQUE,
+  origin_kind    TEXT NOT NULL CHECK (origin_kind IN ('model','file')),  -- 模型标签表（自动登记）或导入的文件
+  model_id       TEXT,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  priority       INTEGER NOT NULL,            -- 用户排定的顺序：同名而分类不同时取优先的
+  category_map   TEXT NOT NULL                -- JSON：来源分类 → Descrit 分类或 exclude
+);
+CREATE TABLE reference_terms (
+  reference_term_id  INTEGER PRIMARY KEY,    -- 在参考词库中按名称稳定
+  vocabulary_id      TEXT NOT NULL REFERENCES reference_vocabularies(vocabulary_id) ON DELETE CASCADE,
+  name               TEXT NOT NULL,          -- 按提供方的规则清理后的名称
+  source_category    TEXT NOT NULL,          -- 来源中的分类，原样保存（不依赖任何图站的编号）
+  count              INTEGER,
+  UNIQUE (vocabulary_id, name)
+);
+
+-- 等价：指同一个东西的词条（资源库词条或参考词条）组成一组
+CREATE TABLE equivalence_groups (
+  group_id  TEXT PRIMARY KEY                -- ULID
+);
+CREATE TABLE equivalence_members (
+  group_id           TEXT NOT NULL REFERENCES equivalence_groups(group_id) ON DELETE CASCADE,
+  term_id            INTEGER UNIQUE REFERENCES terms(term_id),
+  reference_term_id  INTEGER UNIQUE REFERENCES reference_terms(reference_term_id) ON DELETE CASCADE,
+  vocabulary_id      TEXT,                  -- 参考成员所属的参考词库；每个参考词库在一组中至多一个成员
+  CHECK ((term_id IS NULL) <> (reference_term_id IS NULL))
+);
 ```
 
 词条文本：
 
 - 词条名按输入**原样**保存：接受任意英文与特殊字符（空格、下划线、`@`、`^`、括号等），只去掉首尾空白；不做下划线与空格的互相转换，也不改大小写。`@tag_a` 和 `@tag a` 是两个不同的词条；
-- 词条名不得包含逗号（booru 格式以逗号分隔）与控制字符。用户输入的名称含逗号时直接拒绝；提供方与模型标签表给出的标签先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，去掉首尾空白，清理后为空的丢弃；
+- 词条名不得包含逗号（booru 格式以逗号分隔）与控制字符。用户输入的名称含逗号时直接拒绝；提供方与参考词库给出的标签先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，去掉首尾空白，清理后为空的丢弃；
 - 新建词条时，如果与已有词条只差大小写、或只差空格/下划线，提示用户选择：作为已有词条的别名，还是确实新建；
 - 自动标注和导入来源的标签除上一条的清理外，同样原样保存。例如 WD14 的标签表本身用下划线，就按下划线保存；
 - 面向具体模型的字符转换（下划线转空格、括号转义）只在编译渲染时进行（03 §7）。带 `verbatim` 特征的词条（如 `^_^`、`@tag_a`）在渲染时不做任何转换。
@@ -165,8 +203,33 @@ CREATE TABLE entity_intrinsics (
 
 - 质量词、分级 token（`masterpiece`、`score_9`、`rating_safe`……）**不进词表**，它们由 profile 的插入规则产生（I2、I3）；
 - 能从度量推出的 meta 词条（`highres`、`absurdres`）同样不进基准；
-- 自动标注给出的词表外标签记为 `unknown` 分类，进入审核时高亮显示；
-- 模型自带的标签表（如 WD14 的 `selected_tags.csv`）在模型第一次用于标注任务时（处理任何资源之前）自动导入词表，按标签表的分类建词条；已有的同名 `unknown` 词条改为标签表的分类，其它已有名称不改动。导入之前，提供方给出的词表外标签照旧记为 `unknown`。
+- 词条进入资源库词表只有两种方式：用户新建，或被基准用到（人工提交、接受提议、自动填充）。外部标签集从不批量并入资源库词表；
+- 新词条的分类取自参考词库：接受提议或自动填充时取该提供方的参考词库，其它情况按用户排定的顺序取第一个已启用、含有同名词条的参考词库；参考词库的来源分类通过它的分类映射换成 Descrit 的分类（映射为 exclude 的不算）；
+- 一个名称既不在资源库词表中、也不在任何已启用的参考词库（提供方输出时为它自己的参考词库）中，新建时分类为 `unknown`，审核时高亮显示；之后导入或启用的参考词库含有同名词条时，`unknown` 改为映射后的分类（只改 unknown，不改已有分类）；
+- 模型自带的标签表（如 WD14 的 `selected_tags.csv`，即 booru 标签）在安装模型时自动登记为参考词库，默认启用、预置 booru 分类映射，**不并入资源库词表**（取代 M2a 的「首次标注时导入」）；导入的文件默认同样按 booru 分类预设映射，可以改；
+- 基准中的名称始终是资源库词表中的词条名：词条不会被删除，也不提供改名。
+
+等价：
+
+- 一个词条指一个客观的东西或概念。指同一个东西的两个词条**等价**（一对一），跨词库同样成立：参考词库 A 的某个词条与参考词库 B 的某个词条一一对应，它们就是同一个；
+- 等价组是对称、可传递的：记录 a ≡ b 会把两者所在的组合并。每个参考词库在一组中至多一个成员；资源库词条在一组中可以有多个（资源库里已有的重复写法）；
+- 等价只来自显式记录：同名的资源库词条与参考词条不自动视为等价；
+- 记录等价只是词表层面的操作：**不改写基准**，可以随时撤销；
+- 与别名的区别：别名是同一个词条的另一种输入写法，不是词条；等价连接的是两个各自存在的词条；
+- 与蕴含的关系：蕴含按等价类计算，X 蕴含 Y 视为 X 所在的类蕴含 Y 所在的类；
+- 筛选与搜索像对待别名一样，把同组的资源库词条视为同一个；
+- 编译（M3）时，数据集目标可以选一个参考词库作为输出命名基准：词条换成组中该参考词库的成员，没有时保持原样；
+- 「统一资源库中的词条记录」是可选的整理工具：由用户发起、先预览，把基准中同组的其它资源库词条改写为选定的代表词条（只改拼写，审核状态不变，见 02 §3.1）。编译不依赖它。
+
+弃用：
+
+- 弃用表示「以后别用」，可以指定替代词条；不改动任何基准，自动补全不再列出；
+- 提供方输出与编译（M3）时，有替代就换成替代，没有就保持原样（不丢弃）；人在审核时可以一键替换。
+
+实体：
+
+- 实体的 kind 决定它的身份词条的分类：character ↔ character、copyright ↔ copyright、artist ↔ artist、object ↔ general。一个词条至多是一个实体的身份词条；
+- 固有属性可以是任意分类的词条，但不能是本实体的身份词条。
 
 ### 3.3 基准
 
@@ -177,7 +240,8 @@ CREATE TABLE baselines (
   review_state    TEXT NOT NULL CHECK (review_state IN
                   ('empty','draft','derived','sampled','verified')),
   protected       INTEGER NOT NULL DEFAULT 0 CHECK (protected IN (0,1)),  -- draft 被人工保存过
-  review_batch_id TEXT REFERENCES review_batches(batch_id),              -- sampled 时指向批次
+  review_batch_id TEXT REFERENCES review_batches(batch_id),              -- sampled 时指向使它升级的批次
+  open_batch_id   TEXT REFERENCES review_batches(batch_id),              -- 所在的 open 批次（同一时间至多一个）
   nl              TEXT,                      -- 只存英文
   rating          TEXT CHECK (rating IN ('general','sensitive','questionable','explicit')),
   content_hash    TEXT NOT NULL REFERENCES blobs(hash),
@@ -217,9 +281,9 @@ CREATE TABLE baseline_revisions (
   review_state  TEXT NOT NULL,
   protected     INTEGER NOT NULL DEFAULT 0,
   action        TEXT NOT NULL CHECK (action IN
-                ('auto_fill','edit','verify','save_draft','batch_pass','batch_fail',
-                 'derive','rederive','revert','clear')),
-  actor         TEXT NOT NULL,              -- 'human' 或提供方 id
+                ('auto_fill','edit','verify','save_draft','batch_pass','batch_revoke',
+                 'term_unify','derive','rederive','revert','clear')),
+  actor         TEXT NOT NULL,              -- 'human'、提供方 id 或 'batch:<batch_id>'
   proposal_ids  TEXT,                       -- JSON：本次合入的提议
   created_at    TEXT NOT NULL,
   PRIMARY KEY (asset_id, revision)

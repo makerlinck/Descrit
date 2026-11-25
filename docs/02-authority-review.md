@@ -26,7 +26,7 @@
                          ▼                                       │
                       sampled ───────────────────────────────────┘
                          │
-                         │ batch_fail / 批次撤销
+                         │ batch_revoke（批次撤销）
                          ▼
                        draft
 
@@ -52,6 +52,18 @@
 - 任何动作在内容为空时，结果状态都是 `empty`；
 - 内容、状态与 `protected` 都没有变化的保存不产生新修订；
 - `protected` 只对 `draft` 有意义，离开 `draft` 时清除。
+
+### 3.1 词表动作与权威
+
+词表动作由人发起，但可能涉及很多基准。规则是：**词表的判断记在词表里，不替人改基准；只有用户明确要求整理时才改写，而且只改拼写、不改含义**。
+
+| 动作 | 对基准的影响 |
+| --- | --- |
+| **记录等价**（两个词条指同一个东西，可以跨词库） | 不改动任何基准；可以撤销。筛选与搜索把同组的资源库词条视为同一个；编译（M3）时换成目标命名中的等价词条，没有时保持原样（docs/01「等价」） |
+| **统一资源库中的词条记录**（可选的整理工具） | 用户选定等价组中的代表词条、看过预览后执行：基准中同组的其它资源库词条改为代表词条，各产生一个修订（action `term_unify`，actor `human`）；审核状态与 `protected` 都不变，`verified` / `sampled` 也不降级；不算抽检批次的事后缺陷。编译不依赖它 |
+| **弃用**（以后别用，可以指定替代词条） | 不改动任何基准与提议；自动补全不再列出；提供方输出与编译时有替代就换成替代，没有就保持原样（不丢弃）；人在审核时可以一键替换 |
+| 导入、启用、排序参考词库，修改分类映射 | 不改动基准；只会把分类为 `unknown` 的资源库词条补上分类 |
+| 改分类、特征、别名、蕴含、镜像 | 不改动基准内容（分类与特征影响编译，属于词表本身的变化） |
 
 ## 4. 提议的流转
 
@@ -110,28 +122,33 @@ CREATE TABLE review_batches (
   sample_rate     REAL NOT NULL CHECK (sample_rate > 0 AND sample_rate <= 1),
   sample_seed     TEXT NOT NULL,
   pass_threshold  REAL NOT NULL,            -- 合格率阈值，如 0.95
-  status          TEXT NOT NULL CHECK (status IN ('open','passed','failed','cancelled')),
+  defect_threshold REAL NOT NULL,           -- 事后缺陷率阈值，默认 max(1 − pass_threshold, 0.01)
+  status          TEXT NOT NULL CHECK (status IN ('open','passed','failed','cancelled','revoked')),
   created_at      TEXT NOT NULL,
   decided_at      TEXT
 );
 CREATE TABLE review_batch_members (
   batch_id   TEXT NOT NULL REFERENCES review_batches(batch_id),
   asset_id   TEXT NOT NULL,
-  revision   INTEGER NOT NULL,              -- 入批时的修订
+  entry_revision  INTEGER NOT NULL,         -- 入批时的修订（统一词条记录会更新它）
+  entry_protected INTEGER NOT NULL,         -- 入批时是否为 protected 的草稿；撤销时恢复
   sampled    INTEGER NOT NULL CHECK (sampled IN (0,1)),
-  verdict    TEXT CHECK (verdict IN ('pass','fixed')),   -- 仅抽中成员有结果
+  verdict    TEXT CHECK (verdict IN ('pending','pass','fixed')),   -- 仅抽中成员有结论
   PRIMARY KEY (batch_id, asset_id)
 );
 ```
 
 规则：
 
-1. 只有 `draft` 和 `derived` 状态的资源可以入批；
-2. 按 `sample_seed` 均匀抽样，可选按提供方或来源分层；
-3. 抽中的资源逐张审核：无需修改记为 `pass`，修改后确认记为 `fixed`。两种情况都会变为 `verified`；
-4. 合格率 = `pass / 抽中数`。达到阈值时批次通过，未被抽中、且修订自入批以来没变过的成员升为 `sampled`；期间被改过的成员不受影响；
-5. 未达阈值时批次失败，未抽中的成员保持 `draft`，同时开一个 `batch_failed` issue，提示调整提供方配置后重跑；
-6. **事后缺陷回溯**：某个 `sampled` 资源后来被人工修正时，记为该批次的一次事后缺陷。事后缺陷率超过阈值时，开 issue 建议撤销批次，撤销后成员回到 `draft`。
+1. 只有 active、`draft` 或 `derived` 状态、且不在其它 open 批次中的资源可以入批；
+2. 按 `sample_seed` 确定性地均匀抽样：成员按 `sha256(seed ‖ asset_id)` 排序，取前 `ceil(成员数 × 抽样率)` 个（至少 1 个）。按提供方或来源分层留待以后；
+3. 抽中的资源逐张审核，结论由内容推出：确认时内容与入批时相同记为 `pass`，不同（修改后确认，或被清空）记为 `fixed`。确认后都是 `verified`；存草稿不记结论；
+4. 合格率 = `pass / 抽中数`（抽中、尚无结论而已移入回收站的不计）。全部抽中项都有结论，或者全部通过也达不到阈值时，可以由人**决定**：
+   - 达到阈值时批次通过：未被抽中、修订自入批以来没变过、状态仍为 `draft` / `derived` 的成员升为 `sampled`（action `batch_pass`），期间被改过的成员不受影响；
+   - 否则批次失败：未抽中的成员不变，同时开一个 `batch_failed` issue，提示调整提供方配置后重跑；
+5. open 的批次可以取消，已记录的结论不变；
+6. **事后缺陷回溯**：某个 `sampled` 资源后来被人工修改内容时，记为该批次的一次事后缺陷（每个资源至多一次；只确认不修改、统一词条记录都不算）。缺陷数 ≥ 3 且缺陷率超过 `defect_threshold` 时开 `batch_defects` issue，建议撤销批次；
+7. **撤销**通过的批次：当前仍因它处于 `sampled` 的成员回到 `draft`（action `batch_revoke`），`protected` 恢复为入批时的值，避免自动填充覆盖原来的人工内容。
 
 ## 6. 问题队列
 
@@ -157,6 +174,23 @@ CREATE TABLE issues (
 ```
 
 问题队列是审核工作的入口之一。另一个入口是按审核状态筛选资源库。
+
+生命周期：
+
+- **自动问题**在条件出现时打开，条件消失时自动解决；**手动问题**只能由人标为已解决；
+- 人可以**忽略**任何 open 的问题。忽略后条件消失，问题保持 dismissed；条件再次出现时开一个新问题；
+- 同一对象、同一类型同时至多有一个「open，或 dismissed 而条件仍在」的问题。
+
+M2b 实现的类型：
+
+| 类型 | 对象 | 条件 | 解决 |
+| --- | --- | --- | --- |
+| `pending_proposals` | 资源 | active，状态为 `verified` / `sampled`，且有待审提议（草稿上的提议是正常工作，不开问题） | 自动 |
+| `unknown_terms` | 资源库词条 | 分类为 `unknown` 且被基准使用（每个词条一个问题，修正在词表中做一次） | 自动（改分类、参考词库补上分类，或不再使用） |
+| `batch_failed` | 批次 | 批次未通过 | 手动 |
+| `batch_defects` | 批次 | 事后缺陷超过阈值 | 撤销批次时自动解决，否则手动忽略 |
+
+其余类型随对应的里程碑实现：`compile_check_failed`、`patch_stale`（M3），`conflict`（M4），`parent_updated`、`quality_recheck`（M5）。
 
 ## 7. 一致性检查（可选）
 

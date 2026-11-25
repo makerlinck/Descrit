@@ -111,6 +111,7 @@ CREATE TABLE builds (
 
   "render": {
     "format": "tags",                       // tags | nl | mixed | json
+    "target_vocabulary": null,              // 输出命名基准：某个参考词库的 ID；null 表示用资源库词表的名称（见 §7）
     "tag_order": "baseline",                // baseline | category | shuffle
     "shuffle_seed": null,                   // 为 null 时由运行生成并记录
     "underscore": "space",                  // keep | space：下划线转空格；verbatim 词条不转换
@@ -242,6 +243,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 渲染：
 
 - `tag_order`：`baseline` 按人工排序；`category` 按 character → copyright → artist → general → meta；`shuffle` 用 `sha256(seed | asset_id)` 作为种子打乱。插在开头的 token 不参与打乱；
+- **命名基准**（`target_vocabulary`，可选；M2b 只建立数据，M3 实现）：渲染前，每个词条换成它所在等价组中该参考词库的成员（docs/01「等价」），没有时保持原样，不丢弃；已弃用的词条先换成替代词条，没有替代时保持原样。转换在删除集之后、字符转换之前进行，参考词库的版本（标签表哈希或导入时间）进入指纹；
 - **字符转换**：`underscore`、`escape_parens` 只作用于渲染输出，基准里的词条保持原样；带 `verbatim` 特征的词条不做任何转换。转换后如果两个词条变成相同文本（如 `a_b` 与 `a b`），渲染时去重，并记录在追踪中；
 - `json`：由 `json_shape` 指定结构。例如 `moss.v1` 输出 `caption.short/medium/long` + `watermark[]` + `borders[]`，其中 short/medium 由 LLM 从 long 压缩得到，压缩结果只做 C2 检查，不做 C4。
 
