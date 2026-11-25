@@ -63,7 +63,7 @@ Target ──1:N── Patch（按 asset × target）
 
 规范化规则：
 
-- `tags` 存词条名（原样，已解析别名），顺序即人工排序；
+- `tags` 存词条名（原样，已解析别名），顺序即人工排序；提交的内容中既不是词条也不是别名的名称，提交时自动建为 `unknown` 分类的词条；
 - `nl` 只存英文，这是唯一一份最精确的权威描述，其它语言由编译器翻译产出（03 §5.1）。写入时做语言检测：自动来源的非英文结果直接判为无效，人工编辑时给出提示；
 - `items[].terms` 必须是 `tags` 的子集，这是 Grounding 的约束；
 - `items[].id` 跨修订保持稳定，用于 diff、派生继承和修补定位；
@@ -156,15 +156,17 @@ CREATE TABLE entity_intrinsics (
 词条文本：
 
 - 词条名按输入**原样**保存：接受任意英文与特殊字符（空格、下划线、`@`、`^`、括号等），只去掉首尾空白；不做下划线与空格的互相转换，也不改大小写。`@tag_a` 和 `@tag a` 是两个不同的词条；
+- 词条名不得包含逗号（booru 格式以逗号分隔）与控制字符。用户输入的名称含逗号时直接拒绝；提供方与模型标签表给出的标签先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，去掉首尾空白，清理后为空的丢弃；
 - 新建词条时，如果与已有词条只差大小写、或只差空格/下划线，提示用户选择：作为已有词条的别名，还是确实新建；
-- 自动标注和导入来源的标签同样原样保存。例如 WD14 的标签表本身用下划线，就按下划线保存；
+- 自动标注和导入来源的标签除上一条的清理外，同样原样保存。例如 WD14 的标签表本身用下划线，就按下划线保存；
 - 面向具体模型的字符转换（下划线转空格、括号转义）只在编译渲染时进行（03 §7）。带 `verbatim` 特征的词条（如 `^_^`、`@tag_a`）在渲染时不做任何转换。
 
 词表约定：
 
 - 质量词、分级 token（`masterpiece`、`score_9`、`rating_safe`……）**不进词表**，它们由 profile 的插入规则产生（I2、I3）；
 - 能从度量推出的 meta 词条（`highres`、`absurdres`）同样不进基准；
-- 自动标注给出的词表外标签记为 `unknown` 分类，进入审核时高亮显示。
+- 自动标注给出的词表外标签记为 `unknown` 分类，进入审核时高亮显示；
+- 模型自带的标签表（如 WD14 的 `selected_tags.csv`）在模型第一次用于标注任务时（处理任何资源之前）自动导入词表，按标签表的分类建词条；已有的同名 `unknown` 词条改为标签表的分类，其它已有名称不改动。导入之前，提供方给出的词表外标签照旧记为 `unknown`。
 
 ### 3.3 基准
 
@@ -213,8 +215,9 @@ CREATE TABLE baseline_revisions (
   revision      INTEGER NOT NULL,
   content_hash  TEXT NOT NULL REFERENCES blobs(hash),
   review_state  TEXT NOT NULL,
+  protected     INTEGER NOT NULL DEFAULT 0,
   action        TEXT NOT NULL CHECK (action IN
-                ('auto_fill','edit','verify','batch_pass','batch_fail',
+                ('auto_fill','edit','verify','save_draft','batch_pass','batch_fail',
                  'derive','rederive','revert','clear')),
   actor         TEXT NOT NULL,              -- 'human' 或提供方 id
   proposal_ids  TEXT,                       -- JSON：本次合入的提议
@@ -249,10 +252,13 @@ baseline.commit(asset_id, expected_revision, change, action, actor) -> new_revis
 CREATE TABLE proposals (
   proposal_id   TEXT PRIMARY KEY,
   asset_id      TEXT NOT NULL REFERENCES assets(asset_id),
-  provider      TEXT NOT NULL,              -- 'builtin:wd14@<模型sha>' / 'plugin:<id>@<ver>#<hash>' / 'source:<source_id>'
+  provider      TEXT NOT NULL,              -- 'builtin:wd14' / 'plugin:<id>' / 'source:<source_id>'；替代按 (asset_id, provider, kind)
+  provider_version TEXT NOT NULL,           -- 'wd-vit-tagger-v3@<模型sha 前 12 位>' / '<ver>#<hash>'
   params_hash   TEXT NOT NULL,              -- 阈值、prompt 版本等
   kind          TEXT NOT NULL CHECK (kind IN ('tags','nl','items','rating')),
-  payload_json  TEXT NOT NULL,              -- tags 带置信度；items 带 bbox
+  payload_json  TEXT NOT NULL,              -- 提供方输出：tags 带置信度；items 带 bbox
+  entries_json  TEXT NOT NULL,              -- 相对 base_revision 的条目（add / remove / set ……），各自带处理结果
+  open_entries  INTEGER NOT NULL,           -- 尚未处理的条目数
   base_revision INTEGER,                    -- 生成时对应的基准修订
   status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN
                 ('pending','applied','accepted','rejected','superseded')),
@@ -270,7 +276,7 @@ CREATE TABLE measurements (
 -- 嵌入向量：可选的 sqlite-vec 虚表，见 05
 ```
 
-提议状态的含义：`applied` 表示被自动填入了草稿；`accepted` 表示人工接受；`superseded` 表示同一提供方的新结果替代了它。
+提议按**条目**处理（例如单个词条的加入或删除），每个条目的结果为 open / accepted / rejected / applied，规则见 02 §4。提议状态由条目推出：还有未处理的条目为 `pending`；全部处理完、至少接受一条为 `accepted`，否则为 `rejected`。`applied` 表示被自动填入了草稿；`superseded` 表示同一提供方、同一类型的新结果替代了它，或基准被回退、清空。
 
 ### 3.5 集合与快照
 

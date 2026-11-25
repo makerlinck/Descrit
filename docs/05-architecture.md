@@ -107,7 +107,8 @@ descrit-server / descrit-desktop
   cas/ab/cd/<sha256>              原始字节，只读
   cache/thumbs/<sha256>_<size>.jpg
   exports/<export_id>/
-  models/<model_id>/manifest.json, model.onnx, tags.csv
+  models/<model_id>/model.onnx, selected_tags.csv[, manifest.json]
+  runtime/                        ONNX Runtime 动态库（用户放置，见 §6）
   plugins/<plugin_id>@<version>/manifest.json, main.js
 ```
 
@@ -149,9 +150,12 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
 
 ## 6. 推理与 LLM
 
-- **模型注册表**：每个模型目录带一份 `manifest.json`，内容包括 id、任务类型、文件及其 sha256、标签表、输入尺寸、默认阈值；
+- **模型注册表**：每个模型目录可以带一份 `manifest.json`，内容包括任务类型、文件及其 sha256、标签表、默认阈值、来源与许可；没有 manifest 的目录按 WD14 的默认布局与阈值推断。输入尺寸以模型本身为准。M2a 不自动下载模型，由用户放置（docs/plans/M2a-annotation.md §3.6）；
 - **WD14**：预处理沿用 tagger-hub `ml/tagger.py` 的做法（白底补成正方形、缩放到 448、BGR），实现在 `descrit-ml` 中，作为内置的标注提供方；
-- **ONNX Runtime**：使用 `load-dynamic` 动态加载运行库，GPU 版本和 CPU 版本可以替换，不需要重新编译应用；
+- **ONNX Runtime**：使用 `load-dynamic` 动态加载运行库，GPU 版本和 CPU 版本可以替换，不需要重新编译应用；构建期不下载、不链接原生库。
+  - 动态库按配置、`ORT_DYLIB_PATH`、`<data>/runtime/`、可执行文件所在目录的顺序查找，只按绝对路径加载，不用系统搜索路径（Windows 的 System32 自带旧版 `onnxruntime.dll`）；
+  - 找不到或无法加载时，服务照常运行，只是推理不可用；
+  - CUDA / DirectML / CoreML 执行提供方放在非默认的 `gpu` 编译特性后面，默认构建只有 CPU；
 - **LLM 提供方配置**：base_url、协议、模型、凭据引用、并发数、超时；
 - **LLM 用途**：VLM 标注（产出英文提议）、NL 删除与翻译（纯文本小模型即可）、可选的一致性检查；
 - **提供方指纹**：模型 id + 服务端返回的模型 digest（能拿到时）+ prompt 版本 + 参数，用于编译缓存（03 §8）。
