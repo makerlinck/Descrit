@@ -1,0 +1,38 @@
+.mark {
+  flex: none;
+  display: block;
+}
+
+.base {
+  fill: var(--brand-accent);
+}
+
+.output {
+  fill: var(--text-primary);
+}
+
+.wordmark {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.dotless {
+  position: relative;
+  display: inline-block;
+}
+
+/* i 的点：3×3（14px 字号时）的强调色方块，随字号缩放 */
+.dotless::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -0.02em;
+  width: 0.22em;
+  height: 0.22em;
+  transform: translateX(-50%);
+  background: var(--brand-accent);
+}

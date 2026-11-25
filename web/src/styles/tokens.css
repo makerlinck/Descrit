@@ -1,0 +1,238 @@
+/*
+ * Descrit 设计变量（2026-11-25 再次读取，含新增的 bg/active-item）
+ *
+ * 转写自 Pixso 文件 nOT_4KN1HuqfBaj8gumbpQ 的三个变量集（2026-11-25 读取，只读）：
+ *   「Descrit · 原色」       → --neutral-*
+ *   「Descrit · 主题」       → 语义色，Dark / Light 两个模式，由 <html data-theme> 切换
+ *   「Descrit · 尺寸与字体」 → 字体、字号、行高、字重、间距、圆角、控件高度、布局尺寸
+ *
+ * 命名规则：Pixso 变量名中的「/」换成「-」，例如 bg/app → --bg-app。
+ * 颜色值按 Pixso 原样抄录（#RRGGBBAA 中的 AA 为不透明度）。不要在这里改值：先改 Pixso，再重新转写。
+ */
+
+/* ---------- Descrit · 原色 ---------- */
+:root {
+  --neutral-0: #ffffff;
+  --neutral-25: #f7f7f7;
+  --neutral-50: #f0f0f0;
+  --neutral-100: #e3e3e3;
+  --neutral-150: #cfcfcf;
+  --neutral-200: #bababa;
+  --neutral-300: #999999;
+  --neutral-400: #7a7a7a;
+  --neutral-500: #5c5c5c;
+  --neutral-600: #424242;
+  --neutral-650: #363636;
+  --neutral-700: #2c2c2c;
+  --neutral-750: #242424;
+  --neutral-800: #1e1e1e;
+  --neutral-850: #181818;
+  --neutral-900: #131313;
+  --neutral-950: #0d0d0d;
+}
+
+/* ---------- Descrit · 尺寸与字体 ---------- */
+:root {
+  --font-ui:
+    "Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei",
+    system-ui, sans-serif;
+  --font-en: "Inter", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "Noto Sans Mono CJK SC", ui-monospace, "SFMono-Regular", Menlo, Consolas,
+    monospace;
+
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --font-size-lg: 14px;
+  --font-size-xl: 16px;
+  --font-size-2xl: 20px;
+
+  --line-height-xs: 16px;
+  --line-height-sm: 18px;
+  --line-height-md: 20px;
+  --line-height-lg: 22px;
+  --line-height-xl: 24px;
+  --line-height-2xl: 28px;
+
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --space-9: 32px;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+
+  --control-h-sm: 24px;
+  --control-h-md: 28px;
+  --control-h-lg: 32px;
+
+  --layout-topbar: 44px;
+  --layout-nav-rail: 56px;
+  --layout-inspector: 400px;
+  --layout-review-panel: 424px;
+  --layout-filmstrip: 96px;
+}
+
+/* ---------- Descrit · 主题 / Dark（默认） ---------- */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-app: #0d0d0d;
+  --bg-canvas: #131313;
+  --bg-panel: #181818;
+  --bg-raised: #1e1e1e;
+  --bg-hover: #242424;
+  --bg-selected: #2c2c2c;
+  --bg-active-item: #2c2c2c;
+
+  --border-subtle: #242424;
+  --border-default: #2c2c2c;
+  --border-strong: #424242;
+
+  --text-primary: #e3e3e3;
+  --text-secondary: #9c9c9c;
+  --text-tertiary: #7a7a7a;
+  --text-disabled: #4a4a4a;
+  --text-on-accent: #ffffff;
+
+  --accent-default: #4e8df5;
+  --accent-hover: #6a9ff7;
+  --accent-subtle: #4e8df529;
+  --accent-text: #8db5fa;
+  --focus-ring: #8db5fa;
+
+  --state-empty: #6b6b6b;
+  --state-draft: #e5a13a;
+  --state-protected: #e5a13a;
+  --state-derived: #a08af7;
+  --state-sampled: #35c0d4;
+  --state-verified: #43c071;
+  --state-empty-bg: #6b6b6b24;
+  --state-draft-bg: #e5a13a24;
+  --state-derived-bg: #a08af724;
+  --state-sampled-bg: #35c0d424;
+  --state-verified-bg: #43c07124;
+
+  --issue-default: #f0555c;
+  --issue-bg: #f0555c24;
+
+  --diff-add: #52cc80;
+  --diff-add-bg: #52cc801f;
+  --diff-remove: #f2676d;
+  --diff-remove-bg: #f2676d1f;
+  --diff-keep: #cfcfcf;
+
+  --cat-character: #f291b5;
+  --cat-copyright: #b2ce6e;
+  --cat-artist: #ef9f7c;
+  --cat-general: #aab5c6;
+  --cat-meta: #bbb09c;
+  --cat-unknown: #f3d74c;
+  --cat-unknown-on: #1c1800;
+  --cat-character-bg: #f291b51f;
+  --cat-copyright-bg: #b2ce6e1f;
+  --cat-artist-bg: #ef9f7c1f;
+  --cat-general-bg: #aab5c614;
+  --cat-meta-bg: #bbb09c17;
+
+  --item-object: #f0f0f0;
+  --item-watermark: #ff9d57;
+  --item-censor: #ff62a5;
+  --item-border: #a3a9b0;
+  --item-style: #d8c27c;
+
+  --overlay-label-bg: #000000b8;
+  --overlay-scrim: #00000099;
+}
+
+/* ---------- Descrit · 主题 / Light ---------- */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #e6e6e6;
+  --bg-canvas: #d6d6d6;
+  --bg-panel: #f7f7f7;
+  --bg-raised: #ffffff;
+  --bg-hover: #efefef;
+  --bg-selected: #e3e3e3;
+  --bg-active-item: #ffffff;
+
+  --border-subtle: #e3e3e3;
+  --border-default: #d6d6d6;
+  --border-strong: #bababa;
+
+  --text-primary: #181818;
+  --text-secondary: #575757;
+  --text-tertiary: #808080;
+  --text-disabled: #b3b3b3;
+  --text-on-accent: #ffffff;
+
+  --accent-default: #2f6fe0;
+  --accent-hover: #255fc8;
+  --accent-subtle: #2f6fe01f;
+  --accent-text: #2560c9;
+  --focus-ring: #2f6fe0;
+
+  --state-empty: #9e9e9e;
+  --state-draft: #b97813;
+  --state-protected: #b97813;
+  --state-derived: #6b4fd6;
+  --state-sampled: #0b8da1;
+  --state-verified: #1e914c;
+  --state-empty-bg: #9e9e9e1f;
+  --state-draft-bg: #b978131a;
+  --state-derived-bg: #6b4fd61a;
+  --state-sampled-bg: #0b8da11a;
+  --state-verified-bg: #1e914c1a;
+
+  --issue-default: #d23a42;
+  --issue-bg: #d23a421a;
+
+  --diff-add: #1e8c4a;
+  --diff-add-bg: #1e8c4a14;
+  --diff-remove: #c9353d;
+  --diff-remove-bg: #c9353d14;
+  --diff-keep: #2c2c2c;
+
+  --cat-character: #bf4577;
+  --cat-copyright: #5b7d1c;
+  --cat-artist: #a44e29;
+  --cat-general: #4d5a6e;
+  --cat-meta: #74674e;
+  --cat-unknown: #f0cf2e;
+  --cat-unknown-on: #1c1800;
+  --cat-character-bg: #bf457714;
+  --cat-copyright-bg: #5b7d1c14;
+  --cat-artist-bg: #b4572f14;
+  --cat-general-bg: #4d5a6e0f;
+  --cat-meta-bg: #74674e12;
+
+  --item-object: #f0f0f0;
+  --item-watermark: #ff9d57;
+  --item-censor: #ff62a5;
+  --item-border: #a3a9b0;
+  --item-style: #d8c27c;
+
+  --overlay-label-bg: #000000b8;
+  --overlay-scrim: #0000004d;
+}
+
+/* ---------- 品牌（design/brand/README.md，不随主题变化） ---------- */
+:root {
+  --brand-accent: #3b7cff;
+  --brand-ink: #121316;
+}
