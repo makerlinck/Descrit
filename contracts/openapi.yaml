@@ -1577,7 +1577,7 @@ paths:
       summary: 对批次做出决定
       description: |
         只有 ReviewBatch.decidable 为 true 时可以决定，否则 409 `conflict`（含批次不是 open）。
-        - 通过（passed）：创建 review_batch 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived 的 active 成员升为 sampled；
+        - 通过（passed）：创建 review_promote 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived 的 active 成员升为 sampled；
         - 失败（failed）：未抽中的成员不变，开一个 batch_failed 问题。
         决定之后成员不再占用「同一时间只能在一个 open 批次中」的名额。
       responses:
@@ -1617,7 +1617,7 @@ paths:
       summary: 撤销已通过的批次
       description: |
         批次不是 passed：409 `conflict`（升级任务仍在进行时同样 409）。
-        创建 review_batch 任务：当前仍因本批次处于 sampled 的成员回到 draft，protected 恢复为入批时的值；
+        创建 review_revoke 任务：当前仍因本批次处于 sampled 的成员回到 draft，protected 恢复为入批时的值；
         action 为 `batch_revoke`。本批次的 batch_defects 问题随之自动解决。
       responses:
         "200":
@@ -2443,7 +2443,7 @@ components:
     # ---------- 任务 ----------
     JobKind:
       type: string
-      enum: [import, trash_purge, annotate, review_batch, term_unify]
+      enum: [import, trash_purge, annotate, review_promote, review_revoke, term_unify]
     JobStatus:
       type: string
       enum: [queued, running, done, failed, cancelled]
@@ -2518,7 +2518,8 @@ components:
           import: "#/components/schemas/ImportResult"
           trash_purge: "#/components/schemas/TrashPurgeResult"
           annotate: "#/components/schemas/AnnotateResult"
-          review_batch: "#/components/schemas/ReviewBatchJobResult"
+          review_promote: "#/components/schemas/ReviewBatchJobResult"
+          review_revoke: "#/components/schemas/ReviewBatchJobResult"
           term_unify: "#/components/schemas/TermUnifyResult"
     Job:
       type: object
@@ -2547,7 +2548,7 @@ components:
           description: |
             任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
             annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
-            review_batch：批次标题。term_unify：代表词条的名称。
+            review_promote / review_revoke：批次标题。term_unify：代表词条的名称。
         status: { $ref: "#/components/schemas/JobStatus" }
         resource_class: { $ref: "#/components/schemas/ResourceClass" }
         progress: { $ref: "#/components/schemas/JobProgress" }
@@ -2919,7 +2920,7 @@ components:
       description: undetermined 表示文本过短或无法判断，界面不提示
     Baseline:
       type: object
-      required: [asset_id, revision, review_state, protected, reference_size, content, terms, nl_language, updated_at]
+      required: [asset_id, revision, review_state, protected, reference_size, content, terms, nl_language, updated_at, review_batch]
       additionalProperties: false
       properties:
         asset_id: { $ref: "#/components/schemas/AssetId" }
@@ -3932,7 +3933,7 @@ components:
           type: object
           required: [promoted, skipped, revoked, still_sampled]
           additionalProperties: false
-          description: 未抽中成员的升级情况（批次通过后由 review_batch 任务处理）
+          description: 未抽中成员的升级情况（批次通过后由 review_promote 任务处理）
           properties:
             promoted: { type: integer, minimum: 0, description: 升为 sampled 的成员数 }
             skipped: { type: integer, minimum: 0, description: 入批后被修改、状态变化或不再 active，而没有升级的成员数 }
@@ -4048,12 +4049,11 @@ components:
         next_cursor: { type: [string, "null"] }
     ReviewBatchJobResult:
       type: object
-      required: [kind, operation, changed, skipped]
+      required: [kind, changed, skipped]
       additionalProperties: false
       properties:
-        kind: { type: string, const: review_batch }
-        operation: { type: string, enum: [promote, revoke] }
-        changed: { type: integer, minimum: 0, description: 升为 sampled（promote）或回到 draft（revoke）的成员数 }
+        kind: { type: string, enum: [review_promote, review_revoke] }
+        changed: { type: integer, minimum: 0, description: 升为 sampled（review_promote）或回到 draft（review_revoke）的成员数 }
         skipped: { type: integer, minimum: 0 }
     AssetBatchFilter:
       type: object
