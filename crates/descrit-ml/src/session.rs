@@ -87,6 +87,7 @@ fn read_model(
 ) -> Result<(Vec<u8>, String), LoadFailure> {
     let (file, real, stamp) = files::open_in(dir, model_path).map_err(|e| match e {
         OpenError::Missing(m) => LoadFailure::new(ModelProblem::FilesMissing, m, None),
+        OpenError::Rejected(m) => LoadFailure::new(ModelProblem::FileRejected, m, None),
         OpenError::Io(m) => LoadFailure::new(ModelProblem::LoadFailed, m, None),
     })?;
     if stamp.size > MAX_MODEL_BYTES {
@@ -503,5 +504,21 @@ mod tests {
 
         let missing = read_model(&dir, Path::new("other.onnx"), &cache).unwrap_err();
         assert_eq!(missing.problem, ModelProblem::FilesMissing);
+
+        // 指向模型目录之外的符号链接：拒绝（file_rejected），不是「缺失」
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("model.onnx"), &content).unwrap();
+        if crate::test_util::try_symlink(
+            &outside.path().join("model.onnx"),
+            &dir.join("linked.onnx"),
+        ) {
+            let rejected = read_model(&dir, Path::new("linked.onnx"), &cache).unwrap_err();
+            assert_eq!(rejected.problem, ModelProblem::FileRejected);
+            assert!(
+                rejected.message.contains("real files or hard links"),
+                "{}",
+                rejected.message
+            );
+        }
     }
 }

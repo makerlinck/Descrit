@@ -115,6 +115,8 @@ pub enum ModelProblem {
     RuntimeMissing,
     RuntimeIncompatible,
     FilesMissing,
+    /// 模型目录中的文件不是普通文件，或解析到模型目录之外（例如指向目录外的符号链接）
+    FileRejected,
     ManifestInvalid,
     TagsInvalid,
     ChecksumMismatch,
@@ -127,6 +129,7 @@ impl ModelProblem {
             Self::RuntimeMissing => "runtime_missing",
             Self::RuntimeIncompatible => "runtime_incompatible",
             Self::FilesMissing => "files_missing",
+            Self::FileRejected => "file_rejected",
             Self::ManifestInvalid => "manifest_invalid",
             Self::TagsInvalid => "tags_invalid",
             Self::ChecksumMismatch => "checksum_mismatch",

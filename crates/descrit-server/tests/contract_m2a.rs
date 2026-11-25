@@ -698,6 +698,66 @@ async fn annotate_models_and_settings_without_runtime() {
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // 模型文件或标签表是指向模型目录之外的符号链接：file_rejected（不是 files_missing），模型自身的问题
+    // 优先于运行库缺失；测试推理 409 的 details.problem 同样是 file_rejected
+    let outside = s.data_dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::copy(dir.join("model.onnx"), outside.join("model.onnx")).unwrap();
+    std::fs::copy(
+        dir.join("selected_tags.csv"),
+        outside.join("selected_tags.csv"),
+    )
+    .unwrap();
+    let models_dir = s.data_dir.join("models");
+    let linked_model = models_dir.join("wd-linked-model");
+    let linked_tags = models_dir.join("wd-linked-tags");
+    std::fs::create_dir_all(&linked_model).unwrap();
+    std::fs::create_dir_all(&linked_tags).unwrap();
+    std::fs::copy(
+        dir.join("selected_tags.csv"),
+        linked_model.join("selected_tags.csv"),
+    )
+    .unwrap();
+    std::fs::copy(dir.join("model.onnx"), linked_tags.join("model.onnx")).unwrap();
+    if try_symlink(
+        &outside.join("model.onnx"),
+        &linked_model.join("model.onnx"),
+    ) && try_symlink(
+        &outside.join("selected_tags.csv"),
+        &linked_tags.join("selected_tags.csv"),
+    ) {
+        let (_, models) = s
+            .post("/api/models/rescan", "/api/models/rescan", json!({}))
+            .await;
+        let problem = |id: &str| {
+            models["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["model_id"] == id)
+                .map(|m| (m["status"].clone(), m["problem"].clone()))
+        };
+        for id in ["wd-linked-model", "wd-linked-tags"] {
+            assert_eq!(
+                problem(id),
+                Some((json!("unavailable"), json!("file_rejected"))),
+                "{id}: {models}"
+            );
+        }
+        let (st, e) = s
+            .post(
+                "/api/models/{model_id}/test",
+                "/api/models/wd-linked-model/test",
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            (st, e["error"]["details"]["problem"].as_str()),
+            (StatusCode::CONFLICT, Some("file_rejected")),
+            "{e}"
+        );
+    }
+
     // 设置
     let (st, settings) = s.get("/api/settings", "/api/settings").await;
     assert_eq!(st, StatusCode::OK);

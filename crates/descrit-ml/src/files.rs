@@ -57,11 +57,14 @@ pub(crate) fn relative_path(raw: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// 打开文件时的错误：文件不存在（或不是普通文件、越出模型目录）与其它 IO 错误分开，前者对应 `files_missing`。
+/// 打开文件时的错误：文件不存在（`files_missing`）、文件被拒绝（不是普通文件，或解析到模型目录之外，
+/// 例如指向目录外的符号链接：`file_rejected`）与其它 IO 错误分开。
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpenError {
     #[error("{0}")]
     Missing(String),
+    #[error("{0}")]
+    Rejected(String),
     #[error("{0}")]
     Io(String),
 }
@@ -69,7 +72,7 @@ pub(crate) enum OpenError {
 impl OpenError {
     pub fn message(&self) -> &str {
         match self {
-            Self::Missing(m) | Self::Io(m) => m,
+            Self::Missing(m) | Self::Rejected(m) | Self::Io(m) => m,
         }
     }
 }
@@ -87,16 +90,17 @@ pub(crate) fn resolve_in(dir: &Path, rel: &Path) -> Result<PathBuf, OpenError> {
         }
         Err(e) => return Err(OpenError::Io(format!("{}: {e}", path.display()))),
     };
+    // 安全：不经由链接读取模型目录之外的文件（模型文件必须是真实文件或硬链接）
     if !real.starts_with(dir) {
-        return Err(OpenError::Missing(format!(
-            "{} resolves outside the model directory ({})",
+        return Err(OpenError::Rejected(format!(
+            "{} resolves outside the model directory ({}); model files must be real files or hard links",
             path.display(),
             real.display()
         )));
     }
     match fs::metadata(&real) {
         Ok(m) if m.is_file() => Ok(real),
-        Ok(_) => Err(OpenError::Missing(format!(
+        Ok(_) => Err(OpenError::Rejected(format!(
             "{} is not a regular file",
             path.display()
         ))),
@@ -224,7 +228,7 @@ mod tests {
         ));
         assert!(matches!(
             resolve_in(&dir, Path::new("sub")),
-            Err(OpenError::Missing(_))
+            Err(OpenError::Rejected(m)) if m.contains("not a regular file")
         ));
         assert_eq!(stamp_at(&dir.join("sub")), None);
     }
@@ -258,7 +262,7 @@ mod tests {
         }
         assert!(matches!(
             open_in(&dir, Path::new("escape.csv")),
-            Err(OpenError::Missing(m)) if m.contains("outside")
+            Err(OpenError::Rejected(m)) if m.contains("outside")
         ));
         let (_, real, _) = open_in(&dir, Path::new("inside.csv")).unwrap();
         assert_eq!(real, dir.join("real.csv"));

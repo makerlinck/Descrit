@@ -159,11 +159,13 @@ pub(crate) fn scan_model(dir: PathBuf, id: String) -> ModelEntry {
     // 模型文件：只确认存在、在模型目录内，不读内容（sha256 在首次加载时计算）
     let model_problem = match files::resolve_in(&entry.dir, &entry.spec.model_path) {
         Ok(_) => None,
+        Err(OpenError::Rejected(m)) => Some((ModelProblem::FileRejected, m)),
         Err(e) => Some((ModelProblem::FilesMissing, e.message().to_string())),
     };
     // 标签表：读取、校验（manifest 写了 sha256 时）、解析
     let tags_problem = match files::read_in(&entry.dir, &entry.spec.tags_path, TAGS_MAX_BYTES) {
         Err(OpenError::Missing(m)) => Some((ModelProblem::FilesMissing, m)),
+        Err(OpenError::Rejected(m)) => Some((ModelProblem::FileRejected, m)),
         Err(OpenError::Io(m)) => Some((ModelProblem::TagsInvalid, m)),
         Ok((bytes, stamp)) => {
             entry.stamps.tags = Some(stamp);

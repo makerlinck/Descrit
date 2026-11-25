@@ -198,7 +198,8 @@ fn symlinks_cannot_escape() {
     assert!(reg.get("linked").is_none());
     assert_eq!(
         reg.get("escape").unwrap().problem,
-        Some(ModelProblem::FilesMissing)
+        Some(ModelProblem::FileRejected),
+        "指向目录外的符号链接：拒绝，不是缺失"
     );
     assert_eq!(reg.get("inner").unwrap().problem, None);
 }
