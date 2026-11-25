@@ -34,10 +34,9 @@ describe("导入面板 · 上传", () => {
   it("分批上传、超限文件不上传，处理结束后显示新增 / 重复 / 失败", async () => {
     // 单批上限 2048 字节：每批最多放两个 400 字节的文件；2000 字节的文件放不进任何一批
     renderApp("/library", { maxUploadBatchBytes: 2048, seedJobs: false });
-    const dialog = await act(async () => {
-      ui.openImport();
-      return screen.findByRole("dialog", { name: t.import.title });
-    });
+    // 导入面板按需加载：打开后等它出现
+    act(() => ui.openImport());
+    const dialog = await screen.findByRole("dialog", { name: t.import.title });
     // 等 /api/meta 返回后分批才按真实上限计算
     await waitFor(() => expect(screen.getByRole("button", { name: t.import.start })).toBeDefined());
 
@@ -109,10 +108,9 @@ describe("导入面板 · 上传失败", () => {
         );
       }),
     );
-    const dialog = await act(async () => {
-      ui.openImport();
-      return screen.findByRole("dialog", { name: t.import.title });
-    });
+    // 导入面板按需加载：打开后等它出现
+    act(() => ui.openImport());
+    const dialog = await screen.findByRole("dialog", { name: t.import.title });
     await waitFor(() => expect(screen.getByRole("button", { name: t.import.start })).toBeDefined());
     const user = userEvent.setup({ applyAccept: false });
     await user.upload(
@@ -154,10 +152,8 @@ describe("导入面板 · 服务器目录：响应时任务已在运行或已结
         }),
       );
 
-      const dialog = await act(async () => {
-        ui.openImport();
-        return screen.findByRole("dialog", { name: t.import.title });
-      });
+      act(() => ui.openImport());
+      const dialog = await screen.findByRole("dialog", { name: t.import.title });
       const user = userEvent.setup();
       await user.click(within(dialog).getByRole("button", { name: t.import.serverPath }));
       await within(dialog).findByRole("option", { name: /\/srv\/descrit\/import/ });

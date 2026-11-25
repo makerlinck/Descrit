@@ -26,12 +26,14 @@ export function errorLabel(err: JobError): string {
   return errorCodeText(err.code);
 }
 
-/** 结果摘要：新增 / 重复 / 失败，或删除数量；整体失败时为错误类别 */
+/** 结果摘要：新增 / 重复 / 失败、删除数量，或标注的自动填充 / 新提议 / 未变化；整体失败时为错误类别 */
 export function jobResultText(job: Job): string | null {
   if (job.status === "failed" && job.error) return errorLabel(job.error);
   const r = job.result;
   if (!r) return null;
   if (r.kind === "import") return t.jobs.importResult(r.added, r.duplicates, r.failed);
+  if (r.kind === "annotate")
+    return t.jobs.annotateResult(r.auto_filled, r.proposed, r.unchanged, r.failed);
   return t.jobs.purgeResult(r.purged);
 }
 
