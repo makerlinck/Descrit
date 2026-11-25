@@ -5,15 +5,23 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use descrit_app::{ItemState, Store, StoreError, StoreResult, Tx};
+use std::collections::HashSet;
+
+use descrit_app::{
+    BaselineRecord, BaselineWrite, ItemState, RevisionRecord, Store, StoreError, StoreResult,
+    TermRecord, Tx,
+};
 use descrit_domain::{
-    Asset, AssetFilter, AssetId, AssetStatus, Collection, CollectionId, CollectionKind, ItemResult,
-    ItemStatus, Job, JobError, JobId, JobItem, JobParams, JobStatus, ResourceClass, Source,
-    Timestamp, UploadSession, UploadSessionId, UploadState, retryable_item_error_sql, search_fold,
+    AnnotateCounts, Asset, AssetFilter, AssetId, AssetStatus, Collection, CollectionId,
+    CollectionKind, ItemResult, ItemStatus, Job, JobError, JobId, JobItem, JobParams, JobStatus,
+    MediaType, Proposal, ProposalId, ProposalKind, ResourceClass, Source, TermCategory, TermId,
+    TermTrait, Timestamp, UploadSession, UploadSessionId, UploadState, retryable_item_error_sql,
+    search_fold,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+use crate::annotation as an;
 use crate::schema::{LOCK_FILE, OpenError, open_writer};
 
 pub struct SqliteStore {
@@ -122,6 +130,8 @@ struct Progress {
     added: u64,
     duplicates: u64,
     purged: u64,
+    annotate: AnnotateCounts,
+    imported_terms: u64,
 }
 
 const JOB_COLUMNS: &str = "job_id, params_json, resource_class, status, subject, progress_json, error, \
@@ -155,6 +165,8 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         added: progress.added,
         duplicates: progress.duplicates,
         purged: progress.purged,
+        annotate: progress.annotate,
+        imported_terms: progress.imported_terms,
         error,
         cancel_requested: row.get(7)?,
         held: row.get(8)?,
@@ -175,6 +187,8 @@ fn job_values(job: &Job) -> StoreResult<(String, String, Option<String>)> {
         added: job.added,
         duplicates: job.duplicates,
         purged: job.purged,
+        annotate: job.annotate,
+        imported_terms: job.imported_terms,
     })
     .map_err(json_err)?;
     let error = job
@@ -338,6 +352,7 @@ impl Tx for SqliteTx<'_> {
     }
 
     fn delete_asset(&mut self, id: &AssetId) -> StoreResult<()> {
+        an::delete_baseline_data(&self.conn, id)?;
         for sql in [
             "DELETE FROM collection_members WHERE asset_id = ?1",
             "DELETE FROM sources WHERE asset_id = ?1",
@@ -349,6 +364,50 @@ impl Tx for SqliteTx<'_> {
                 .map_err(db)?;
         }
         Ok(())
+    }
+
+    fn asset_media(&mut self, id: &AssetId) -> StoreResult<Option<(MediaType, AssetStatus)>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .prepare_cached("SELECT mime, status FROM assets WHERE asset_id = ?1")
+            .and_then(|mut st| {
+                st.query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+            })
+            .map_err(db)?;
+        row.map(|(mime, status)| {
+            Ok((
+                MediaType::from_mime(&mime).ok_or_else(|| StoreError(format!("mime {mime}")))?,
+                AssetStatus::parse(&status)
+                    .ok_or_else(|| StoreError(format!("status {status}")))?,
+            ))
+        })
+        .transpose()
+    }
+
+    fn active_asset_titles(&mut self, ids: &[AssetId]) -> StoreResult<Vec<(AssetId, String)>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT title FROM assets WHERE asset_id = ?1 AND status = 'active'")
+            .map_err(db)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(title) = st
+                .query_row([id.as_str()], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(db)?
+            {
+                out.push((id.clone(), title));
+            }
+        }
+        Ok(out)
+    }
+
+    fn has_smart_collections(&mut self) -> StoreResult<bool> {
+        self.conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM collections WHERE kind = 'smart')")
+            .and_then(|mut st| st.query_row([], |r| r.get(0)))
+            .map_err(db)
     }
 
     fn collection(&mut self, id: CollectionId) -> StoreResult<Option<Collection>> {
@@ -555,21 +614,19 @@ impl Tx for SqliteTx<'_> {
         Ok(jobs)
     }
 
-    fn next_runnable_job(&mut self, classes: &[ResourceClass]) -> StoreResult<Option<Job>> {
+    fn runnable_jobs(&mut self) -> StoreResult<Vec<Job>> {
         let mut st = self
             .conn
             .prepare_cached(&format!(
                 "SELECT {JOB_COLUMNS} FROM jobs WHERE status = 'queued' AND held = 0 ORDER BY created_at, job_id"
             ))
             .map_err(db)?;
-        let mut rows = st.query([]).map_err(db)?;
-        while let Some(row) = rows.next().map_err(db)? {
-            let job = job_from_row(row).map_err(db)?;
-            if classes.contains(&job.resource_class) {
-                return Ok(Some(job));
-            }
-        }
-        Ok(None)
+        let jobs = st
+            .query_map([], job_from_row)
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(jobs)
     }
 
     fn delete_job(&mut self, id: JobId) -> StoreResult<()> {
@@ -638,8 +695,8 @@ impl Tx for SqliteTx<'_> {
             .execute(
                 &format!(
                     "UPDATE job_items SET status = 'pending', error = NULL
-                     WHERE job_id = ?1 AND status = 'failed' AND (error IS NULL OR {})",
-                    retryable_item_error_sql("error")
+                     WHERE job_id = ?1 AND status = 'failed' AND {}",
+                    retryable_item_error_sql("(SELECT kind FROM jobs WHERE job_id = ?1)", "error")
                 ),
                 [job.to_string()],
             )
@@ -682,6 +739,26 @@ impl Tx for SqliteTx<'_> {
             )
             .map_err(db)?;
         Ok(n as u64)
+    }
+
+    fn next_pending_items(&mut self, job: JobId, limit: usize) -> StoreResult<Vec<JobItem>> {
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' ORDER BY seq LIMIT ?2",
+            )
+            .map_err(db)?;
+        let items = st
+            .query_map(params![job.to_string(), limit as i64], |r| {
+                Ok(JobItem {
+                    key: r.get(0)?,
+                    label: r.get(1)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(items)
     }
 
     fn item_count(&mut self, job: JobId) -> StoreResult<u64> {
@@ -738,6 +815,138 @@ impl Tx for SqliteTx<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
         Ok(rows)
+    }
+
+    fn term(&mut self, id: TermId) -> StoreResult<Option<TermRecord>> {
+        an::term(&self.conn, id)
+    }
+
+    fn term_by_name(&mut self, name: &str) -> StoreResult<Option<TermRecord>> {
+        an::term_by_name(&self.conn, name)
+    }
+
+    fn term_by_alias(&mut self, alias: &str) -> StoreResult<Option<TermRecord>> {
+        an::term_by_alias(&self.conn, alias)
+    }
+
+    fn terms_by_near_key(&mut self, key: &str) -> StoreResult<Vec<(TermRecord, Option<String>)>> {
+        an::terms_by_near_key(&self.conn, key)
+    }
+
+    fn insert_term(
+        &mut self,
+        name: &str,
+        category: TermCategory,
+        traits: &[TermTrait],
+    ) -> StoreResult<TermId> {
+        an::insert_term(&self.conn, name, category, traits)
+    }
+
+    fn update_term(
+        &mut self,
+        id: TermId,
+        category: TermCategory,
+        traits: &[TermTrait],
+    ) -> StoreResult<()> {
+        an::update_term(&self.conn, id, category, traits)
+    }
+
+    fn term_aliases(&mut self, id: TermId) -> StoreResult<Vec<String>> {
+        an::term_aliases(&self.conn, id)
+    }
+
+    fn insert_alias(&mut self, alias: &str, term: TermId) -> StoreResult<()> {
+        an::insert_alias(&self.conn, alias, term)
+    }
+
+    fn delete_alias(&mut self, alias: &str, term: TermId) -> StoreResult<bool> {
+        an::delete_alias(&self.conn, alias, term)
+    }
+
+    fn set_implications(&mut self, term: TermId, implied: &[TermId]) -> StoreResult<()> {
+        an::set_implications(&self.conn, term, implied)
+    }
+
+    fn implied_closure(&mut self, starts: &[TermId]) -> StoreResult<HashSet<TermId>> {
+        an::implied_closure(&self.conn, starts)
+    }
+
+    fn vocabulary_imported(&mut self, tags_sha256: &str) -> StoreResult<bool> {
+        an::vocabulary_imported(&self.conn, tags_sha256)
+    }
+
+    fn record_vocabulary_import(
+        &mut self,
+        tags_sha256: &str,
+        model_id: &str,
+        at: Timestamp,
+    ) -> StoreResult<()> {
+        an::record_vocabulary_import(&self.conn, tags_sha256, model_id, at)
+    }
+
+    fn insert_baseline(&mut self, asset: &AssetId, content_hash: &str) -> StoreResult<()> {
+        an::insert_baseline(&self.conn, asset, content_hash)
+    }
+
+    fn baseline(&mut self, asset: &AssetId) -> StoreResult<Option<BaselineRecord>> {
+        an::baseline(&self.conn, asset)
+    }
+
+    fn insert_blob(&mut self, hash: &str, body: &str) -> StoreResult<()> {
+        an::insert_blob(&self.conn, hash, body)
+    }
+
+    fn blob(&mut self, hash: &str) -> StoreResult<Option<String>> {
+        an::blob(&self.conn, hash)
+    }
+
+    fn delete_unreferenced_blob(&mut self, hash: &str) -> StoreResult<bool> {
+        an::delete_unreferenced_blob(&self.conn, hash)
+    }
+
+    fn revision(&mut self, asset: &AssetId, revision: u64) -> StoreResult<Option<RevisionRecord>> {
+        an::revision(&self.conn, asset, revision)
+    }
+
+    fn insert_revision(&mut self, revision: &RevisionRecord) -> StoreResult<()> {
+        an::insert_revision(&self.conn, revision)
+    }
+
+    fn write_baseline(&mut self, write: &BaselineWrite) -> StoreResult<()> {
+        an::write_baseline(&self.conn, write)
+    }
+
+    fn proposal(&mut self, id: ProposalId) -> StoreResult<Option<Proposal>> {
+        an::proposal(&self.conn, id)
+    }
+
+    fn pending_proposals(&mut self, asset: &AssetId) -> StoreResult<Vec<Proposal>> {
+        an::pending_proposals(&self.conn, asset)
+    }
+
+    fn latest_proposal(
+        &mut self,
+        asset: &AssetId,
+        provider: &str,
+        kind: ProposalKind,
+    ) -> StoreResult<Option<Proposal>> {
+        an::latest_proposal(&self.conn, asset, provider, kind)
+    }
+
+    fn insert_proposal(&mut self, proposal: &Proposal) -> StoreResult<()> {
+        an::insert_proposal(&self.conn, proposal)
+    }
+
+    fn update_proposal(&mut self, proposal: &Proposal) -> StoreResult<()> {
+        an::update_proposal(&self.conn, proposal)
+    }
+
+    fn setting(&mut self, key: &str) -> StoreResult<Option<String>> {
+        an::setting(&self.conn, key)
+    }
+
+    fn set_setting(&mut self, key: &str, value_json: &str) -> StoreResult<()> {
+        an::set_setting(&self.conn, key, value_json)
     }
 }
 
@@ -905,7 +1114,7 @@ mod tests {
         job.plan(3);
         job.start(t(1)).unwrap();
         tx.update_job(&job).unwrap();
-        assert_eq!(tx.next_runnable_job(&[ResourceClass::Cpu]).unwrap(), None);
+        assert!(tx.runnable_jobs().unwrap().is_empty());
 
         let first = tx.next_pending_item(job.id).unwrap().unwrap();
         assert_eq!(first.key, "/a/0");

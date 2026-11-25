@@ -1,5 +1,6 @@
 //! 存储适配器：SQLite 仓储与 schema、CAS、上传暂存区、本地文件、缩略图。
 
+mod annotation;
 mod fs;
 mod media;
 mod schema;

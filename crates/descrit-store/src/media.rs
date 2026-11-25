@@ -5,7 +5,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
-use descrit_app::{ImageInfo, MediaError, Thumbnailer};
+use descrit_app::{ImageDecoder, ImageInfo, MediaError, Thumbnailer};
 use descrit_domain::{AssetId, MediaType, oriented_size, thumbnail_size};
 use image::codecs::jpeg::JpegEncoder;
 use image::error::ImageError;
@@ -226,6 +226,33 @@ impl Thumbnailer for ImageThumbnailer {
     }
 }
 
+/// 标注用的解码：与缩略图共用像素上限、解码内存上限与并发上限，按 EXIF 方向校正后转为 RGBA8。
+impl ImageDecoder for ImageThumbnailer {
+    fn decode(&self, src: &Path, media: MediaType) -> Result<descrit_app::RgbaImage, MediaError> {
+        let format = image_format(media);
+        let (width, height) = reader(src, Some(format))?
+            .into_dimensions()
+            .map_err(decode_err)?;
+        if width == 0 || height == 0 {
+            return Err(MediaError::unreadable("image has zero size"));
+        }
+        check_size(width, height)?;
+        let _permit = self.decodes.acquire();
+        let mut decoder = reader(src, Some(format))?;
+        decoder.limits(limits());
+        let mut img = decoder.decode().map_err(decode_err)?;
+        if let Some(o) = Orientation::from_exif(exif_orientation(src) as u8) {
+            img.apply_orientation(o);
+        }
+        let rgba = img.into_rgba8();
+        Ok(descrit_app::RgbaImage {
+            width: rgba.width(),
+            height: rgba.height(),
+            pixels: rgba.into_raw(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +420,35 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn decode_applies_orientation_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = ImageThumbnailer::new(dir.path().join("thumbs")).unwrap();
+        let rotated = dir.path().join("rotated.jpg");
+        fs::write(&rotated, jpeg(64, 32, Some(6))).unwrap();
+        let img = thumbs.decode(&rotated, MediaType::Jpeg).unwrap();
+        assert_eq!((img.width, img.height), (32, 64));
+        assert_eq!(img.pixels.len(), 32 * 64 * 4);
+        let src = dir.path().join("a.png");
+        RgbaImage::from_pixel(3, 2, Rgba([1, 2, 3, 4]))
+            .save(&src)
+            .unwrap();
+        let img = thumbs.decode(&src, MediaType::Png).unwrap();
+        assert_eq!(&img.pixels[..4], &[1, 2, 3, 4], "保留 alpha");
+        let big = dir.path().join("big.png");
+        fs::write(&big, png_header(20_000, 20_000)).unwrap();
+        assert_eq!(
+            thumbs.decode(&big, MediaType::Png).unwrap_err().kind,
+            descrit_app::MediaErrorKind::TooLarge
+        );
+        let bad = dir.path().join("bad.png");
+        fs::write(&bad, b"\x89PNG\r\n\x1a\n garbage").unwrap();
+        assert_eq!(
+            thumbs.decode(&bad, MediaType::Png).unwrap_err().kind,
+            descrit_app::MediaErrorKind::Unreadable
+        );
     }
 
     #[test]
