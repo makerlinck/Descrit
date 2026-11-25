@@ -572,7 +572,7 @@ paths:
       description: |
         升级为 WebSocket 后，服务端推送 JSON 文本消息，每条消息符合 Event 结构。
         客户端不发送业务消息。断线后客户端应重连，并重新拉取当前可见数据。
-        鉴权使用会话 cookie。握手请求的 Origin 必须与服务自身的来源一致（或在 allowed_hosts 中），否则返回 403。
+        鉴权使用会话 cookie。握手请求的 Origin 必须与服务自身的来源完全一致（scheme、主机、端口都相同），或其主机在 allowed_hosts 中，否则返回 403。
       responses:
         "101": { description: 切换为 WebSocket }
         "400": { $ref: "#/components/responses/InvalidRequest" }
@@ -621,6 +621,11 @@ paths:
         "206": { description: 部分内容 }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "416":
+          description: "Range 超出文件范围（invalid_request），响应带 `Content-Range: bytes */<size>`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
 components:
   securitySchemes:
@@ -729,6 +734,7 @@ components:
         - conflict
         - payload_too_large
         - unsupported_media
+        - media_too_large
         - internal
 
     # ---------- 系统 ----------

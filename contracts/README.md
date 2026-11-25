@@ -27,7 +27,10 @@
 | 启动 token | 服务启动时打印 `http://<host>:<port>/#token=<token>`；前端读取 URL 片段中的 token 换取会话，然后移除片段 |
 | Host 校验 | 只接受 loopback 名称（`127.0.0.1`、`localhost`、`[::1]`）与配置中的 `allowed_hosts`，防止 DNS rebinding。校验失败时所有路由（含 `/api/health`、`/media`、静态文件）返回 403 `forbidden` |
 | Host 校验的声明方式 | 这是全局规则，不在每个接口上重复声明 403；契约测试单独覆盖 |
-| WebSocket Origin | `/api/events` 握手时校验 Origin，不一致返回 403（已在接口上声明） |
+| WebSocket Origin | `/api/events` 握手时校验 Origin：scheme、主机、端口都必须与服务自身来源一致，或主机在 `allowed_hosts` 中；否则返回 403（已在接口上声明） |
+| 写请求来源 | 全局规则：除 GET / HEAD / OPTIONS 外的请求，带 `Origin` 时必须与服务自身来源完全一致（或主机在 `allowed_hosts` 中）；不带 `Origin` 但带 `Sec-Fetch-Site` 时，其值必须是 `same-origin` 或 `none`；两者都不带的请求（脚本）照常按鉴权处理。不满足时返回 403 `forbidden` |
+| 未知路由与方法 | `/api/` 下不存在的路径返回 404 `not_found`；方法不允许返回 405，响应体为 Error（`invalid_request`）；所有错误响应都是 JSON 的 Error 结构 |
+| 媒体过大 | 图片像素数或解码所需内存超过服务端上限时，导入项失败，错误码 `media_too_large`（与「格式不支持」的 `unsupported_media` 区分） |
 | 非法路径参数 | `asset_id` 或 ULID 格式不合法时返回 404 `not_found` |
 | ID | `asset_id` 为 SHA-256 小写十六进制；其它 ID 为 ULID |
 | 时间 | RFC 3339 UTC，以 `Z` 结尾 |
