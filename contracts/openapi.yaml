@@ -2439,10 +2439,12 @@ components:
       enum: [cpu, cuda, directml, coreml]
     ModelProblem:
       type: string
-      enum: [runtime_missing, runtime_incompatible, files_missing, manifest_invalid, tags_invalid, checksum_mismatch, load_failed]
+      enum: [runtime_missing, runtime_incompatible, files_missing, file_rejected, manifest_invalid, tags_invalid, checksum_mismatch, load_failed]
       description: |
         runtime_missing：找不到 ONNX Runtime 动态库；runtime_incompatible：版本过低或无法初始化；
-        files_missing：缺少 model.onnx 或标签表；manifest_invalid：manifest.json 无法解析或字段不合法；
+        files_missing：缺少 model.onnx 或标签表（文件不存在）；
+        file_rejected：模型目录中的文件不是普通文件，或解析到模型目录之外（例如指向目录外的符号链接）。为防止经由链接读取目录外的文件而拒绝；模型文件必须是真实文件或硬链接；
+        manifest_invalid：manifest.json 无法解析或字段不合法；
         tags_invalid：标签表无法解析；checksum_mismatch：文件 sha256 与 manifest 不符；load_failed：会话创建失败（如输入形状不符）。
     InferenceRuntime:
       type: object
