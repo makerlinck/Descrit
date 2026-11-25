@@ -102,7 +102,8 @@ Descrit 是一个**面向标注数据的工作台 / 管理器**：媒体管理�
 
 - 采用语义化版本（SemVer），从 **0.1.0** 开始计数；每个版本在根目录 `CHANGELOG.md` 中记录；
 - 版本号只有一个来源：Cargo workspace 建立后，以根 `Cargo.toml` 的 `[workspace.package] version` 为准，前端 `package.json` 与之保持一致；
-- 0.x 阶段：minor 递增表示新功能或不兼容变更（建议每完成一个里程碑递增一次），patch 递增表示修正与补充。
+- 0.x 阶段：minor 递增表示新功能或不兼容变更，patch 递增表示修正与补充；
+- **发布节奏**：在具备实际使用价值之前不按里程碑发布。里程碑的内容累积在 `CHANGELOG.md` 的 `[Unreleased]` 中，之后定期发布；契约的 `info.version` 标记下一个目标版本（如 `0.3.0-dev`）。
 
 **正式发布（1.0.0）之前，不写任何兼容适配：**
 
