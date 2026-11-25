@@ -1,0 +1,442 @@
+// MSW handler：按契约实现 /api 与 /media 的全部接口，以及 /api/events（WebSocket）。
+// 请求体与响应体都用契约生成的类型标注；数据来自 MockDb。
+import { HttpResponse, http, ws } from "msw";
+import { eventsUrl } from "../api/client";
+import type {
+  ApiError,
+  AssetDetail,
+  AssetPage,
+  AssetPatch,
+  AssetQuery,
+  CollectionCreate,
+  CollectionList,
+  CollectionPatch,
+  CountResult,
+  ErrorCode,
+  Health,
+  ImportRoots,
+  Job,
+  JobItemPage,
+  JobItemStatus,
+  JobPage,
+  JobStatus,
+  LibraryStats,
+  Meta,
+  PathImportRequest,
+  SelectionRequest,
+  SessionCreate,
+  UploadBatchResult,
+  UploadSession,
+  UploadSessionCreate,
+} from "../api/types";
+import { JOB_ITEM_STATUSES, JOB_STATUSES } from "../api/types";
+import { type MockDb, MockHttpError } from "./db";
+import { renderOriginal, renderThumbnail } from "./images";
+import { parseMultipart } from "./multipart";
+
+const ASSET_ID = /^[0-9a-f]{64}$/;
+/** 合成缩略图的画面变体数 */
+const THUMB_VARIANTS = 64;
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+function errorBody(code: ErrorCode, message: string): ApiError {
+  return { error: { code, message } };
+}
+
+function errorResponse(status: number, code: ErrorCode, message: string) {
+  return HttpResponse.json<ApiError>(errorBody(code, message), { status });
+}
+
+type Handler = (args: {
+  request: Request;
+  params: Record<string, string | readonly string[] | undefined>;
+}) => Response | Promise<Response>;
+
+/** 统一处理鉴权与 MockHttpError */
+function guarded(db: MockDb, fn: Handler, auth = true): Handler {
+  return async (args) => {
+    if (auth && !db.authenticated) return errorResponse(401, "unauthorized", "no session");
+    try {
+      return await fn(args);
+    } catch (e) {
+      if (e instanceof MockHttpError) return errorResponse(e.status, e.code, e.message);
+      if (e instanceof SyntaxError) return errorResponse(400, "invalid_request", "malformed JSON");
+      return errorResponse(500, "internal", String(e));
+    }
+  };
+}
+
+function param(
+  params: Record<string, string | readonly string[] | undefined>,
+  key: string,
+): string {
+  const v = params[key];
+  return typeof v === "string" ? v : "";
+}
+
+function assetId(params: Record<string, string | readonly string[] | undefined>): string {
+  const id = param(params, "asset_id");
+  if (!ASSET_ID.test(id)) throw new MockHttpError(404, "not_found", "invalid asset id");
+  return id;
+}
+
+function ulidParam(
+  params: Record<string, string | readonly string[] | undefined>,
+  key: string,
+): string {
+  const id = param(params, key);
+  if (!ULID.test(id)) throw new MockHttpError(404, "not_found", `invalid ${key}`);
+  return id;
+}
+
+function intParam(url: URL, key: string, fallback: number): number {
+  const raw = url.searchParams.get(key);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) throw new MockHttpError(400, "invalid_request", `invalid ${key}`);
+  return n;
+}
+
+function enumList<T extends string>(url: URL, key: string, allowed: readonly T[]): T[] | null {
+  const values = url.searchParams.getAll(key);
+  if (values.length === 0) return null;
+  for (const v of values) {
+    if (!(allowed as readonly string[]).includes(v))
+      throw new MockHttpError(400, "invalid_request", `invalid ${key}`);
+  }
+  return values as T[];
+}
+
+async function json<T>(request: Request): Promise<T> {
+  const text = await request.text();
+  if (!text) throw new MockHttpError(400, "invalid_request", "missing body");
+  const v = JSON.parse(text) as unknown;
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    throw new MockHttpError(400, "invalid_request", "body must be an object");
+  }
+  return v as T;
+}
+
+function selectionBody(body: SelectionRequest) {
+  const sel = body.selection as SelectionRequest["selection"] | undefined;
+  if (!sel || (sel.kind !== "ids" && sel.kind !== "filter")) {
+    throw new MockHttpError(400, "invalid_request", "invalid selection");
+  }
+  if (sel.kind === "ids" && (!Array.isArray(sel.ids) || sel.ids.some((id) => !ASSET_ID.test(id)))) {
+    throw new MockHttpError(400, "invalid_request", "invalid ids");
+  }
+  return sel;
+}
+
+/** 缩略图缓存（按 asset_id 与 size） */
+class ThumbCache {
+  private map = new Map<string, Promise<Uint8Array | Blob>>();
+  constructor(private limit: number) {}
+  get(key: string, make: () => Promise<Uint8Array | Blob>): Promise<Uint8Array | Blob> {
+    const hit = this.map.get(key);
+    if (hit) {
+      this.map.delete(key);
+      this.map.set(key, hit);
+      return hit;
+    }
+    const p = make();
+    this.map.set(key, p);
+    if (this.map.size > this.limit) {
+      const first = this.map.keys().next().value;
+      if (first !== undefined) this.map.delete(first);
+    }
+    return p;
+  }
+}
+
+function binary(body: Uint8Array | Blob, contentType: string, cache = true): Response {
+  const headers: Record<string, string> = { "Content-Type": contentType };
+  if (cache) headers["Cache-Control"] = "public, max-age=31536000, immutable";
+  const payload = body instanceof Blob ? body : new Blob([body as Uint8Array<ArrayBuffer>]);
+  return new HttpResponse(payload, { status: 200, headers });
+}
+
+export function createHandlers(db: MockDb) {
+  const thumbs = new ThumbCache(4000);
+  const events = ws.link(eventsUrl());
+
+  return [
+    // ---------- 系统 ----------
+    http.get(
+      "*/api/health",
+      guarded(
+        db,
+        () => HttpResponse.json<Health>({ status: "ok", version: db.meta.version }),
+        false,
+      ),
+    ),
+    http.post(
+      "*/api/session",
+      guarded(
+        db,
+        async ({ request }) => {
+          const body = await json<SessionCreate>(request);
+          if (typeof body.token !== "string" || body.token.length === 0) {
+            throw new MockHttpError(400, "invalid_request", "token required");
+          }
+          if (!db.createSession(body.token))
+            return errorResponse(401, "unauthorized", "invalid token");
+          return new HttpResponse(null, { status: 204 });
+        },
+        false,
+      ),
+    ),
+    http.delete(
+      "*/api/session",
+      guarded(
+        db,
+        () => {
+          db.deleteSession();
+          return new HttpResponse(null, { status: 204 });
+        },
+        false,
+      ),
+    ),
+    http.get(
+      "*/api/meta",
+      guarded(db, () => HttpResponse.json<Meta>(db.meta)),
+    ),
+    http.get(
+      "*/api/library/stats",
+      guarded(db, () => HttpResponse.json<LibraryStats>(db.stats())),
+    ),
+
+    // ---------- 资源 ----------
+    http.post(
+      "*/api/assets/query",
+      guarded(db, async ({ request }) => {
+        const q = await json<AssetQuery>(request);
+        if (!q.filter || typeof q.filter !== "object") {
+          throw new MockHttpError(400, "invalid_request", "filter required");
+        }
+        return HttpResponse.json<AssetPage>(db.queryAssets(q));
+      }),
+    ),
+    http.post(
+      "*/api/assets/trash",
+      guarded(db, async ({ request }) => {
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>({ count: db.trash(sel) });
+      }),
+    ),
+    http.post(
+      "*/api/assets/restore",
+      guarded(db, async ({ request }) => {
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>({ count: db.restore(sel) });
+      }),
+    ),
+    http.get(
+      "*/api/assets/:asset_id",
+      guarded(db, ({ params }) => HttpResponse.json<AssetDetail>(db.getAsset(assetId(params)))),
+    ),
+    http.patch(
+      "*/api/assets/:asset_id",
+      guarded(db, async ({ request, params }) => {
+        const id = assetId(params);
+        const body = await json<AssetPatch>(request);
+        if (typeof body.title !== "string")
+          throw new MockHttpError(400, "invalid_request", "title required");
+        return HttpResponse.json<AssetDetail>(db.patchAsset(id, body.title));
+      }),
+    ),
+    http.post(
+      "*/api/trash/empty",
+      guarded(db, () => HttpResponse.json<Job>(db.emptyTrash(), { status: 202 })),
+    ),
+
+    // ---------- 集合 ----------
+    http.get(
+      "*/api/collections",
+      guarded(db, () => HttpResponse.json<CollectionList>({ items: db.listCollections() })),
+    ),
+    http.post(
+      "*/api/collections",
+      guarded(db, async ({ request }) => {
+        const body = await json<CollectionCreate>(request);
+        if (body.kind !== "manual" && body.kind !== "smart") {
+          throw new MockHttpError(400, "invalid_request", "invalid kind");
+        }
+        return HttpResponse.json(db.createCollection(body), { status: 201 });
+      }),
+    ),
+    http.patch(
+      "*/api/collections/:collection_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "collection_id");
+        const body = await json<CollectionPatch>(request);
+        return HttpResponse.json(db.patchCollection(id, body));
+      }),
+    ),
+    http.delete(
+      "*/api/collections/:collection_id",
+      guarded(db, ({ params }) => {
+        db.deleteCollection(ulidParam(params, "collection_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/collections/:collection_id/members/add",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "collection_id");
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>({ count: db.members(id, sel, "add") });
+      }),
+    ),
+    http.post(
+      "*/api/collections/:collection_id/members/remove",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "collection_id");
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>({ count: db.members(id, sel, "remove") });
+      }),
+    ),
+
+    // ---------- 导入 ----------
+    http.get(
+      "*/api/imports/roots",
+      guarded(db, () => HttpResponse.json<ImportRoots>({ roots: db.roots })),
+    ),
+    http.post(
+      "*/api/imports/paths",
+      guarded(db, async ({ request }) => {
+        const body = await json<PathImportRequest>(request);
+        return HttpResponse.json<Job>(db.importPaths(body), { status: 202 });
+      }),
+    ),
+    http.post(
+      "*/api/imports/uploads",
+      guarded(db, async ({ request }) => {
+        const text = await request.text();
+        const body = (text ? JSON.parse(text) : {}) as UploadSessionCreate;
+        return HttpResponse.json<UploadSession>(
+          db.createUploadSession(body.collection_id, body.expected_files),
+          { status: 201 },
+        );
+      }),
+    ),
+    http.post(
+      "*/api/imports/uploads/:session_id/files",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "session_id");
+        const body = await request.arrayBuffer();
+        const parts = parseMultipart(body, request.headers.get("content-type"));
+        if (!parts) throw new MockHttpError(400, "invalid_request", "multipart body required");
+        const files = parts
+          .filter((p) => p.name === "file" && p.filename !== null)
+          .map(
+            (p) =>
+              new File([p.data as Uint8Array<ArrayBuffer>], p.filename ?? "", {
+                type: p.contentType ?? "",
+              }),
+          );
+        const bytes = body.byteLength;
+        return HttpResponse.json<UploadBatchResult>({ received: db.uploadFiles(id, files, bytes) });
+      }),
+    ),
+    http.post(
+      "*/api/imports/uploads/:session_id/finish",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Job>(db.finishUpload(ulidParam(params, "session_id"))),
+      ),
+    ),
+
+    // ---------- 任务 ----------
+    http.get(
+      "*/api/jobs",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const status = enumList<JobStatus>(url, "status", JOB_STATUSES);
+        const limit = intParam(url, "limit", 100);
+        const withFailed = url.searchParams.get("with_failed_items");
+        if (withFailed !== null && withFailed !== "true" && withFailed !== "false") {
+          throw new MockHttpError(400, "invalid_request", "with_failed_items must be a boolean");
+        }
+        return HttpResponse.json<JobPage>(
+          db.listJobs(status, limit, url.searchParams.get("cursor"), withFailed === "true"),
+        );
+      }),
+    ),
+    http.delete(
+      "*/api/jobs/finished",
+      guarded(db, () => HttpResponse.json<CountResult>({ count: db.clearFinished() })),
+    ),
+    http.get(
+      "*/api/jobs/:job_id",
+      guarded(db, ({ params }) => HttpResponse.json<Job>(db.getJob(ulidParam(params, "job_id")))),
+    ),
+    http.delete(
+      "*/api/jobs/:job_id",
+      guarded(db, ({ params }) => {
+        db.deleteJob(ulidParam(params, "job_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.get(
+      "*/api/jobs/:job_id/items",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "job_id");
+        const url = new URL(request.url);
+        const status = enumList<JobItemStatus>(url, "status", JOB_ITEM_STATUSES);
+        const limit = intParam(url, "limit", 200);
+        return HttpResponse.json<JobItemPage>(
+          db.listJobItems(id, status, limit, url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/jobs/:job_id/cancel",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Job>(db.cancelJob(ulidParam(params, "job_id"))),
+      ),
+    ),
+    http.post(
+      "*/api/jobs/:job_id/retry",
+      guarded(db, ({ params }) => HttpResponse.json<Job>(db.retryJob(ulidParam(params, "job_id")))),
+    ),
+
+    // ---------- 媒体 ----------
+    http.get(
+      "*/media/thumbs/:asset_id",
+      guarded(db, async ({ request, params }) => {
+        const id = assetId(params);
+        const url = new URL(request.url);
+        const size = intParam(url, "size", 256);
+        if (size !== 256 && size !== 512)
+          throw new MockHttpError(400, "invalid_request", "size must be 256 or 512");
+        const src = db.mediaSource(id);
+        // 合成资源按「画面变体 × 宽高 × 尺寸」缓存，滚动 10 万条时不必逐张绘制；上传的真实图片按资源缓存
+        const key = src.blob
+          ? `${id}:${size}`
+          : `v${src.seed % THUMB_VARIANTS}:${src.width}x${src.height}:${size}`;
+        const body = await thumbs.get(key, () =>
+          renderThumbnail(src.blob ? src : { ...src, seed: src.seed % THUMB_VARIANTS }, size),
+        );
+        return binary(body, "image/jpeg");
+      }),
+    ),
+    http.get(
+      "*/media/originals/:asset_id",
+      guarded(db, async ({ params }) => {
+        const src = db.mediaSource(assetId(params));
+        const body = await renderOriginal(src, src.mime);
+        return binary(body, src.blob?.type || src.mime);
+      }),
+    ),
+
+    // ---------- 实时事件 ----------
+    events.addEventListener("connection", ({ client }) => {
+      if (!db.authenticated) {
+        client.close(1008, "unauthorized");
+        return;
+      }
+      const unsubscribe = db.subscribe((event) => client.send(JSON.stringify(event)));
+      client.addEventListener("close", unsubscribe);
+    }),
+  ];
+}
