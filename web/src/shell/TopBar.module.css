@@ -1,0 +1,131 @@
+.topbar {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding: 0 var(--space-5) 0 var(--space-3);
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+/* 面包屑区域宽度固定，使全局搜索固定在 x=568（design/ui-v1/NOTES.md） */
+.left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  width: 556px;
+  flex: none;
+  min-width: 0;
+}
+
+.right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  padding-left: var(--space-5);
+  border-left: 1px solid var(--border-default);
+  height: 20px;
+}
+
+.crumb {
+  color: var(--text-secondary);
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--font-size-md);
+}
+
+a.crumb:hover {
+  color: var(--text-primary);
+}
+
+.crumbCurrent {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.crumbSep {
+  width: 12px;
+  height: 12px;
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  width: 360px;
+  flex: 0 1 360px;
+  min-width: 160px;
+  height: var(--control-h-md);
+  padding: 0 var(--space-3) 0 var(--space-4);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.search:focus-within {
+  border-color: var(--focus-ring);
+}
+
+.searchIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.searchInput {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: var(--font-size-md);
+}
+
+.searchInput::placeholder {
+  color: var(--text-tertiary);
+}
+
+.searchInput::-webkit-search-cancel-button {
+  filter: grayscale(1);
+}
+
+.issues {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--control-h-md);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--issue-bg);
+  color: var(--issue-default);
+  font-size: var(--font-size-sm);
+}
+
+.issues svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 1100px) {
+  .left {
+    width: auto;
+    flex: 1 1 auto;
+  }
+}

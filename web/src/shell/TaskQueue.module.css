@@ -1,0 +1,286 @@
+.indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--control-h-md);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+
+.indicator:hover,
+.indicatorOpen {
+  background: var(--bg-hover);
+}
+
+.indicatorIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-secondary);
+}
+
+.spinning {
+  composes: spin from "../components/ui.module.css";
+}
+
+.indicatorText {
+  white-space: nowrap;
+}
+
+.failedBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--issue-default);
+  color: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1;
+}
+
+.chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  max-height: min(640px, calc(100vh - 80px));
+}
+
+.panelHeader {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+  padding: var(--space-5) var(--space-5) var(--space-4);
+}
+
+.panelTitle {
+  font-weight: var(--font-weight-semibold);
+  font-size: var(--font-size-md);
+}
+
+.panelSummary {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+}
+
+.groups {
+  overflow: auto;
+  min-height: 0;
+}
+
+.empty {
+  padding: var(--space-6) var(--space-5);
+  color: var(--text-tertiary);
+}
+
+.group {
+  padding: var(--space-3) 0 var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.groupHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-5);
+  height: 24px;
+}
+
+.groupTitle {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.groupTitleFailed {
+  color: var(--issue-default);
+}
+
+.groupCount {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+.groupAction {
+  margin-left: auto;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-5);
+}
+
+.rowMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rowHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.rowDetail {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.rowActions {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.jobTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  flex: 1;
+}
+
+.jobIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--text-secondary);
+  flex: none;
+}
+
+.jobKind {
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.dotSep {
+  color: var(--text-tertiary);
+}
+
+.jobSubject {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.resource {
+  flex: none;
+  height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--text-secondary);
+}
+
+.meta {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.runningDetail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  padding-top: var(--space-1);
+}
+
+.failedDetail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+}
+
+.errorBox {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--issue-bg);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  min-width: 0;
+}
+
+.errorBox svg {
+  width: 12px;
+  height: 12px;
+  color: var(--issue-default);
+  flex: none;
+}
+
+.errorMore {
+  color: var(--text-tertiary);
+  margin-left: auto;
+  flex: none;
+}
+
+.inlineActions {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: 40px;
+  padding: 0 var(--space-5);
+  border-top: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  text-align: left;
+  flex: none;
+}
+
+.footer:hover {
+  background: var(--bg-hover);
+}
+
+.footer svg {
+  width: 14px;
+  height: 14px;
+  color: var(--text-secondary);
+}
+
+.footerArrow {
+  margin-left: auto;
+}

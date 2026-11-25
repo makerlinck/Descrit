@@ -1,0 +1,189 @@
+// 顶栏：Logo 菜单 · 面包屑 · 全局搜索 · 任务队列 · 问题计数（docs/07 §3，design/ui-v1）。
+import { ChevronRight, Search, TriangleAlert } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { useAsset, useCollections, useLibraryStats } from "../api/hooks";
+import type { Collection } from "../api/types";
+import { cx, Kbd } from "../components/ui";
+import { t } from "../i18n/zh";
+import { TEXT_MAX_LENGTH } from "../lib/filterQuery";
+import { modLabel } from "../lib/keys";
+import { LogoMenu } from "./LogoMenu";
+import { TaskQueue } from "./TaskQueue";
+import s from "./TopBar.module.css";
+
+interface Crumb {
+  label: string;
+  to: string | null;
+}
+
+export function collectionPath(collections: readonly Collection[], id: string): Collection[] {
+  const byId = new Map(collections.map((c) => [c.collection_id, c]));
+  const out: Collection[] = [];
+  const seen = new Set<string>();
+  let cur = byId.get(id);
+  while (cur && !seen.has(cur.collection_id)) {
+    seen.add(cur.collection_id);
+    out.unshift(cur);
+    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+  }
+  return out;
+}
+
+function useBreadcrumbs(): Crumb[] {
+  const { pathname } = useLocation();
+  const [params] = useSearchParams();
+  const collections = useCollections();
+  const assetId = params.get("asset");
+  const asset = useAsset(pathname.startsWith("/library") ? assetId : null);
+  return useMemo(() => {
+    if (pathname.startsWith("/jobs")) return [{ label: t.jobs.centerTitle, to: null }];
+    const crumbs: Crumb[] = [{ label: t.library.title, to: "/library" }];
+    if (pathname === "/library/trash")
+      crumbs.push({ label: t.library.trash, to: "/library/trash" });
+    const m = /^\/library\/collections\/([^/]+)/.exec(pathname);
+    if (m?.[1] && collections.data) {
+      for (const c of collectionPath(collections.data, m[1])) {
+        crumbs.push({ label: c.name, to: `/library/collections/${c.collection_id}` });
+      }
+    }
+    if (assetId && asset.data) crumbs.push({ label: asset.data.title, to: null });
+    return crumbs;
+  }, [pathname, collections.data, assetId, asset.data]);
+}
+
+function Breadcrumbs() {
+  const crumbs = useBreadcrumbs();
+  const { search } = useLocation();
+  return (
+    <nav className={s.breadcrumbs} aria-label={t.shell.breadcrumbLabel}>
+      {crumbs.map((c, i) => {
+        const last = i === crumbs.length - 1;
+        return (
+          <Fragment key={`${c.to ?? "current"}:${c.label}`}>
+            {i > 0 ? <ChevronRight className={s.crumbSep} aria-hidden="true" /> : null}
+            {c.to && !last ? (
+              <Link
+                className={s.crumb}
+                to={c.to + (c.to.startsWith("/library") ? stripAsset(search) : "")}
+              >
+                {c.label}
+              </Link>
+            ) : (
+              <span
+                className={cx(s.crumb, last && s.crumbCurrent)}
+                aria-current={last ? "page" : undefined}
+              >
+                {c.label}
+              </span>
+            )}
+          </Fragment>
+        );
+      })}
+    </nav>
+  );
+}
+
+function stripAsset(search: string): string {
+  const p = new URLSearchParams(search);
+  p.delete("asset");
+  const q = p.toString();
+  return q ? `?${q}` : "";
+}
+
+/** 全局搜索：M1 作用于资源库的 text 筛选（地址栏参数 q） */
+function GlobalSearch() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const urlText = params.get("q") ?? "";
+  const onLibrary = location.pathname.startsWith("/library");
+  const [value, setValue] = useState(onLibrary ? urlText : "");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (document.activeElement !== inputRef.current) setValue(onLibrary ? urlText : "");
+  }, [urlText, onLibrary]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const apply = (text: string) => {
+    const base = onLibrary ? location.pathname : "/library";
+    const next = new URLSearchParams(onLibrary ? location.search : "");
+    if (text.trim()) next.set("q", text.trim().slice(0, TEXT_MAX_LENGTH));
+    else next.delete("q");
+    next.delete("asset");
+    const q = next.toString();
+    navigate(`${base}${q ? `?${q}` : ""}`, { replace: onLibrary });
+  };
+
+  return (
+    <search className={s.search}>
+      <Search className={s.searchIcon} aria-hidden="true" />
+      <input
+        ref={inputRef}
+        className={s.searchInput}
+        type="search"
+        aria-label={t.shell.searchLabel}
+        placeholder={t.shell.searchPlaceholder}
+        value={value}
+        maxLength={TEXT_MAX_LENGTH}
+        onChange={(e) => {
+          const v = e.target.value;
+          setValue(v);
+          if (!onLibrary) return;
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = setTimeout(() => apply(v), 250);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            if (timer.current) clearTimeout(timer.current);
+            apply(value);
+          } else if (e.key === "Escape") {
+            e.currentTarget.blur();
+          }
+        }}
+      />
+      <Kbd>{`${modLabel}K`}</Kbd>
+    </search>
+  );
+}
+
+function IssueCount() {
+  const stats = useLibraryStats();
+  const count = stats.data?.with_issues ?? 0;
+  if (count === 0) return null;
+  return (
+    <span className={s.issues}>
+      <TriangleAlert aria-hidden="true" />
+      {t.shell.issues(count)}
+    </span>
+  );
+}
+
+export function TopBar() {
+  return (
+    <header className={s.topbar}>
+      <div className={s.left}>
+        <LogoMenu />
+        <Breadcrumbs />
+      </div>
+      <GlobalSearch />
+      <div className={s.right}>
+        <TaskQueue />
+        <IssueCount />
+      </div>
+    </header>
+  );
+}

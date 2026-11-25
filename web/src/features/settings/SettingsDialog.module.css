@@ -1,0 +1,170 @@
+/* 960×640，各分区共用同一尺寸（design/ui-v1/NOTES.md「S10 设置弹窗」） */
+.dialog {
+  display: flex;
+  width: 960px;
+  height: 640px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+  overflow: hidden;
+}
+
+.sidebar {
+  width: 220px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-5) var(--space-4);
+  background: var(--bg-app);
+  border-right: 1px solid var(--border-default);
+}
+
+.sidebarTitle {
+  margin: 0 0 var(--space-5);
+  padding: var(--space-2) var(--space-3) 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+}
+
+.sectionItem {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  height: 32px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  text-align: left;
+}
+
+.sectionItem svg {
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+}
+
+.sectionItem:hover {
+  background: var(--bg-hover);
+}
+
+.sectionActive,
+.sectionActive:hover {
+  background: var(--bg-active-item);
+}
+
+.sectionActive::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent-default);
+}
+
+.separator {
+  height: 1px;
+  margin: var(--space-4) var(--space-3);
+  background: var(--border-default);
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  height: 56px;
+  padding: 0 var(--space-5) 0 var(--space-8);
+  border-bottom: 1px solid var(--border-default);
+  flex: none;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-semibold);
+}
+
+.headerActions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.body {
+  flex: 1;
+  overflow: auto;
+  padding: var(--space-5) var(--space-8);
+}
+
+.rows {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  min-height: 60px;
+  padding: var(--space-5) 0;
+  border-bottom: 1px solid var(--border-default);
+}
+
+.rowAbout {
+  min-height: 44px;
+  padding: var(--space-4) 0;
+}
+
+.label {
+  width: 160px;
+  flex: none;
+  font-weight: var(--font-weight-medium);
+}
+
+.labelAbout {
+  width: 120px;
+  flex: none;
+  font-weight: var(--font-weight-medium);
+}
+
+.value {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+
+.valueMono {
+  composes: value;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.about {
+  display: flex;
+  flex-direction: column;
+}
+
+.lockup {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-4) 0 var(--space-6);
+  border-bottom: 1px solid var(--border-default);
+}
