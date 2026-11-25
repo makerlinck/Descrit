@@ -1,0 +1,87 @@
+//! 实时事件：`GET /api/events` 升级为 WebSocket，服务端推送契约 `Event`。
+
+use axum::extract::State;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use descrit_app::Event;
+use descrit_domain::AssetId;
+use descrit_query::JobView;
+use serde::Serialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::error::{ApiError, ApiResult};
+use crate::{ApiState, auth, blocking};
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum WireEvent {
+    #[serde(rename = "job.updated")]
+    JobUpdated { job: Box<JobView> },
+    #[serde(rename = "assets.changed")]
+    AssetsChanged { asset_ids: Vec<AssetId> },
+    #[serde(rename = "collections.changed")]
+    CollectionsChanged,
+    #[serde(rename = "library.changed")]
+    LibraryChanged,
+}
+
+pub async fn subscribe(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> ApiResult<Response> {
+    if !auth::handshake_origin_allowed(&s.hosts, &headers) {
+        return Err(ApiError::forbidden("origin not allowed"));
+    }
+    let upgrade =
+        upgrade.map_err(|e| ApiError::invalid(format!("websocket upgrade required: {e}")))?;
+    Ok(upgrade.on_upgrade(move |socket| forward(s, socket)))
+}
+
+/// 任务事件按 ID 补全为完整的 Job；任务已被删除时跳过。
+async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
+    Ok(Some(match event {
+        Event::JobUpdated(id) => {
+            let s = s.clone();
+            match blocking(move || Ok(s.queries.job(id)?)).await? {
+                Some(job) => WireEvent::JobUpdated { job: Box::new(job) },
+                None => return Ok(None),
+            }
+        }
+        Event::AssetsChanged(asset_ids) => WireEvent::AssetsChanged { asset_ids },
+        Event::CollectionsChanged => WireEvent::CollectionsChanged,
+        Event::LibraryChanged => WireEvent::LibraryChanged,
+    }))
+}
+
+async fn forward(s: ApiState, mut socket: WebSocket) {
+    let mut rx = s.events.subscribe();
+    loop {
+        tokio::select! {
+            received = rx.recv() => match received {
+                Ok(event) => {
+                    let text = match wire(&s, event).await {
+                        Ok(Some(e)) => serde_json::to_string(&e).expect("event serializes"),
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!(error = %e.message, "failed to build event");
+                            continue;
+                        }
+                    };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                // 客户端跟不上时断开：重连后由客户端重新拉取可见数据
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {} // 客户端不发送业务消息
+            },
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}
