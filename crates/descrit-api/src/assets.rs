@@ -66,7 +66,7 @@ pub enum Selection {
         ids: Vec<AssetId>,
     },
     Filter {
-        filter: AssetFilter,
+        filter: Box<AssetFilter>,
         #[serde(default)]
         except: Vec<AssetId>,
     },

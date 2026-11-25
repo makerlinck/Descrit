@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Multipart, Path, Request};
 use axum::http::request::Parts;
-use descrit_domain::{AssetId, IdError};
+use descrit_domain::{AssetId, IdError, TermId, valid_model_id};
 use serde::de::DeserializeOwned;
 
 use crate::error::{ApiError, ApiResult};
@@ -53,6 +53,46 @@ impl<S: Send + Sync> FromRequest<S> for ApiMultipart {
             Err(e) => Err(ApiError::invalid(e.body_text())),
         }
     }
+}
+
+/// 两个路径参数（原样的字符串）。无法解码时返回 404 `not_found`。
+pub struct PathParams2(pub String, pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for PathParams2 {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<(String, String)>::from_request_parts(parts, state).await {
+            Ok(Path((a, b))) => Ok(Self(a, b)),
+            Err(_) => Err(ApiError::not_found("invalid path parameter")),
+        }
+    }
+}
+
+/// `term_id`：正整数，否则 404。
+pub fn term_id(raw: &str) -> ApiResult<TermId> {
+    TermId::parse(raw).ok_or_else(|| ApiError::not_found(format!("term {raw}")))
+}
+
+/// `model_id`：模型目录名的格式，否则 404。
+pub fn model_id(raw: &str) -> ApiResult<String> {
+    if valid_model_id(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(ApiError::not_found(format!("model {raw}")))
+    }
+}
+
+/// `revision`：不小于 1 的整数（十进制，不带符号与前导零），否则 404。
+pub fn revision(raw: &str) -> ApiResult<u64> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 18
+        && !raw.starts_with('0')
+        && raw.bytes().all(|b| b.is_ascii_digit());
+    raw.parse::<u64>()
+        .ok()
+        .filter(|_| valid)
+        .ok_or_else(|| ApiError::not_found(format!("revision {raw}")))
 }
 
 pub fn asset_id(raw: &str) -> ApiResult<AssetId> {

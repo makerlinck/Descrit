@@ -1,4 +1,4 @@
-//! 错误响应：`{"error": {"code", "message"}}`。
+//! 错误响应：`{"error": {"code", "message", "details?"}}`。
 
 use axum::Json;
 use axum::extract::Request;
@@ -6,15 +6,18 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use descrit_app::AppError;
-use descrit_domain::ErrorCode;
+use descrit_domain::{DomainError, ErrorCode};
 use descrit_query::QueryError;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: ErrorCode,
     pub message: String,
+    /// 供界面使用的字段见契约 `ErrorCode` 的说明（如 `revision_conflict` 的 `current_revision`）
+    pub details: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -26,6 +29,8 @@ struct Body<'a> {
 struct Inner<'a> {
     code: ErrorCode,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a Value>,
 }
 
 impl ApiError {
@@ -34,7 +39,20 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// 请求中某个字段不合法（`details.path`）。
+    pub fn invalid_at(path: impl Into<String>, message: impl Into<String>) -> Self {
+        let path = path.into();
+        let message = format!("{path}: {}", message.into());
+        Self::invalid(message).with_details(json!({ "path": path }))
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -83,6 +101,7 @@ impl IntoResponse for ApiError {
             error: Inner {
                 code: self.code,
                 message: &self.message,
+                details: self.details.as_ref(),
             },
         };
         (self.status, Json(body)).into_response()
@@ -93,14 +112,28 @@ impl From<AppError> for ApiError {
     fn from(e: AppError) -> Self {
         let status = match &e {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::Invalid(_) => StatusCode::BAD_REQUEST,
-            AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::Invalid(_) | AppError::InvalidAt { .. } => StatusCode::BAD_REQUEST,
+            AppError::Conflict(_)
+            | AppError::RevisionConflict { .. }
+            | AppError::TermExists { .. }
+            | AppError::NearDuplicate { .. }
+            | AppError::ModelUnavailable { .. } => StatusCode::CONFLICT,
             AppError::PathNotAllowed(_) => StatusCode::FORBIDDEN,
             AppError::Store(_) | AppError::Io(_) | AppError::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        Self::new(status, e.code(), e.to_string())
+        let details = match &e {
+            AppError::InvalidAt { path, .. } => Some(json!({ "path": path })),
+            AppError::RevisionConflict { current } => Some(json!({ "current_revision": current })),
+            AppError::TermExists { term_id, .. } => Some(json!({ "term_id": term_id })),
+            AppError::NearDuplicate { term_ids, .. } => Some(json!({ "term_ids": term_ids })),
+            AppError::ModelUnavailable { problem, .. } => Some(json!({ "problem": problem })),
+            _ => None,
+        };
+        let mut out = Self::new(status, e.code(), e.to_string());
+        out.details = details;
+        out
     }
 }
 
@@ -110,6 +143,12 @@ impl From<QueryError> for ApiError {
             QueryError::Invalid(m) => Self::invalid(m),
             other => Self::internal(other.to_string()),
         }
+    }
+}
+
+impl From<DomainError> for ApiError {
+    fn from(e: DomainError) -> Self {
+        AppError::from(e).into()
     }
 }
 

@@ -1,0 +1,339 @@
+//! 标注：提供方、运行标注任务；模型注册表、重新扫描、测试推理；自动填充来源设置。
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use descrit_app::{
+    AnnotateRequest, AutofillPatch, ManifestSource, ModelRegistry, RunRequest, TagCategory,
+};
+use descrit_domain::{
+    AssetId, ExecutionProvider, ModelProblem, PROVIDER_WD14, ProposalKind, Rating, RatingScores,
+};
+use descrit_query::{JobView, SettingsView};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::assets::Selection;
+use crate::error::{ApiError, ApiResult};
+use crate::extract::{ApiJson, PathParam, model_id};
+use crate::{ApiState, blocking};
+
+#[derive(Serialize)]
+pub struct AnnotatorView {
+    provider: &'static str,
+    kinds: Vec<ProposalKind>,
+    available: bool,
+}
+
+#[derive(Serialize)]
+pub struct AnnotatorList {
+    items: Vec<AnnotatorView>,
+}
+
+pub async fn annotators(State(s): State<ApiState>) -> ApiResult<Json<AnnotatorList>> {
+    blocking(move || {
+        Ok(Json(AnnotatorList {
+            items: s
+                .app
+                .annotators()
+                .into_iter()
+                .map(|a| AnnotatorView {
+                    provider: a.provider,
+                    kinds: a.kinds,
+                    available: a.available,
+                })
+                .collect(),
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunBody {
+    provider: String,
+    model_id: String,
+    #[serde(default)]
+    kinds: Option<Vec<ProposalKind>>,
+    #[serde(default)]
+    general_threshold: Option<f64>,
+    #[serde(default)]
+    character_threshold: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotateBody {
+    selection: Selection,
+    runs: Vec<RunBody>,
+}
+
+pub async fn annotate(
+    State(s): State<ApiState>,
+    ApiJson(body): ApiJson<AnnotateBody>,
+) -> ApiResult<(StatusCode, Json<JobView>)> {
+    blocking(move || {
+        let assets = body.selection.resolve(&s)?;
+        let runs = body
+            .runs
+            .into_iter()
+            .map(|r| RunRequest {
+                provider: r.provider,
+                model_id: r.model_id,
+                kinds: r.kinds,
+                general_threshold: r.general_threshold,
+                character_threshold: r.character_threshold,
+            })
+            .collect();
+        let id = s.app.annotate(AnnotateRequest { assets, runs })?;
+        Ok((StatusCode::ACCEPTED, crate::jobs::view(&s, id)?))
+    })
+    .await
+}
+
+// ---------- 模型 ----------
+
+#[derive(Serialize)]
+struct RuntimeView {
+    status: &'static str,
+    problem: Option<ModelProblem>,
+    version: Option<String>,
+    library_path: Option<String>,
+    execution_providers: Vec<ExecutionProvider>,
+    active: Option<ExecutionProvider>,
+}
+
+#[derive(Serialize)]
+struct ThresholdsView {
+    general: f64,
+    character: f64,
+}
+
+#[derive(Serialize)]
+struct ModelView {
+    model_id: String,
+    name: String,
+    task: &'static str,
+    provider: &'static str,
+    status: &'static str,
+    problem: Option<ModelProblem>,
+    manifest: &'static str,
+    path: String,
+    sha256: Option<String>,
+    input_size: Option<u32>,
+    tag_count: Option<u64>,
+    thresholds: ThresholdsView,
+    vocabulary_imported: bool,
+    loaded: bool,
+    license: Option<String>,
+    source_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ModelList {
+    models_dir: String,
+    runtime: RuntimeView,
+    items: Vec<ModelView>,
+}
+
+fn status(problem: Option<ModelProblem>) -> &'static str {
+    if problem.is_none() {
+        "available"
+    } else {
+        "unavailable"
+    }
+}
+
+fn model_list(registry: ModelRegistry, imported: &HashSet<String>) -> ModelList {
+    let items = registry
+        .models
+        .iter()
+        .map(|m| {
+            let problem = registry.problem(m);
+            ModelView {
+                model_id: m.model_id.clone(),
+                name: m.name.clone(),
+                task: "tagger",
+                provider: PROVIDER_WD14,
+                status: status(problem),
+                problem,
+                manifest: match m.manifest {
+                    ManifestSource::File => "file",
+                    ManifestSource::Inferred => "inferred",
+                },
+                path: m.path.clone(),
+                sha256: m.sha256.clone(),
+                input_size: m.input_size,
+                tag_count: m.tag_count,
+                thresholds: ThresholdsView {
+                    general: m.thresholds.general,
+                    character: m.thresholds.character,
+                },
+                vocabulary_imported: m
+                    .tags_sha256
+                    .as_ref()
+                    .is_some_and(|sha| imported.contains(sha)),
+                loaded: m.loaded,
+                license: m.license.clone(),
+                source_url: m.source_url.clone(),
+            }
+        })
+        .collect();
+    let runtime = registry.runtime;
+    ModelList {
+        models_dir: registry.models_dir,
+        runtime: RuntimeView {
+            status: status(runtime.problem),
+            problem: runtime.problem,
+            version: runtime.version,
+            library_path: runtime.library_path,
+            execution_providers: runtime.execution_providers,
+            active: runtime.active,
+        },
+        items,
+    }
+}
+
+pub async fn models(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
+    blocking(move || {
+        let imported = s.queries.imported_vocabularies()?;
+        Ok(Json(model_list(s.app.model_registry(), &imported)))
+    })
+    .await
+}
+
+pub async fn rescan(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
+    blocking(move || {
+        let registry = s.app.rescan_models();
+        let imported = s.queries.imported_vocabularies()?;
+        Ok(Json(model_list(registry, &imported)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTestRequest {
+    #[serde(default)]
+    asset_id: Option<AssetId>,
+}
+
+#[derive(Serialize)]
+struct TestTag {
+    name: String,
+    category: &'static str,
+    confidence: f64,
+}
+
+#[derive(Serialize)]
+struct TestRating {
+    value: Rating,
+    scores: RatingScores,
+}
+
+#[derive(Serialize)]
+pub struct ModelTestResult {
+    execution_provider: ExecutionProvider,
+    load_ms: f64,
+    run_ms: f64,
+    tags: Vec<TestTag>,
+    rating: TestRating,
+}
+
+pub async fn test_model(
+    State(s): State<ApiState>,
+    PathParam(raw): PathParam,
+    ApiJson(body): ApiJson<ModelTestRequest>,
+) -> ApiResult<Json<ModelTestResult>> {
+    let id = model_id(&raw)?;
+    blocking(move || {
+        let t = s.app.test_model(&id, body.asset_id.as_ref())?;
+        Ok(Json(ModelTestResult {
+            execution_provider: t.execution_provider,
+            load_ms: t.load_ms,
+            run_ms: t.run_ms,
+            tags: t
+                .tags
+                .into_iter()
+                .map(|tag| TestTag {
+                    name: tag.name,
+                    category: match tag.category {
+                        TagCategory::General => "general",
+                        TagCategory::Character => "character",
+                    },
+                    confidence: tag.confidence,
+                })
+                .collect(),
+            rating: TestRating {
+                value: t.rating,
+                scores: t.scores,
+            },
+        }))
+    })
+    .await
+}
+
+// ---------- 设置 ----------
+
+pub async fn get_settings(State(s): State<ApiState>) -> ApiResult<Json<SettingsView>> {
+    blocking(move || Ok(Json(s.queries.settings()?))).await
+}
+
+/// 区分「未提供」与「显式为 null」。
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutofillPatchBody {
+    #[serde(default, deserialize_with = "present")]
+    tags: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    rating: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    nl: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    items: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatchBody {
+    #[serde(default)]
+    autofill: Option<AutofillPatchBody>,
+}
+
+pub async fn patch_settings(
+    State(s): State<ApiState>,
+    ApiJson(body): ApiJson<SettingsPatchBody>,
+) -> ApiResult<Json<SettingsView>> {
+    let Some(autofill) = body.autofill else {
+        return Err(ApiError::invalid("patch must contain at least one field"));
+    };
+    if autofill.tags.is_none()
+        && autofill.rating.is_none()
+        && autofill.nl.is_none()
+        && autofill.items.is_none()
+    {
+        return Err(ApiError::invalid_at(
+            "autofill",
+            "patch must contain at least one field",
+        ));
+    }
+    blocking(move || {
+        let autofill = s.app.patch_settings(AutofillPatch {
+            tags: autofill.tags,
+            rating: autofill.rating,
+            nl: autofill.nl,
+            items: autofill.items,
+        })?;
+        Ok(Json(SettingsView { autofill }))
+    })
+    .await
+}

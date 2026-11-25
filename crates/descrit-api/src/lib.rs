@@ -1,7 +1,9 @@
 //! HTTP / WebSocket 传输层：路由、鉴权、请求与响应结构。写经过 `descrit-app` 的用例，读经过 `descrit-query`。
 
+mod annotate;
 mod assets;
 mod auth;
+mod baselines;
 mod collections;
 mod error;
 mod events;
@@ -10,9 +12,11 @@ mod imports;
 mod jobs;
 mod media;
 mod system;
+mod terms;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -40,7 +44,16 @@ pub struct ApiConfig {
     pub web_dir: Option<PathBuf>,
     /// 单次 files 请求中文件字节数的上限（`Meta.limits.max_upload_batch_bytes`）
     pub max_upload_batch_bytes: u64,
+    /// 会话空闲多久后失效（`session_idle_minutes`）
+    pub session_idle: Duration,
+    /// 多久检查一次 WebSocket 连接的会话是否已过期（契约：失效后 60 秒内关闭）
+    pub session_sweep: Duration,
 }
+
+/// 默认的会话空闲期限：12 小时。
+pub const DEFAULT_SESSION_IDLE: Duration = Duration::from_secs(720 * 60);
+/// 默认的会话过期检查间隔。
+pub const DEFAULT_SESSION_SWEEP: Duration = Duration::from_secs(60);
 
 /// 单次 files 请求在文件字节数之外允许的 multipart 开销（边界、各部分的头）。
 const MULTIPART_OVERHEAD: u64 = 4 * 1024 * 1024;
@@ -63,12 +76,13 @@ impl ApiState {
         config: ApiConfig,
     ) -> Self {
         let hosts = auth::HostAllowList::new(&config.allowed_hosts);
+        let sessions = auth::Sessions::new(config.session_idle);
         Self {
             app,
             queries,
             events,
             config: Arc::new(config),
-            sessions: auth::Sessions::default(),
+            sessions,
             hosts,
         }
     }
@@ -147,6 +161,42 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/jobs/{job_id}/items", get(jobs::items))
         .route("/api/jobs/{job_id}/cancel", post(jobs::cancel))
         .route("/api/jobs/{job_id}/retry", post(jobs::retry))
+        .route("/api/terms", get(terms::list).post(terms::create))
+        .route("/api/terms/resolve", post(terms::resolve))
+        .route(
+            "/api/terms/{term_id}",
+            get(terms::get_one).patch(terms::patch_one),
+        )
+        .route(
+            "/api/assets/{asset_id}/baseline",
+            get(baselines::get_baseline).post(baselines::commit),
+        )
+        .route(
+            "/api/assets/{asset_id}/baseline/revisions",
+            get(baselines::revisions),
+        )
+        .route(
+            "/api/assets/{asset_id}/baseline/revisions/{revision}",
+            get(baselines::revision_detail),
+        )
+        .route("/api/nl/language", post(baselines::nl))
+        .route(
+            "/api/assets/{asset_id}/proposals",
+            get(baselines::proposals),
+        )
+        .route(
+            "/api/proposals/{proposal_id}/reject",
+            post(baselines::reject),
+        )
+        .route("/api/annotators", get(annotate::annotators))
+        .route("/api/annotate", post(annotate::annotate))
+        .route("/api/models", get(annotate::models))
+        .route("/api/models/rescan", post(annotate::rescan))
+        .route("/api/models/{model_id}/test", post(annotate::test_model))
+        .route(
+            "/api/settings",
+            get(annotate::get_settings).patch(annotate::patch_settings),
+        )
         .route("/api/events", get(events::subscribe))
         .route("/media/thumbs/{asset_id}", get(media::thumbnail))
         .route("/media/originals/{asset_id}", get(media::original))

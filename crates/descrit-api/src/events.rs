@@ -1,5 +1,8 @@
 //! 实时事件：`GET /api/events` 升级为 WebSocket，服务端推送契约 `Event`。
+//!
+//! 以会话 cookie 建立的连接在会话过期后关闭：每隔 `session_sweep` 检查一次（默认 60 秒）。
 
+use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -11,8 +14,15 @@ use descrit_query::JobView;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::auth::SessionId;
 use crate::error::{ApiError, ApiResult};
 use crate::{ApiState, auth, blocking};
+
+#[derive(Serialize)]
+struct BaselineRef {
+    asset_id: AssetId,
+    revision: u64,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
@@ -25,10 +35,19 @@ enum WireEvent {
     CollectionsChanged,
     #[serde(rename = "library.changed")]
     LibraryChanged,
+    #[serde(rename = "baseline.changed")]
+    BaselineChanged { items: Vec<BaselineRef> },
+    #[serde(rename = "proposals.changed")]
+    ProposalsChanged { asset_ids: Vec<AssetId> },
+    #[serde(rename = "terms.changed")]
+    TermsChanged,
+    #[serde(rename = "settings.changed")]
+    SettingsChanged,
 }
 
 pub async fn subscribe(
     State(s): State<ApiState>,
+    session: Option<Extension<SessionId>>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> ApiResult<Response> {
@@ -37,7 +56,8 @@ pub async fn subscribe(
     }
     let upgrade =
         upgrade.map_err(|e| ApiError::invalid(format!("websocket upgrade required: {e}")))?;
-    Ok(upgrade.on_upgrade(move |socket| forward(s, socket)))
+    let session = session.map(|Extension(id)| id.0);
+    Ok(upgrade.on_upgrade(move |socket| forward(s, socket, session)))
 }
 
 /// 任务事件按 ID 补全为完整的 Job；任务已被删除时跳过。
@@ -53,11 +73,22 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
         Event::AssetsChanged(asset_ids) => WireEvent::AssetsChanged { asset_ids },
         Event::CollectionsChanged => WireEvent::CollectionsChanged,
         Event::LibraryChanged => WireEvent::LibraryChanged,
+        Event::BaselineChanged(items) => WireEvent::BaselineChanged {
+            items: items
+                .into_iter()
+                .map(|(asset_id, revision)| BaselineRef { asset_id, revision })
+                .collect(),
+        },
+        Event::ProposalsChanged(asset_ids) => WireEvent::ProposalsChanged { asset_ids },
+        Event::TermsChanged => WireEvent::TermsChanged,
+        Event::SettingsChanged => WireEvent::SettingsChanged,
     }))
 }
 
-async fn forward(s: ApiState, mut socket: WebSocket) {
+async fn forward(s: ApiState, mut socket: WebSocket, session: Option<String>) {
     let mut rx = s.events.subscribe();
+    let mut sweep = tokio::time::interval(s.config.session_sweep);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             received = rx.recv() => match received {
@@ -81,6 +112,13 @@ async fn forward(s: ApiState, mut socket: WebSocket) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {} // 客户端不发送业务消息
             },
+            // 会话过期后关闭连接（Bearer token 建立的连接不受影响）
+            _ = sweep.tick(), if session.is_some() => {
+                if !session.as_deref().is_some_and(|id| s.sessions.alive(id)) {
+                    tracing::debug!("closing websocket of an expired session");
+                    break;
+                }
+            }
         }
     }
     let _ = socket.send(Message::Close(None)).await;

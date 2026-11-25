@@ -1,10 +1,14 @@
 //! 持久任务调度器：任务状态在 SQLite 中（经 app 的存储端口），这里只负责取任务、逐项执行与推送事件。
 //!
-//! - 资源类并发上限：M1 只有 cpu 类任务，上限为核数 − 1（至少 1）；
+//! - 资源类并发上限：cpu 为核数 − 1（至少 1），gpu 为 1；
+//! - 互斥（清空回收站与一切任务、标注任务之间）由 `App::claim_next` 判断；
 //! - 取消在两项之间生效（由 `App::run_job_step` 检查）；
 //! - 启动时把 running 的任务改回 queued，续跑未完成项；
-//! - 同一任务的进度事件至多每 250ms 推送一次；状态变化（开始、结束）立即推送。
+//! - 同一任务的进度事件至多每 250ms 推送一次；状态变化（开始、结束）立即推送；
+//! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals.changed）按批合并，同一任务至多每秒一条；
+//! - 定期取消空闲的上传会话、卸载空闲的模型会话。
 
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +39,13 @@ impl JobWaker for JobSignal {
 pub struct SchedulerConfig {
     /// cpu 类任务的并发上限
     pub cpu_slots: usize,
+    /// gpu 类任务的并发上限
+    pub gpu_slots: usize,
     /// 同一任务两次进度事件的最小间隔
     pub progress_interval: Duration,
-    /// 检查上传会话空闲超时的间隔
+    /// 同一任务两次带 ID 列表的事件（assets / baseline / proposals.changed）的最小间隔
+    pub batch_interval: Duration,
+    /// 检查上传会话与模型会话空闲超时的间隔
     pub upload_sweep_interval: Duration,
     /// 关闭时等待正在处理的项结束的最长时间；超时后不再等待，任务保持 running，下次启动时续跑
     pub shutdown_timeout: Duration,
@@ -48,9 +56,22 @@ impl Default for SchedulerConfig {
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         Self {
             cpu_slots: cores.saturating_sub(1).max(1),
+            gpu_slots: 1,
             progress_interval: Duration::from_millis(250),
+            batch_interval: Duration::from_secs(1),
             upload_sweep_interval: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl SchedulerConfig {
+    fn slots(&self, class: ResourceClass) -> usize {
+        match class {
+            ResourceClass::Cpu => self.cpu_slots,
+            ResourceClass::Gpu => self.gpu_slots,
+            // M2a 没有 net / llm 类任务
+            ResourceClass::Net | ResourceClass::Llm => 0,
         }
     }
 }
@@ -80,6 +101,8 @@ impl SchedulerHandle {
     }
 }
 
+const CLASSES: [ResourceClass; 2] = [ResourceClass::Cpu, ResourceClass::Gpu];
+
 impl Scheduler {
     pub fn new(
         app: Arc<App>,
@@ -103,6 +126,19 @@ impl Scheduler {
         SchedulerHandle { stop, signal, task }
     }
 
+    async fn sweep(&self) {
+        let app = self.app.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            let expired = app.expire_upload_sessions();
+            app.unload_idle_models();
+            expired
+        })
+        .await;
+        if let Ok(Err(e)) = swept {
+            tracing::error!(error = %e, "upload session sweep failed");
+        }
+    }
+
     async fn run(self, stop: Arc<AtomicBool>) {
         let app = self.app.clone();
         match tokio::task::spawn_blocking(move || app.recover_jobs()).await {
@@ -110,25 +146,26 @@ impl Scheduler {
             Ok(Err(e)) => tracing::error!(error = %e, "job recovery failed"),
             _ => {}
         }
-        let mut runners = JoinSet::new();
+        let mut runners: JoinSet<ResourceClass> = JoinSet::new();
+        let mut busy: HashMap<ResourceClass, usize> = HashMap::new();
         let mut last_sweep: Option<Instant> = None;
         while !stop.load(Ordering::SeqCst) {
             if last_sweep.is_none_or(|t| t.elapsed() >= self.config.upload_sweep_interval) {
                 last_sweep = Some(Instant::now());
-                let app = self.app.clone();
-                if let Ok(Err(e)) =
-                    tokio::task::spawn_blocking(move || app.expire_upload_sessions()).await
-                {
-                    tracing::error!(error = %e, "upload session sweep failed");
-                }
+                self.sweep().await;
             }
-            while runners.len() < self.config.cpu_slots && !stop.load(Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst) {
+                let free: Vec<ResourceClass> = CLASSES
+                    .into_iter()
+                    .filter(|c| busy.get(c).copied().unwrap_or(0) < self.config.slots(*c))
+                    .collect();
+                if free.is_empty() {
+                    break;
+                }
                 let app = self.app.clone();
-                let claimed =
-                    tokio::task::spawn_blocking(move || app.claim_next_job(&[ResourceClass::Cpu]))
-                        .await;
-                let id = match claimed {
-                    Ok(Ok(Some(id))) => id,
+                let claimed = tokio::task::spawn_blocking(move || app.claim_next(&free)).await;
+                let (id, class) = match claimed {
+                    Ok(Ok(Some(claimed))) => claimed,
                     Ok(Ok(None)) => break,
                     Ok(Err(e)) => {
                         tracing::error!(error = %e, "failed to claim job");
@@ -139,17 +176,18 @@ impl Scheduler {
                         break;
                     }
                 };
-                let (app, events, stop, interval) = (
+                *busy.entry(class).or_default() += 1;
+                let (app, events, stop, config) = (
                     self.app.clone(),
                     self.events.clone(),
                     stop.clone(),
-                    self.config.progress_interval,
+                    self.config.clone(),
                 );
                 runners.spawn_blocking(move || {
                     // 执行器 panic 时把任务标记为失败：否则它在数据库中一直是 running，
                     // 互斥检查会让清空回收站等任务一直等下去
                     let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        run_job(&app, events.as_ref(), id, &stop, interval)
+                        run_job(&app, events.as_ref(), id, &stop, &config)
                     }));
                     if let Err(payload) = ran {
                         let message = panic_message(payload.as_ref());
@@ -161,11 +199,22 @@ impl Scheduler {
                         );
                         events.publish(Event::JobUpdated(id));
                     }
+                    class
                 });
             }
             tokio::select! {
                 _ = self.signal.0.notified() => {}
-                Some(_) = runners.join_next(), if !runners.is_empty() => {}
+                Some(done) = runners.join_next(), if !runners.is_empty() => {
+                    if let Ok(class) = done
+                        && let Some(n) = busy.get_mut(&class)
+                    {
+                        *n = n.saturating_sub(1);
+                    } else if done.is_err() {
+                        // 执行线程本身失败（已在内部捕获 panic，正常情况下不会发生）：重新统计
+                        busy.clear();
+                        busy.insert(ResourceClass::Cpu, runners.len());
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
@@ -184,7 +233,13 @@ impl Scheduler {
 }
 
 /// 逐项执行一个任务，直到结束或调度器停止。
-fn run_job(app: &App, events: &dyn EventSink, id: JobId, stop: &AtomicBool, interval: Duration) {
+fn run_job(
+    app: &App,
+    events: &dyn EventSink,
+    id: JobId,
+    stop: &AtomicBool,
+    config: &SchedulerConfig,
+) {
     tracing::debug!(%id, "job started");
     events.publish(Event::JobUpdated(id));
     let mut changes = Changes::default();
@@ -197,9 +252,11 @@ fn run_job(app: &App, events: &dyn EventSink, id: JobId, stop: &AtomicBool, inte
         match app.run_job_step(id) {
             Ok(Step::Continue(report)) => {
                 changes.record(report);
-                if last_progress.elapsed() >= interval {
+                if last_progress.elapsed() >= config.progress_interval {
                     last_progress = Instant::now();
                     events.publish(Event::JobUpdated(id));
+                }
+                if changes.due(config.batch_interval) {
                     changes.flush_delta(events);
                 }
             }
@@ -215,7 +272,7 @@ fn run_job(app: &App, events: &dyn EventSink, id: JobId, stop: &AtomicBool, inte
         }
     }
     events.publish(Event::JobUpdated(id));
-    changes.finish(events);
+    changes.finish(events, config.batch_interval);
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -232,21 +289,41 @@ fn fail(app: &App, id: JobId, error: &AppError) {
     }
 }
 
-/// 任务执行期间变化的资源：进度事件时推送增量，结束时推送全部（超过上限时为空数组）。
+/// 任务执行期间的变化：按批推送增量（同一任务至多每 `batch_interval` 一次），结束时推送剩余的部分。
+/// 导入与清空回收站结束时另外推送一次汇总本次全部资源的 `assets.changed`（超过上限时为空数组）。
 #[derive(Default, Debug)]
 struct Changes {
+    /// 全部变化的资源（结束时的汇总）
     all: Vec<AssetId>,
     overflow: bool,
-    delta: Vec<AssetId>,
+    delta_assets: Vec<AssetId>,
+    delta_baselines: Vec<(AssetId, u64)>,
+    delta_proposals: Vec<AssetId>,
+    library: bool,
+    terms: bool,
+    /// 集合成员或计数发生了变化（导入、清空回收站）
     collections: bool,
+    /// 基准或提议发生了变化（智能集合的计数可能变化，结束时推送一次 collections.changed）
+    annotated: bool,
+    last_flush: Option<Instant>,
 }
 
 impl Changes {
     fn record(&mut self, report: StepReport) {
         self.collections |= report.collections_changed;
+        self.terms |= report.terms_changed;
+        self.library |= report.library_changed;
+        let annotation = report.baseline.is_some() || report.proposals.is_some();
+        self.annotated |= annotation;
+        if let Some(b) = report.baseline {
+            self.delta_baselines.push(b);
+        }
+        if let Some(p) = report.proposals {
+            self.delta_proposals.push(p);
+        }
         let Some(asset) = report.asset else { return };
-        self.delta.push(asset.clone());
-        if !self.overflow {
+        self.delta_assets.push(asset.clone());
+        if !annotation && !self.overflow {
             self.all.push(asset);
             if self.all.len() > MAX_EVENT_ASSET_IDS {
                 self.overflow = true;
@@ -255,32 +332,78 @@ impl Changes {
         }
     }
 
-    fn any(&self) -> bool {
-        self.overflow || !self.all.is_empty()
+    fn pending(&self) -> bool {
+        !self.delta_assets.is_empty()
+            || !self.delta_baselines.is_empty()
+            || !self.delta_proposals.is_empty()
+            || self.terms
+    }
+
+    /// 有待推送的增量，且距上次推送已过 `interval`。
+    fn due(&self, interval: Duration) -> bool {
+        self.pending() && self.last_flush.is_none_or(|t| t.elapsed() >= interval)
     }
 
     fn flush_delta(&mut self, events: &dyn EventSink) {
-        if self.delta.is_empty() {
+        if !self.pending() {
             return;
         }
-        events.publish(Event::assets_changed(std::mem::take(&mut self.delta)));
-        events.publish(Event::LibraryChanged);
+        self.last_flush = Some(Instant::now());
+        self.publish_deltas(events);
         if self.collections {
             events.publish(Event::CollectionsChanged);
         }
     }
 
-    fn finish(self, events: &dyn EventSink) {
-        if !self.any() {
+    fn publish_deltas(&mut self, events: &dyn EventSink) {
+        if !self.delta_baselines.is_empty() {
+            events.publish(Event::baseline_changed(std::mem::take(
+                &mut self.delta_baselines,
+            )));
+        }
+        if !self.delta_proposals.is_empty() {
+            events.publish(Event::proposals_changed(std::mem::take(
+                &mut self.delta_proposals,
+            )));
+        }
+        if !self.delta_assets.is_empty() {
+            events.publish(Event::assets_changed(std::mem::take(
+                &mut self.delta_assets,
+            )));
+        }
+        if std::mem::take(&mut self.library) {
+            events.publish(Event::LibraryChanged);
+        }
+        if std::mem::take(&mut self.terms) {
+            events.publish(Event::TermsChanged);
+        }
+    }
+
+    /// 结束：先等到距上次推送满 `interval`（保持同一任务每秒至多一条），再推送剩余的部分。
+    fn finish(mut self, events: &dyn EventSink, interval: Duration) {
+        let summary = self.overflow || !self.all.is_empty();
+        if !self.pending() && !summary && !self.annotated {
             return;
         }
-        events.publish(Event::assets_changed(if self.overflow {
-            Vec::new()
-        } else {
-            self.all
-        }));
-        events.publish(Event::LibraryChanged);
-        if self.collections {
+        if let Some(last) = self.last_flush {
+            let wait = interval.saturating_sub(last.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        if summary {
+            // 导入与清空回收站：汇总本次全部资源（超过上限时为空数组），代替最后一批增量
+            self.delta_assets.clear();
+            let all = std::mem::take(&mut self.all);
+            events.publish(Event::assets_changed(if self.overflow {
+                Vec::new()
+            } else {
+                all
+            }));
+            self.library = true;
+        }
+        self.publish_deltas(events);
+        if self.collections || self.annotated {
             events.publish(Event::CollectionsChanged);
         }
     }
@@ -304,22 +427,25 @@ mod tests {
         AssetId::from_digest(&[n; 32])
     }
 
+    fn imported(asset: AssetId, collections: bool) -> StepReport {
+        StepReport {
+            library_changed: true,
+            asset: Some(asset),
+            collections_changed: collections,
+            ..StepReport::default()
+        }
+    }
+
     #[test]
     fn deltas_then_full_summary() {
         let rec = Rec::default();
         let mut c = Changes::default();
-        c.record(StepReport {
-            asset: Some(id(1)),
-            collections_changed: true,
-        });
+        c.record(imported(id(1), true));
         c.flush_delta(&rec);
         c.flush_delta(&rec); // 没有增量时不推送
-        c.record(StepReport {
-            asset: Some(id(2)),
-            collections_changed: false,
-        });
+        c.record(imported(id(2), false));
         c.record(StepReport::default());
-        c.finish(&rec);
+        c.finish(&rec, Duration::from_millis(20));
         let events = rec.0.into_inner().unwrap();
         assert_eq!(
             events,
@@ -339,16 +465,61 @@ mod tests {
         let rec = Rec::default();
         let mut c = Changes::default();
         for i in 0..=MAX_EVENT_ASSET_IDS {
-            c.record(StepReport {
-                asset: Some(AssetId::parse(&format!("{i:064x}")).unwrap()),
-                collections_changed: false,
-            });
+            c.record(imported(
+                AssetId::parse(&format!("{i:064x}")).unwrap(),
+                false,
+            ));
         }
-        c.delta.clear();
-        c.finish(&rec);
+        c.delta_assets.clear();
+        c.finish(&rec, Duration::ZERO);
         assert_eq!(
             rec.0.into_inner().unwrap(),
             vec![Event::AssetsChanged(vec![]), Event::LibraryChanged]
+        );
+    }
+
+    /// 标注：增量按批推送，结束时推送剩余的部分与一次 collections.changed，且与上一批至少间隔 interval。
+    #[test]
+    fn annotation_batches_respect_the_interval() {
+        let rec = Rec::default();
+        let mut c = Changes::default();
+        let interval = Duration::from_millis(150);
+        c.record(StepReport {
+            asset: Some(id(1)),
+            baseline: Some((id(1), 1)),
+            proposals: Some(id(1)),
+            library_changed: true,
+            terms_changed: true,
+            ..StepReport::default()
+        });
+        assert!(c.due(interval));
+        c.flush_delta(&rec);
+        c.record(StepReport {
+            asset: Some(id(2)),
+            proposals: Some(id(2)),
+            library_changed: true,
+            ..StepReport::default()
+        });
+        assert!(!c.due(interval), "距上次推送不足 interval");
+        let started = Instant::now();
+        c.finish(&rec, interval);
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "结束时等到间隔满"
+        );
+        assert_eq!(
+            rec.0.into_inner().unwrap(),
+            vec![
+                Event::BaselineChanged(vec![(id(1), 1)]),
+                Event::ProposalsChanged(vec![id(1)]),
+                Event::AssetsChanged(vec![id(1)]),
+                Event::LibraryChanged,
+                Event::TermsChanged,
+                Event::ProposalsChanged(vec![id(2)]),
+                Event::AssetsChanged(vec![id(2)]),
+                Event::LibraryChanged,
+                Event::CollectionsChanged,
+            ]
         );
     }
 
@@ -406,7 +577,7 @@ mod tests {
     #[test]
     fn nothing_changed_sends_nothing() {
         let rec = Rec::default();
-        Changes::default().finish(&rec);
+        Changes::default().finish(&rec, Duration::from_secs(1));
         assert!(rec.0.into_inner().unwrap().is_empty());
     }
 }

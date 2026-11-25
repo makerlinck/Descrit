@@ -2,12 +2,14 @@
 //!
 //! - 会话 cookie `descrit_session`（浏览器）或 `Authorization: Bearer <token>`（脚本）；
 //! - token 比较使用常量时间；会话只保存在内存中，重启后需要重新登录；
+//! - 会话空闲（自最近一次通过会话鉴权的 HTTP 请求起）超过 `session_idle` 后失效；Bearer token 不受影响；
 //! - 所有路由都校验 Host（防止 DNS rebinding），失败时返回 403 forbidden；
 //! - 来源校验（防止跨站请求）：WebSocket 握手与所有写请求的 `Origin` 必须是服务自身的来源，
 //!   或其主机在 allowed_hosts 中；写请求没有 `Origin` 时按 `Sec-Fetch-Site` 判断。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, header};
@@ -36,31 +38,87 @@ pub fn random_token() -> String {
     descrit_domain::hex_lower(&buf)
 }
 
-#[derive(Default, Clone)]
-pub struct Sessions(Arc<Mutex<Vec<String>>>);
+struct Session {
+    id: String,
+    last_used: Instant,
+}
+
+/// 会话（内存中）。空闲超过 `idle` 后失效。
+#[derive(Clone)]
+pub struct Sessions {
+    list: Arc<Mutex<Vec<Session>>>,
+    idle: Duration,
+}
 
 impl Sessions {
+    pub fn new(idle: Duration) -> Self {
+        Self {
+            list: Arc::default(),
+            idle,
+        }
+    }
+
     pub fn create(&self) -> String {
         let id = random_token();
-        let mut list = self.0.lock().expect("sessions lock");
+        let now = Instant::now();
+        let mut list = self.list.lock().expect("sessions lock");
+        list.retain(|s| now.duration_since(s.last_used) <= self.idle);
         if list.len() >= MAX_SESSIONS {
             list.drain(..MAX_SESSIONS / 2);
         }
-        list.push(id.clone());
+        list.push(Session {
+            id: id.clone(),
+            last_used: now,
+        });
         id
     }
 
-    pub fn contains(&self, id: &str) -> bool {
-        let list = self.0.lock().expect("sessions lock");
-        list.iter().fold(false, |found, s| {
-            found | constant_time_eq(s.as_bytes(), id.as_bytes())
+    /// 常量时间查找（逐个比较全部会话）；返回下标。
+    fn find(list: &[Session], id: &str) -> Option<usize> {
+        list.iter().enumerate().fold(None, |found, (i, s)| {
+            if constant_time_eq(s.id.as_bytes(), id.as_bytes()) {
+                Some(i)
+            } else {
+                found
+            }
         })
     }
 
+    /// 会话有效时刷新空闲计时并返回 true；已过期的会话被删除。
+    pub fn touch(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let mut list = self.list.lock().expect("sessions lock");
+        match Self::find(&list, id) {
+            Some(i) if now.duration_since(list[i].last_used) <= self.idle => {
+                list[i].last_used = now;
+                true
+            }
+            Some(i) => {
+                list.remove(i);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 会话是否仍然有效（不刷新空闲计时）。
+    pub fn alive(&self, id: &str) -> bool {
+        let list = self.list.lock().expect("sessions lock");
+        Self::find(&list, id)
+            .is_some_and(|i| Instant::now().duration_since(list[i].last_used) <= self.idle)
+    }
+
     pub fn remove(&self, id: &str) {
-        self.0.lock().expect("sessions lock").retain(|s| s != id);
+        self.list
+            .lock()
+            .expect("sessions lock")
+            .retain(|s| s.id != id);
     }
 }
+
+/// 通过会话 cookie 鉴权的请求所属的会话（WebSocket 连接据此在会话过期后关闭）。
+#[derive(Clone, Debug)]
+pub struct SessionId(pub String);
 
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     headers
@@ -82,18 +140,31 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-pub fn is_authenticated(state: &ApiState, headers: &HeaderMap) -> bool {
-    if let Some(token) = bearer(headers) {
-        return constant_time_eq(token.as_bytes(), state.config.token.as_bytes());
-    }
-    session_cookie(headers).is_some_and(|id| state.sessions.contains(&id))
+/// 鉴权结果。
+enum Auth {
+    Bearer,
+    Session(String),
 }
 
-pub async fn require_auth(State(state): State<ApiState>, req: Request, next: Next) -> Response {
-    if is_authenticated(&state, req.headers()) {
-        next.run(req).await
-    } else {
-        ApiError::unauthorized().into_response()
+/// 校验 Bearer token 或会话 cookie；会话有效时刷新它的空闲计时。
+fn authenticate(state: &ApiState, headers: &HeaderMap) -> Option<Auth> {
+    if let Some(token) = bearer(headers) {
+        return constant_time_eq(token.as_bytes(), state.config.token.as_bytes())
+            .then_some(Auth::Bearer);
+    }
+    session_cookie(headers)
+        .filter(|id| state.sessions.touch(id))
+        .map(Auth::Session)
+}
+
+pub async fn require_auth(State(state): State<ApiState>, mut req: Request, next: Next) -> Response {
+    match authenticate(&state, req.headers()) {
+        Some(Auth::Session(id)) => {
+            req.extensions_mut().insert(SessionId(id));
+            next.run(req).await
+        }
+        Some(Auth::Bearer) => next.run(req).await,
+        None => ApiError::unauthorized().into_response(),
     }
 }
 
@@ -313,10 +384,10 @@ mod tests {
 
     #[test]
     fn sessions_and_cookies() {
-        let s = Sessions::default();
+        let s = Sessions::new(Duration::from_secs(3600));
         let id = s.create();
         assert_eq!(id.len(), 64);
-        assert!(s.contains(&id));
+        assert!(s.touch(&id) && s.alive(&id));
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
@@ -324,11 +395,25 @@ mod tests {
         );
         assert_eq!(session_cookie(&h), Some(id.clone()));
         s.remove(&id);
-        assert!(!s.contains(&id));
+        assert!(!s.touch(&id) && !s.alive(&id));
         assert!(
             constant_time_eq(b"abc", b"abc")
                 && !constant_time_eq(b"abc", b"abd")
                 && !constant_time_eq(b"a", b"ab")
         );
+    }
+
+    #[test]
+    fn sessions_expire_when_idle_and_touch_refreshes() {
+        let s = Sessions::new(Duration::from_millis(200));
+        let id = s.create();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(s.touch(&id), "TTL 内的请求刷新空闲计时");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!s.alive(&id));
+        assert!(!s.touch(&id), "过期后失效");
+        assert!(!s.alive(&id), "过期的会话被删除");
     }
 }
