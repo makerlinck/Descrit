@@ -2993,8 +2993,9 @@ components:
         - revert（回退）：用 to_revision 的内容生成新修订，状态 verified；
         - clear（清空）：内容清空，状态 empty。
         以上动作在规范化后内容为空时，结果状态都是 empty。
-        抽检：资源是某个 open 批次中尚无结论的抽中成员时，结果为 verified 的提交（verify、revert）与 clear 记录结论：
-        内容与入批修订相同为 pass，否则为 fixed（BaselineCommitResult.batch_verdict）。save_draft 不记录结论。
+        抽检：资源是某个 open 批次中尚无结论的抽中成员时，verify、revert 与 clear 记录结论（按动作判断，不按结果状态：
+        因内容为空而结果为 empty 的 verify、revert 同样记录）：内容与入批修订相同为 pass，否则为 fixed（BaselineCommitResult.batch_verdict）。
+        save_draft 不记录结论。
         事后缺陷：资源为 sampled 时，任何改变内容的人工提交记为使它升级的批次的一次事后缺陷。
       oneOf:
         - { $ref: "#/components/schemas/BaselineVerify" }
@@ -4392,7 +4393,7 @@ components:
       required: [type, batch_ids]
       additionalProperties: false
       description: |
-        这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷）。
+        这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷，以及成员移入或移出回收站引起的 excluded、decidable 变化）。
         批次中资源的基准变化另有 baseline.changed。批次任务中按批合并，同一任务至多每秒一条。
       properties:
         type: { type: string, const: review_batches.changed }
