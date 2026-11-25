@@ -1,0 +1,960 @@
+//! SQLite 仓储：单写连接，实现 `descrit_app::Store`。
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use descrit_app::{ItemState, Store, StoreError, StoreResult, Tx};
+use descrit_domain::{
+    Asset, AssetFilter, AssetId, AssetStatus, Collection, CollectionId, CollectionKind, ItemResult,
+    ItemStatus, Job, JobError, JobId, JobItem, JobParams, JobStatus, ResourceClass, Source,
+    Timestamp, UploadSession, UploadSessionId, UploadState, retryable_item_error_sql, search_fold,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{LOCK_FILE, OpenError, open_writer};
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+    /// 数据目录锁：存储（唯一的写入者）存在期间一直持有，进程退出时由系统释放
+    _lock: File,
+}
+
+impl SqliteStore {
+    /// 先锁定数据目录，再打开写连接。另一个进程已打开同一数据目录时返回 `OpenError::InUse`
+    /// （在清理临时文件等任何修改之前）。
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
+        let lock = lock_data_dir(path.parent().unwrap_or(Path::new(".")))?;
+        Ok(Self {
+            conn: Mutex::new(open_writer(path)?),
+            _lock: lock,
+        })
+    }
+}
+
+/// 独占锁（Unix 为 flock，Windows 为 LockFileEx），跨平台由标准库实现。
+fn lock_data_dir(dir: &Path) -> Result<File, OpenError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|source| OpenError::Lock {
+            path: path.clone(),
+            source,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(OpenError::InUse { path }),
+        Err(TryLockError::Error(source)) => Err(OpenError::Lock { path, source }),
+    }
+}
+
+impl Store for SqliteStore {
+    fn begin(&self) -> StoreResult<Box<dyn Tx + '_>> {
+        // 某个用例在事务中 panic 时锁会被标记为 poisoned；事务已在 SqliteTx 的 Drop 中回滚，
+        // 连接本身可以继续使用
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("writer connection recovered after a panic");
+            self.conn.clear_poison();
+            let conn = poisoned.into_inner();
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            conn
+        });
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        Ok(Box::new(SqliteTx { conn, open: true }))
+    }
+}
+
+struct SqliteTx<'a> {
+    conn: MutexGuard<'a, Connection>,
+    open: bool,
+}
+
+impl Drop for SqliteTx<'_> {
+    fn drop(&mut self) {
+        if self.open
+            && let Err(e) = self.conn.execute_batch("ROLLBACK")
+        {
+            tracing::error!(error = %e, "rollback failed");
+        }
+    }
+}
+
+fn db(e: rusqlite::Error) -> StoreError {
+    StoreError(e.to_string())
+}
+
+fn json_err(e: serde_json::Error) -> StoreError {
+    StoreError(format!("invalid stored JSON: {e}"))
+}
+
+fn ts(t: Timestamp) -> String {
+    t.to_rfc3339()
+}
+
+fn parse_ts(s: &str) -> rusqlite::Result<Timestamp> {
+    Timestamp::parse(s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn parse_ts_opt(s: Option<String>) -> rusqlite::Result<Option<Timestamp>> {
+    s.as_deref().map(parse_ts).transpose()
+}
+
+fn conversion(msg: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+}
+
+/// `jobs.progress_json` 的内容。
+#[derive(Serialize, Deserialize)]
+struct Progress {
+    total: Option<u64>,
+    done: u64,
+    failed: u64,
+    skipped: u64,
+    added: u64,
+    duplicates: u64,
+    purged: u64,
+}
+
+const JOB_COLUMNS: &str = "job_id, params_json, resource_class, status, subject, progress_json, error, \
+     cancel_requested, held, planned, created_at, started_at, finished_at";
+
+fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
+    let text = |i: usize| -> rusqlite::Result<String> { row.get(i) };
+    let id = JobId::parse(&text(0)?).map_err(|e| conversion(e.to_string()))?;
+    let params: JobParams =
+        serde_json::from_str(&text(1)?).map_err(|e| conversion(e.to_string()))?;
+    let resource_class =
+        ResourceClass::parse(&text(2)?).ok_or_else(|| conversion("resource_class".into()))?;
+    let status = JobStatus::parse(&text(3)?).ok_or_else(|| conversion("status".into()))?;
+    let progress: Progress =
+        serde_json::from_str(&text(5)?).map_err(|e| conversion(e.to_string()))?;
+    let error: Option<String> = row.get(6)?;
+    let error: Option<JobError> = error
+        .map(|e| serde_json::from_str(&e))
+        .transpose()
+        .map_err(|e| conversion(e.to_string()))?;
+    Ok(Job {
+        id,
+        params,
+        resource_class,
+        status,
+        subject: row.get(4)?,
+        total: progress.total,
+        done: progress.done,
+        failed: progress.failed,
+        skipped: progress.skipped,
+        added: progress.added,
+        duplicates: progress.duplicates,
+        purged: progress.purged,
+        error,
+        cancel_requested: row.get(7)?,
+        held: row.get(8)?,
+        planned: row.get(9)?,
+        created_at: parse_ts(&text(10)?)?,
+        started_at: parse_ts_opt(row.get(11)?)?,
+        finished_at: parse_ts_opt(row.get(12)?)?,
+    })
+}
+
+fn job_values(job: &Job) -> StoreResult<(String, String, Option<String>)> {
+    let params = serde_json::to_string(&job.params).map_err(json_err)?;
+    let progress = serde_json::to_string(&Progress {
+        total: job.total,
+        done: job.done,
+        failed: job.failed,
+        skipped: job.skipped,
+        added: job.added,
+        duplicates: job.duplicates,
+        purged: job.purged,
+    })
+    .map_err(json_err)?;
+    let error = job
+        .error
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(json_err)?;
+    Ok((params, progress, error))
+}
+
+fn collection_from_row(row: &Row<'_>) -> rusqlite::Result<Collection> {
+    let id: String = row.get(0)?;
+    let kind: String = row.get(2)?;
+    let parent: Option<String> = row.get(3)?;
+    let filter: Option<String> = row.get(4)?;
+    let created: String = row.get(5)?;
+    Ok(Collection {
+        id: CollectionId::parse(&id).map_err(|e| conversion(e.to_string()))?,
+        name: row.get(1)?,
+        kind: CollectionKind::parse(&kind).ok_or_else(|| conversion("kind".into()))?,
+        parent_id: parent
+            .map(|p| CollectionId::parse(&p))
+            .transpose()
+            .map_err(|e| conversion(e.to_string()))?,
+        filter: filter
+            .map(|f| serde_json::from_str::<AssetFilter>(&f))
+            .transpose()
+            .map_err(|e| conversion(e.to_string()))?,
+        created_at: parse_ts(&created)?,
+    })
+}
+
+fn upload_from_row(row: &Row<'_>) -> rusqlite::Result<UploadSession> {
+    let id: String = row.get(0)?;
+    let job: String = row.get(1)?;
+    let state: String = row.get(2)?;
+    let created: String = row.get(3)?;
+    let last: String = row.get(4)?;
+    Ok(UploadSession {
+        id: UploadSessionId::parse(&id).map_err(|e| conversion(e.to_string()))?,
+        job_id: JobId::parse(&job).map_err(|e| conversion(e.to_string()))?,
+        state: UploadState::parse(&state).ok_or_else(|| conversion("state".into()))?,
+        created_at: parse_ts(&created)?,
+        last_activity_at: parse_ts(&last)?,
+    })
+}
+
+fn parse_asset_id(s: String) -> rusqlite::Result<AssetId> {
+    AssetId::parse(&s).map_err(|e| conversion(e.to_string()))
+}
+
+impl Tx for SqliteTx<'_> {
+    fn commit(mut self: Box<Self>) -> StoreResult<()> {
+        self.conn.execute_batch("COMMIT").map_err(db)?;
+        self.open = false;
+        Ok(())
+    }
+
+    fn asset_status(&mut self, id: &AssetId) -> StoreResult<Option<AssetStatus>> {
+        let status: Option<String> = self
+            .conn
+            .prepare_cached("SELECT status FROM assets WHERE asset_id = ?1")
+            .and_then(|mut st| st.query_row([id.as_str()], |r| r.get(0)).optional())
+            .map_err(db)?;
+        Ok(status.and_then(|s| AssetStatus::parse(&s)))
+    }
+
+    fn insert_asset(&mut self, a: &Asset) -> StoreResult<bool> {
+        let n = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO assets (asset_id, kind, mime, byte_size, width, height, origin, status, title, title_fold, imported_at)
+                 VALUES (?1, 'image', ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9)",
+            )
+            .and_then(|mut st| {
+                st.execute(params![
+                    a.id.as_str(),
+                    a.media.mime(),
+                    a.byte_size as i64,
+                    a.width,
+                    a.height,
+                    a.origin.as_str(),
+                    a.title,
+                    search_fold(&a.title),
+                    ts(a.imported_at)
+                ])
+            })
+            .map_err(db)?;
+        Ok(n == 1)
+    }
+
+    fn insert_source(&mut self, s: &Source) -> StoreResult<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO sources (source_id, asset_id, importer, original_name, name_fold, original_path, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .and_then(|mut st| {
+                st.execute(params![
+                    s.id.to_string(),
+                    s.asset_id.as_str(),
+                    s.importer,
+                    s.original_name,
+                    search_fold(&s.original_name),
+                    s.original_path,
+                    ts(s.fetched_at)
+                ])
+            })
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn set_asset_title(&mut self, id: &AssetId, title: &str) -> StoreResult<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE assets SET title = ?2, title_fold = ?3 WHERE asset_id = ?1",
+                params![id.as_str(), title, search_fold(title)],
+            )
+            .map_err(db)?;
+        Ok(n == 1)
+    }
+
+    fn set_asset_status(
+        &mut self,
+        ids: &[AssetId],
+        from: AssetStatus,
+        to: AssetStatus,
+        at: Timestamp,
+    ) -> StoreResult<Vec<AssetId>> {
+        let trashed_at = (to == AssetStatus::Trashed).then(|| ts(at));
+        let mut st = self
+            .conn
+            .prepare_cached("UPDATE assets SET status = ?2, trashed_at = ?3 WHERE asset_id = ?1 AND status = ?4")
+            .map_err(db)?;
+        let mut changed = Vec::new();
+        for id in ids {
+            if st
+                .execute(params![id.as_str(), to.as_str(), trashed_at, from.as_str()])
+                .map_err(db)?
+                == 1
+            {
+                changed.push(id.clone());
+            }
+        }
+        Ok(changed)
+    }
+
+    fn trashed_assets(&mut self) -> StoreResult<Vec<(AssetId, String)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT asset_id, title FROM assets WHERE status = 'trashed' ORDER BY trashed_at, asset_id")
+            .map_err(db)?;
+        let rows = st
+            .query_map([], |r| Ok((parse_asset_id(r.get(0)?)?, r.get(1)?)))
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(rows)
+    }
+
+    fn delete_asset(&mut self, id: &AssetId) -> StoreResult<()> {
+        for sql in [
+            "DELETE FROM collection_members WHERE asset_id = ?1",
+            "DELETE FROM sources WHERE asset_id = ?1",
+            "DELETE FROM assets WHERE asset_id = ?1",
+        ] {
+            self.conn
+                .prepare_cached(sql)
+                .and_then(|mut st| st.execute([id.as_str()]))
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    fn collection(&mut self, id: CollectionId) -> StoreResult<Option<Collection>> {
+        self.conn
+            .prepare_cached(
+                "SELECT collection_id, name, kind, parent_id, query_json, created_at FROM collections WHERE collection_id = ?1",
+            )
+            .and_then(|mut st| st.query_row([id.to_string()], collection_from_row).optional())
+            .map_err(db)
+    }
+
+    fn collection_parents(&mut self) -> StoreResult<HashMap<CollectionId, Option<CollectionId>>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT collection_id, parent_id FROM collections")
+            .map_err(db)?;
+        let rows = st
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let parent: Option<String> = r.get(1)?;
+                Ok((id, parent))
+            })
+            .map_err(db)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, parent) = row.map_err(db)?;
+            let id = CollectionId::parse(&id).map_err(|e| StoreError(e.to_string()))?;
+            let parent = parent
+                .map(|p| CollectionId::parse(&p))
+                .transpose()
+                .map_err(|e| StoreError(e.to_string()))?;
+            out.insert(id, parent);
+        }
+        Ok(out)
+    }
+
+    fn insert_collection(&mut self, c: &Collection) -> StoreResult<()> {
+        let filter = c
+            .filter
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO collections (collection_id, name, kind, parent_id, query_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    c.id.to_string(),
+                    c.name,
+                    c.kind.as_str(),
+                    c.parent_id.map(|p| p.to_string()),
+                    filter,
+                    ts(c.created_at)
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn update_collection(&mut self, c: &Collection) -> StoreResult<()> {
+        let filter = c
+            .filter
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
+        self.conn
+            .execute(
+                "UPDATE collections SET name = ?2, parent_id = ?3, query_json = ?4 WHERE collection_id = ?1",
+                params![c.id.to_string(), c.name, c.parent_id.map(|p| p.to_string()), filter],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn delete_collection(&mut self, id: CollectionId) -> StoreResult<()> {
+        // 子集合与成员关系由外键 ON DELETE CASCADE 一并删除
+        self.conn
+            .execute(
+                "DELETE FROM collections WHERE collection_id = ?1",
+                [id.to_string()],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn add_members(
+        &mut self,
+        id: CollectionId,
+        assets: &[AssetId],
+        at: Timestamp,
+    ) -> StoreResult<Vec<AssetId>> {
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO collection_members (collection_id, asset_id, added_at)
+                 SELECT ?1, asset_id, ?3 FROM assets WHERE asset_id = ?2",
+            )
+            .map_err(db)?;
+        let (cid, at) = (id.to_string(), ts(at));
+        let mut added = Vec::new();
+        for a in assets {
+            if st.execute(params![cid, a.as_str(), at]).map_err(db)? == 1 {
+                added.push(a.clone());
+            }
+        }
+        Ok(added)
+    }
+
+    fn remove_members(
+        &mut self,
+        id: CollectionId,
+        assets: &[AssetId],
+    ) -> StoreResult<Vec<AssetId>> {
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "DELETE FROM collection_members WHERE collection_id = ?1 AND asset_id = ?2",
+            )
+            .map_err(db)?;
+        let cid = id.to_string();
+        let mut removed = Vec::new();
+        for a in assets {
+            if st.execute(params![cid, a.as_str()]).map_err(db)? == 1 {
+                removed.push(a.clone());
+            }
+        }
+        Ok(removed)
+    }
+
+    fn insert_job(&mut self, job: &Job) -> StoreResult<()> {
+        let (params_json, progress, error) = job_values(job)?;
+        self.conn
+            .execute(
+                &format!("INSERT INTO jobs (kind, {JOB_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+                params![
+                    job.kind().as_str(),
+                    job.id.to_string(),
+                    params_json,
+                    job.resource_class.as_str(),
+                    job.status.as_str(),
+                    job.subject,
+                    progress,
+                    error,
+                    job.cancel_requested,
+                    job.held,
+                    job.planned,
+                    ts(job.created_at),
+                    job.started_at.map(ts),
+                    job.finished_at.map(ts)
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn job(&mut self, id: JobId) -> StoreResult<Option<Job>> {
+        self.conn
+            .prepare_cached(&format!("SELECT {JOB_COLUMNS} FROM jobs WHERE job_id = ?1"))
+            .and_then(|mut st| st.query_row([id.to_string()], job_from_row).optional())
+            .map_err(db)
+    }
+
+    fn update_job(&mut self, job: &Job) -> StoreResult<()> {
+        let (params_json, progress, error) = job_values(job)?;
+        self.conn
+            .prepare_cached(
+                "UPDATE jobs SET params_json = ?2, status = ?3, subject = ?4, progress_json = ?5, error = ?6,
+                   cancel_requested = ?7, held = ?8, planned = ?9, started_at = ?10, finished_at = ?11
+                 WHERE job_id = ?1",
+            )
+            .and_then(|mut st| {
+                st.execute(params![
+                    job.id.to_string(),
+                    params_json,
+                    job.status.as_str(),
+                    job.subject,
+                    progress,
+                    error,
+                    job.cancel_requested,
+                    job.held,
+                    job.planned,
+                    job.started_at.map(ts),
+                    job.finished_at.map(ts)
+                ])
+            })
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn jobs_with_status(&mut self, status: JobStatus) -> StoreResult<Vec<Job>> {
+        let mut st = self
+            .conn
+            .prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE status = ?1 ORDER BY created_at, job_id"
+            ))
+            .map_err(db)?;
+        let jobs = st
+            .query_map([status.as_str()], job_from_row)
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(jobs)
+    }
+
+    fn next_runnable_job(&mut self, classes: &[ResourceClass]) -> StoreResult<Option<Job>> {
+        let mut st = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE status = 'queued' AND held = 0 ORDER BY created_at, job_id"
+            ))
+            .map_err(db)?;
+        let mut rows = st.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let job = job_from_row(row).map_err(db)?;
+            if classes.contains(&job.resource_class) {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
+    }
+
+    fn delete_job(&mut self, id: JobId) -> StoreResult<()> {
+        // 任务项与上传会话由外键 ON DELETE CASCADE 一并删除
+        self.conn
+            .execute("DELETE FROM jobs WHERE job_id = ?1", [id.to_string()])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn insert_items(&mut self, job: JobId, items: &[JobItem]) -> StoreResult<u64> {
+        let jid = job.to_string();
+        let mut seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM job_items WHERE job_id = ?1",
+                [&jid],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO job_items (job_id, item_key, seq, label, status) VALUES (?1, ?2, ?3, ?4, 'pending')",
+            )
+            .map_err(db)?;
+        let mut inserted = 0;
+        for item in items {
+            seq += 1;
+            inserted += st
+                .execute(params![jid, item.key, seq, item.label])
+                .map_err(db)? as u64;
+        }
+        Ok(inserted)
+    }
+
+    fn next_pending_item(&mut self, job: JobId) -> StoreResult<Option<JobItem>> {
+        self.conn
+            .prepare_cached(
+                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' ORDER BY seq LIMIT 1",
+            )
+            .and_then(|mut st| {
+                st.query_row([job.to_string()], |r| Ok(JobItem { key: r.get(0)?, label: r.get(1)? })).optional()
+            })
+            .map_err(db)
+    }
+
+    fn set_item_result(&mut self, job: JobId, key: &str, result: &ItemResult) -> StoreResult<()> {
+        let (error, asset_id) = match result {
+            ItemResult::Done { asset_id, .. } => {
+                (None, asset_id.as_ref().map(|a| a.as_str().to_string()))
+            }
+            ItemResult::Failed(e) => (Some(serde_json::to_string(e).map_err(json_err)?), None),
+            ItemResult::Skipped => (None, None),
+        };
+        self.conn
+            .prepare_cached("UPDATE job_items SET status = ?3, error = ?4, asset_id = ?5 WHERE job_id = ?1 AND item_key = ?2")
+            .and_then(|mut st| st.execute(params![job.to_string(), key, result.status().as_str(), error, asset_id]))
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn reset_failed_items(&mut self, job: JobId) -> StoreResult<u64> {
+        let n = self
+            .conn
+            .execute(
+                &format!(
+                    "UPDATE job_items SET status = 'pending', error = NULL
+                     WHERE job_id = ?1 AND status = 'failed' AND (error IS NULL OR {})",
+                    retryable_item_error_sql("error")
+                ),
+                [job.to_string()],
+            )
+            .map_err(db)?;
+        Ok(n as u64)
+    }
+
+    fn item_states(&mut self, job: JobId) -> StoreResult<Vec<ItemState>> {
+        let mut st = self
+            .conn
+            .prepare_cached(
+                "SELECT item_key, status, error FROM job_items WHERE job_id = ?1 ORDER BY seq",
+            )
+            .map_err(db)?;
+        let mut rows = st.query([job.to_string()]).map_err(db)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            let status: String = row.get(1).map_err(db)?;
+            let error: Option<String> = row.get(2).map_err(db)?;
+            let error = error
+                .map(|e| serde_json::from_str::<JobError>(&e).map(|e| e.code))
+                .transpose()
+                .map_err(json_err)?;
+            out.push(ItemState {
+                key: row.get(0).map_err(db)?,
+                status: ItemStatus::parse(&status)
+                    .ok_or_else(|| StoreError(format!("item status {status}")))?,
+                error,
+            });
+        }
+        Ok(out)
+    }
+
+    fn skip_pending_items(&mut self, job: JobId) -> StoreResult<u64> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE job_items SET status = 'skipped' WHERE job_id = ?1 AND status = 'pending'",
+                [job.to_string()],
+            )
+            .map_err(db)?;
+        Ok(n as u64)
+    }
+
+    fn item_count(&mut self, job: JobId) -> StoreResult<u64> {
+        let n: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM job_items WHERE job_id = ?1",
+                [job.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        Ok(n as u64)
+    }
+
+    fn insert_upload(&mut self, s: &UploadSession) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO upload_sessions (session_id, job_id, state, created_at, last_activity_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s.id.to_string(), s.job_id.to_string(), s.state.as_str(), ts(s.created_at), ts(s.last_activity_at)],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn upload(&mut self, id: UploadSessionId) -> StoreResult<Option<UploadSession>> {
+        self.conn
+            .prepare_cached(
+                "SELECT session_id, job_id, state, created_at, last_activity_at FROM upload_sessions WHERE session_id = ?1",
+            )
+            .and_then(|mut st| st.query_row([id.to_string()], upload_from_row).optional())
+            .map_err(db)
+    }
+
+    fn update_upload(&mut self, s: &UploadSession) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "UPDATE upload_sessions SET state = ?2, last_activity_at = ?3 WHERE session_id = ?1",
+                params![s.id.to_string(), s.state.as_str(), ts(s.last_activity_at)],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn open_uploads(&mut self) -> StoreResult<Vec<UploadSession>> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT session_id, job_id, state, created_at, last_activity_at FROM upload_sessions WHERE state = 'open'",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map([], upload_from_row)
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use descrit_domain::{AssetOrigin, ImportSource, ItemOutcome, MediaType, SourceId};
+
+    fn store() -> (tempfile::TempDir, SqliteStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStore::open(&dir.path().join("t.sqlite")).unwrap();
+        (dir, s)
+    }
+
+    fn t(ms: i64) -> Timestamp {
+        Timestamp::from_unix_millis(1_795_581_060_000 + ms)
+    }
+
+    fn asset(n: u8) -> Asset {
+        Asset {
+            id: AssetId::from_digest(&[n; 32]),
+            media: MediaType::Png,
+            byte_size: 100,
+            width: 4,
+            height: 3,
+            origin: AssetOrigin::Imported,
+            title: format!("a{n}"),
+            imported_at: t(i64::from(n)),
+        }
+    }
+
+    #[test]
+    fn second_open_of_the_same_data_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("descrit.sqlite");
+        let first = SqliteStore::open(&path).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&path),
+            Err(OpenError::InUse { .. })
+        ));
+        drop(first);
+        SqliteStore::open(&path).unwrap();
+    }
+
+    #[test]
+    fn rollback_when_not_committed() {
+        let (_d, s) = store();
+        {
+            let mut tx = s.begin().unwrap();
+            assert!(tx.insert_asset(&asset(1)).unwrap());
+        }
+        let mut tx = s.begin().unwrap();
+        assert_eq!(tx.asset_status(&asset(1).id).unwrap(), None);
+        assert!(tx.insert_asset(&asset(1)).unwrap());
+        assert!(!tx.insert_asset(&asset(1)).unwrap(), "重复插入返回 false");
+        tx.commit().unwrap();
+        let mut tx = s.begin().unwrap();
+        assert_eq!(
+            tx.asset_status(&asset(1).id).unwrap(),
+            Some(AssetStatus::Active)
+        );
+    }
+
+    #[test]
+    fn asset_status_members_and_delete() {
+        let (_d, s) = store();
+        let mut tx = s.begin().unwrap();
+        let (a, b) = (asset(1), asset(2));
+        tx.insert_asset(&a).unwrap();
+        tx.insert_asset(&b).unwrap();
+        tx.insert_source(&Source {
+            id: SourceId(ulid::Ulid(1)),
+            asset_id: a.id.clone(),
+            importer: "builtin:local".into(),
+            original_name: "x.png".into(),
+            original_path: Some("/x.png".into()),
+            fetched_at: t(0),
+        })
+        .unwrap();
+        let parent = Collection::new(
+            CollectionId(ulid::Ulid(10)),
+            "p".into(),
+            CollectionKind::Manual,
+            None,
+            None,
+            t(0),
+        )
+        .unwrap();
+        let child = Collection::new(
+            CollectionId(ulid::Ulid(11)),
+            "c".into(),
+            CollectionKind::Manual,
+            Some(parent.id),
+            None,
+            t(0),
+        )
+        .unwrap();
+        tx.insert_collection(&parent).unwrap();
+        tx.insert_collection(&child).unwrap();
+        let missing = AssetId::from_digest(&[9; 32]);
+        let added = tx
+            .add_members(child.id, &[a.id.clone(), b.id.clone(), missing], t(1))
+            .unwrap();
+        assert_eq!(added.len(), 2, "不存在的资源不计");
+        assert!(
+            tx.add_members(child.id, std::slice::from_ref(&a.id), t(1))
+                .unwrap()
+                .is_empty()
+        );
+
+        let changed = tx
+            .set_asset_status(
+                &[a.id.clone(), b.id.clone()],
+                AssetStatus::Active,
+                AssetStatus::Trashed,
+                t(2),
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 2);
+        assert_eq!(tx.trashed_assets().unwrap().len(), 2);
+        tx.delete_asset(&a.id).unwrap();
+        assert_eq!(tx.asset_status(&a.id).unwrap(), None);
+        assert_eq!(
+            tx.remove_members(child.id, std::slice::from_ref(&b.id))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        tx.delete_collection(parent.id).unwrap();
+        assert!(tx.collection(child.id).unwrap().is_none(), "子集合一并删除");
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn jobs_round_trip_and_items() {
+        let (_d, s) = store();
+        let mut tx = s.begin().unwrap();
+        let mut job = Job::new(
+            JobId(ulid::Ulid(5)),
+            JobParams::Import {
+                source: ImportSource::Paths {
+                    paths: vec!["/a".into()],
+                    recursive: true,
+                },
+                collection_id: Some(CollectionId(ulid::Ulid(6))),
+            },
+            Some("/a".into()),
+            t(0),
+        );
+        tx.insert_job(&job).unwrap();
+        assert_eq!(tx.job(job.id).unwrap().unwrap(), job);
+        let items: Vec<JobItem> = (0..3)
+            .map(|i| JobItem {
+                key: format!("/a/{i}"),
+                label: format!("a/{i}"),
+            })
+            .collect();
+        assert_eq!(tx.insert_items(job.id, &items).unwrap(), 3);
+        assert_eq!(
+            tx.insert_items(job.id, &items[..1]).unwrap(),
+            0,
+            "重复 key 忽略"
+        );
+        job.plan(3);
+        job.start(t(1)).unwrap();
+        tx.update_job(&job).unwrap();
+        assert_eq!(tx.next_runnable_job(&[ResourceClass::Cpu]).unwrap(), None);
+
+        let first = tx.next_pending_item(job.id).unwrap().unwrap();
+        assert_eq!(first.key, "/a/0");
+        let r = ItemResult::Done {
+            outcome: ItemOutcome::Added,
+            asset_id: Some(asset(1).id),
+        };
+        tx.set_item_result(job.id, &first.key, &r).unwrap();
+        job.record(&r);
+        let second = tx.next_pending_item(job.id).unwrap().unwrap();
+        tx.set_item_result(
+            job.id,
+            &second.key,
+            &ItemResult::Failed(JobError::new(
+                descrit_domain::ErrorCode::UnsupportedMedia,
+                "x",
+            )),
+        )
+        .unwrap();
+        assert_eq!(tx.skip_pending_items(job.id).unwrap(), 1);
+        assert_eq!(
+            tx.reset_failed_items(job.id).unwrap(),
+            0,
+            "只取决于内容的失败不重置"
+        );
+        tx.set_item_result(
+            job.id,
+            &second.key,
+            &ItemResult::Failed(JobError::new(descrit_domain::ErrorCode::NotFound, "gone")),
+        )
+        .unwrap();
+        assert_eq!(tx.reset_failed_items(job.id).unwrap(), 1);
+        assert_eq!(tx.next_pending_item(job.id).unwrap().unwrap().key, "/a/1");
+        tx.update_job(&job).unwrap();
+        assert_eq!(tx.job(job.id).unwrap().unwrap(), job);
+        assert_eq!(tx.jobs_with_status(JobStatus::Running).unwrap().len(), 1);
+
+        let session = UploadSession {
+            id: UploadSessionId(ulid::Ulid(7)),
+            job_id: job.id,
+            state: UploadState::Open,
+            created_at: t(0),
+            last_activity_at: t(0),
+        };
+        tx.insert_upload(&session).unwrap();
+        assert_eq!(tx.open_uploads().unwrap(), vec![session.clone()]);
+        tx.delete_job(job.id).unwrap();
+        assert!(tx.upload(session.id).unwrap().is_none());
+        assert_eq!(tx.item_count(job.id).unwrap(), 0);
+        tx.commit().unwrap();
+    }
+}

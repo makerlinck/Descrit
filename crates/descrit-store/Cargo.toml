@@ -1,0 +1,30 @@
+[package]
+name = "descrit-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+descrit-app.workspace = true
+descrit-domain.workspace = true
+dunce.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# Windows：比较打开的文件与路径是否同一个（标准库的文件 ID 接口在 Windows 上尚未稳定）
+[target.'cfg(windows)'.dependencies]
+same-file.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ulid.workspace = true
