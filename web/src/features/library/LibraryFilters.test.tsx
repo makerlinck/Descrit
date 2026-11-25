@@ -1,11 +1,14 @@
 // 资源库的 M2a 筛选（F2）：词条 chip 输入（自动补全、- 前缀排除）、侧栏的有待审提议与 draft 锁定计数，
 // 筛选条件进入地址栏并以 AssetFilter 提交。
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import { eventsSync } from "../../api/events";
+import { queryKeys } from "../../api/hooks";
 import type { AssetQuery } from "../../api/types";
 import { t } from "../../i18n/zh";
 import { formatCount } from "../../lib/format";
+import type { MockDb } from "../../mocks/db";
 import { recordRequests, renderApp } from "../../test/renderApp";
 import { parseTagToken } from "./TagFilterInput";
 
@@ -161,5 +164,79 @@ describe("资源库 · 地址栏的连续写入", () => {
     const p = new URLSearchParams(router.state.location.search);
     expect(p.get("state")).toBe("verified");
     expect(p.get("tag")).toBeNull();
+  });
+});
+
+describe("资源库 · 词表变化后的刷新", () => {
+  const count = (db: MockDb, include: string[], exclude: string[] = []) =>
+    db.queryAssets({
+      filter: { status: "active", tags_include: include, tags_exclude: exclude },
+      limit: 1,
+    }).total;
+
+  /** 筛选栏中显示的结果数 */
+  const shownTotal = () =>
+    [...document.querySelectorAll("[aria-live=polite]")]
+      .map((e) => e.textContent ?? "")
+      .find((text) => /^[\d,]+ 项$/.test(text));
+
+  /** 一对词条 x、y：有带 x 但不带 y 的资源，x 还不蕴含 y */
+  function pickPair(db: MockDb) {
+    const names = ["rain", "night", "umbrella", "outdoors", "solo", "dress", "street", "smile"];
+    for (const y of names) {
+      for (const x of names) {
+        const xr = db.terms.byNameRow(x);
+        const yr = db.terms.byNameRow(y);
+        if (x === y || !xr || !yr || xr.implies.includes(yr.id)) continue;
+        if (count(db, [y]) > 0 && count(db, [x], [y]) > 0) return { x: xr, y: yr };
+      }
+    }
+    throw new Error("no term pair");
+  }
+
+  it("蕴含关系变化（terms.changed）后：显示中的按词条筛选的列表刷新；未显示的列表再次显示时重新拉取", async () => {
+    const { db, router, queryClient } = renderApp("/library", { seedJobs: false });
+    const { x, y } = pickPair(db);
+    await screen.findByRole("listbox", { name: t.library.gridLabel });
+    await waitFor(() => expect(eventsSync().opens).toBeGreaterThan(0));
+    await act(() => eventsSync().done);
+    act(() => {
+      void router.navigate(`/library?tag=${y.name}`);
+    });
+    const before = count(db, [y.name]);
+    await waitFor(() => expect(shownTotal()).toBe(t.library.count(before)));
+
+    // x 蕴含 y：带 x 的资源也算带 y
+    act(() => {
+      db.patchTerm(x.id, { implies: [...x.implies, y.id] });
+    });
+    const after = count(db, [y.name]);
+    expect(after).toBeGreaterThan(before);
+    await waitFor(() => expect(shownTotal()).toBe(t.library.count(after)));
+
+    // 离开这个筛选（列表不再显示），再去掉蕴含：回到筛选时按服务端的结果重新拉取，不用缓存
+    act(() => {
+      void router.navigate("/library");
+    });
+    await waitFor(() => expect(router.state.location.search).toBe(""));
+    await waitFor(() => expect(shownTotal()).toBe(t.library.count(count(db, []))));
+    act(() => {
+      db.patchTerm(x.id, { implies: x.implies.filter((id) => id !== y.id) });
+    });
+    expect(count(db, [y.name])).toBe(before);
+    // 事件处理（合并窗口之后）完成：未显示的按词条筛选的列表已标记过期
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: queryKeys.assetsAll })
+          .find((q) => (q.queryKey[1] as AssetQuery).filter.tags_include?.includes(y.name))?.state
+          .isInvalidated,
+      ).toBe(true),
+    );
+    act(() => {
+      void router.navigate(`/library?tag=${y.name}`);
+    });
+    await waitFor(() => expect(shownTotal()).toBe(t.library.count(before)));
   });
 });

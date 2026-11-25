@@ -6,7 +6,7 @@ import { authStore } from "../auth/authStore";
 import { annotationKeys } from "./annotation";
 import { api, eventsUrl, unwrap } from "./client";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
-import type { ApiEvent, Job } from "./types";
+import type { ApiEvent, AssetQuery, Collection, Job } from "./types";
 
 /** 事件通道连上的次数，与最近一次连上后重新拉取的完成（测试等待用，不依赖时间） */
 const sync: { opens: number; done: Promise<unknown> } = { opens: 0, done: Promise.resolve() };
@@ -161,21 +161,37 @@ export function connectEvents(opts: EventsOptions): () => void {
     }, wait);
   };
 
+  /**
+   * 结果可能随词表变化的列表：按词条包含 / 排除筛选（蕴含与别名在服务端展开），
+   * 以及智能集合（保存的筛选条件中可能有词条；手动集合不受影响）
+   */
+  const dependsOnTerms = (q: AssetQuery) => {
+    const f = q.filter;
+    if ((f.tags_include?.length ?? 0) > 0 || (f.tags_exclude?.length ?? 0) > 0) return true;
+    if (f.collection_id === undefined) return false;
+    const list = qc.getQueryData<{ items: Collection[] }>(queryKeys.collections)?.items;
+    return list?.find((c) => c.collection_id === f.collection_id)?.kind !== "manual";
+  };
+
   // 资源列表的刷新：合并节流窗口内的变化。变化的资源 ID 累积起来交给 refreshAssetLists 判断能否接上；
-  // 事件中 asset_ids 为空（数量过多）时为未知；集合变化只影响按集合筛选的列表，按未知处理
+  // 事件中 asset_ids 为空（数量过多）时为未知；集合变化只影响按集合筛选的列表，词表变化只影响
+  // 结果可能随之变化的列表，都按未知处理（未显示的列表标记过期，下次显示时重新拉取）
   let lastListFlush = 0;
   let listTimer: ReturnType<typeof setTimeout> | null = null;
   let changedIds = new Set<string>();
   let changedUnknown = false;
   let collectionsChanged = false;
+  let termsChanged = false;
   const scheduleList = (change: {
     ids?: readonly string[];
     unknown?: boolean;
     collections?: boolean;
+    terms?: boolean;
   }) => {
     for (const id of change.ids ?? []) changedIds.add(id);
     if (change.unknown) changedUnknown = true;
     if (change.collections) collectionsChanged = true;
+    if (change.terms) termsChanged = true;
     if (listTimer) return;
     const wait = Math.max(coalesceMs, lastListFlush + listThrottleMs - Date.now());
     listTimer = setTimeout(() => {
@@ -184,15 +200,19 @@ export function connectEvents(opts: EventsOptions): () => void {
       const ids = [...changedIds];
       const unknown = changedUnknown;
       const collections = collectionsChanged;
+      const terms = termsChanged;
       changedIds = new Set();
       changedUnknown = false;
       collectionsChanged = false;
+      termsChanged = false;
       const assetsChanged = unknown || ids.length > 0;
+      const unknownFor = (q: AssetQuery) =>
+        (collections && q.filter.collection_id !== undefined) || (terms && dependsOnTerms(q));
       // 每个列表的刷新排队执行，不会因为列表正在拉取而丢失
       void refreshAssetLists(qc, {
         changed: unknown ? null : ids,
-        only: (q) => assetsChanged || (collections && q.filter.collection_id !== undefined),
-        unknownFor: (q) => collections && q.filter.collection_id !== undefined,
+        only: (q) => assetsChanged || unknownFor(q),
+        unknownFor,
       });
     }, wait);
   };
@@ -237,6 +257,9 @@ export function connectEvents(opts: EventsOptions): () => void {
         break;
       case "terms.changed":
         schedule("terms");
+        // 蕴含与别名变化会改变按词条筛选的结果与智能集合的计数
+        scheduleList({ terms: true });
+        schedule("collections");
         break;
       case "settings.changed":
         schedule("settings");
