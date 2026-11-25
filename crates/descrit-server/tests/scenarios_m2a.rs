@@ -1053,3 +1053,77 @@ async fn sessions_expire_when_idle() {
     assert_eq!(st, StatusCode::OK, "Bearer token 不受影响");
     server.stop().await;
 }
+
+/// 联调：每个任务结束时恰好推送一次结束状态的 job.updated（此前同一毫秒内两条相同的 done）。
+/// 导入、标注与清空回收站三种任务，各跑几次。进度间隔为 0：每处理一项都推送进度（真实模型每项约 1 秒，
+/// 默认 250 ms 的间隔下最后一项之后同样会推送），最后一项的进度与结束各推送一次。
+#[tokio::test]
+async fn each_job_reports_its_final_state_exactly_once() {
+    let models = Arc::new(FakeModels::default());
+    let mut server = TestServer::start_with(Options {
+        models: Some(models),
+        progress_interval: Duration::ZERO,
+        ..Options::default()
+    })
+    .await;
+    let s = &server;
+    let cookie = s.login().await;
+    let mut ev = s.events(Some(&cookie)).await.unwrap();
+    let mut jobs = Vec::new();
+    for round in 0..3u8 {
+        let dir = s.import_root.join(format!("round{round}"));
+        for i in 0..3u8 {
+            write(
+                &dir.join(format!("{i}.png")),
+                &png(30 + u32::from(i), 20, round * 10 + i),
+            );
+        }
+        let job = s.import_dir(&dir).await;
+        jobs.push(job["job_id"].as_str().unwrap().to_string());
+    }
+    let ids: Vec<String> = s
+        .assets(json!({}))
+        .await
+        .iter()
+        .map(|a| a["asset_id"].as_str().unwrap().to_string())
+        .collect();
+    for chunk in ids.chunks(3) {
+        let refs: Vec<&String> = chunk.iter().collect();
+        let job = annotate(
+            s,
+            &refs,
+            json!({"provider": "builtin:wd14", "model_id": TEST_MODEL}),
+        )
+        .await;
+        jobs.push(job["job_id"].as_str().unwrap().to_string());
+    }
+    s.post(
+        "/api/assets/trash",
+        "/api/assets/trash",
+        json!({"selection": {"kind": "ids", "ids": &ids[..2]}}),
+    )
+    .await;
+    let (_, job) = s
+        .post("/api/trash/empty", "/api/trash/empty", json!({}))
+        .await;
+    let job = s.wait_job(job["job_id"].as_str().unwrap()).await;
+    jobs.push(job["job_id"].as_str().unwrap().to_string());
+
+    // 收集到事件流安静下来为止（批量事件至多每秒一条）
+    let mut events = Vec::new();
+    while let Some(e) = ev.next(Duration::from_millis(1500)).await {
+        events.push(e);
+    }
+    for id in &jobs {
+        let finals: Vec<&Value> = events
+            .iter()
+            .filter(|e| {
+                e["type"] == "job.updated"
+                    && e["job"]["job_id"] == id.as_str()
+                    && e["job"]["status"] == "done"
+            })
+            .collect();
+        assert_eq!(finals.len(), 1, "job {id}: {finals:#?}");
+    }
+    server.stop().await;
+}

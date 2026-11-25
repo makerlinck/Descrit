@@ -2,6 +2,8 @@
 //!
 //! 以会话 cookie 建立的连接在会话过期后关闭：每隔 `session_sweep` 检查一次（默认 60 秒）。
 
+use std::collections::HashMap;
+
 use axum::Extension;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -9,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use descrit_app::Event;
-use descrit_domain::AssetId;
+use descrit_domain::{AssetId, JobId};
 use descrit_query::JobView;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -85,22 +87,48 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
     }))
 }
 
+/// 每个连接记住的任务数上限（只用于去掉重复的 job.updated，超过时清空重来）。
+const SENT_JOBS_MAX: usize = 256;
+
+/// job.updated 按 ID 在发送时读取任务的当前状态：同一任务排队的几条事件（开始、各项进度、结束）在发送时
+/// 若任务已经结束，读出的是同一个状态。与这个连接上一次发送的该任务的内容相同时不再发送。
+fn duplicate_job_event(sent: &mut HashMap<JobId, String>, event: &WireEvent, text: &str) -> bool {
+    let WireEvent::JobUpdated { job } = event else {
+        return false;
+    };
+    if sent.get(&job.job_id).is_some_and(|last| last == text) {
+        return true;
+    }
+    if sent.len() >= SENT_JOBS_MAX && !sent.contains_key(&job.job_id) {
+        sent.clear();
+    }
+    sent.insert(job.job_id, text.to_string());
+    false
+}
+
 async fn forward(s: ApiState, mut socket: WebSocket, session: Option<String>) {
     let mut rx = s.events.subscribe();
+    let mut sent_jobs: HashMap<JobId, String> = HashMap::new();
     let mut sweep = tokio::time::interval(s.config.session_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             received = rx.recv() => match received {
                 Ok(event) => {
-                    let text = match wire(&s, event).await {
-                        Ok(Some(e)) => serde_json::to_string(&e).expect("event serializes"),
+                    let (event, text) = match wire(&s, event).await {
+                        Ok(Some(e)) => {
+                            let text = serde_json::to_string(&e).expect("event serializes");
+                            (e, text)
+                        }
                         Ok(None) => continue,
                         Err(e) => {
                             tracing::warn!(error = %e.message, "failed to build event");
                             continue;
                         }
                     };
+                    if duplicate_job_event(&mut sent_jobs, &event, &text) {
+                        continue;
+                    }
                     if socket.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
