@@ -1,0 +1,626 @@
+//! 任务：创建、取消、重试、清除，以及调度器逐项执行时调用的步骤。
+
+use descrit_domain::{
+    AssetId, AssetStatus, CancelEffect, ImportSource, ItemOutcome, ItemResult, Job, JobError,
+    JobId, JobItem, JobKind, JobParams, JobStatus, ResourceClass, UploadState,
+};
+
+use crate::{App, AppError, AppResult, Event};
+
+/// 执行一步后的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// 处理了一项（或完成了扫描），任务继续
+    Continue(StepReport),
+    /// 任务已结束（或已不在 running 状态）
+    Finished(JobStatus),
+}
+
+/// 一步中发生的、需要通知前端的变化。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepReport {
+    /// 新增、合并来源或清除的资源
+    pub asset: Option<AssetId>,
+    /// 集合成员或计数发生了变化
+    pub collections_changed: bool,
+}
+
+impl App {
+    /// 清空回收站（以任务执行）。
+    pub fn empty_trash(&self) -> AppResult<JobId> {
+        let job = Job::new(
+            JobId(self.ports.ids.ulid()),
+            JobParams::TrashPurge,
+            None,
+            self.ports.clock.now(),
+        );
+        let mut tx = self.ports.store.begin()?;
+        tx.insert_job(&job)?;
+        tx.commit()?;
+        self.publish(Event::JobUpdated(job.id));
+        self.ports.waker.wake();
+        Ok(job.id)
+    }
+
+    /// queued 的任务立即取消；running 的任务在当前项处理完后取消。剩余 pending 项记为 skipped。
+    pub fn cancel_job(&self, id: JobId) -> AppResult<()> {
+        let now = self.ports.clock.now();
+        let mut tx = self.ports.store.begin()?;
+        let mut job = tx
+            .job(id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
+        let effect = job.request_cancel(now)?;
+        let mut closed_upload = None;
+        if effect == CancelEffect::Immediate {
+            let skipped = tx.skip_pending_items(id)?;
+            job.skip_pending(skipped);
+            if let JobParams::Import {
+                source: ImportSource::Upload { session_id },
+                ..
+            } = &job.params
+                && let Some(mut session) = tx.upload(*session_id)?
+                && session.state == UploadState::Open
+            {
+                session.state = UploadState::Cancelled;
+                tx.update_upload(&session)?;
+                closed_upload = Some(session.id);
+            }
+        }
+        tx.update_job(&job)?;
+        tx.commit()?;
+        if let Some(session) = closed_upload {
+            self.remove_staged_session(session);
+        }
+        self.publish(Event::JobUpdated(id));
+        Ok(())
+    }
+
+    /// 重试（契约 `retry`）：整体失败的任务重新执行；可重试的失败项重新置为 pending，
+    /// 只取决于内容的失败项保持 failed。没有可重试的内容（`Job.retryable = false`）时返回冲突。
+    pub fn retry_job(&self, id: JobId) -> AppResult<()> {
+        let mut tx = self.ports.store.begin()?;
+        let mut job = tx
+            .job(id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
+        let (was_failed, failed_before) = (job.status == JobStatus::Failed, job.failed);
+        job.retry()?;
+        let reset = tx.reset_failed_items(id)?;
+        job.failed = failed_before - reset;
+        if reset == 0 && !was_failed {
+            return Err(AppError::Conflict(format!(
+                "job {id} has no retryable failed items (their content is unsupported)"
+            )));
+        }
+        tx.update_job(&job)?;
+        tx.commit()?;
+        self.publish(Event::JobUpdated(id));
+        self.ports.waker.wake();
+        Ok(())
+    }
+
+    /// 移除一个已结束的任务（done / failed / cancelled，含有失败项的也可以），并清理它残留的暂存数据。
+    pub fn delete_job(&self, id: JobId) -> AppResult<()> {
+        let mut tx = self.ports.store.begin()?;
+        let job = tx
+            .job(id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
+        if !job.status.is_finished() {
+            return Err(AppError::Conflict(format!(
+                "job {id} is {}; only finished jobs can be removed",
+                job.status.as_str()
+            )));
+        }
+        tx.delete_job(id)?;
+        tx.commit()?;
+        if let JobParams::Import {
+            source: ImportSource::Upload { session_id },
+            ..
+        } = &job.params
+        {
+            self.remove_staged_session(*session_id);
+        }
+        Ok(())
+    }
+
+    /// 清除「已处理」的任务：done 或 cancelled、且没有失败项。返回删除数量。
+    pub fn clear_finished_jobs(&self) -> AppResult<u64> {
+        let mut tx = self.ports.store.begin()?;
+        let mut removed = Vec::new();
+        for status in [JobStatus::Done, JobStatus::Cancelled] {
+            for job in tx.jobs_with_status(status)? {
+                if job.failed == 0 {
+                    tx.delete_job(job.id)?;
+                    removed.push(job);
+                }
+            }
+        }
+        tx.commit()?;
+        for job in &removed {
+            if let JobParams::Import {
+                source: ImportSource::Upload { session_id },
+                ..
+            } = &job.params
+            {
+                self.remove_staged_session(*session_id);
+            }
+        }
+        // 顺带清理其它不再需要的暂存文件（例如被取消的上传中跳过的项）
+        if let Err(e) = self.sweep_upload_staging(false) {
+            tracing::warn!(error = %e, "upload staging sweep failed");
+        }
+        Ok(removed.len() as u64)
+    }
+
+    /// 进程启动时调用：把 running 的任务改回 queued，续跑未完成项。
+    pub fn recover_jobs(&self) -> AppResult<u64> {
+        let mut tx = self.ports.store.begin()?;
+        let running = tx.jobs_with_status(JobStatus::Running)?;
+        for mut job in running.iter().cloned() {
+            job.requeue();
+            tx.update_job(&job)?;
+        }
+        tx.commit()?;
+        Ok(running.len() as u64)
+    }
+
+    /// 取出最早的可执行任务并标记为 running。
+    ///
+    /// 清空回收站与其它任务互斥：清除会删除 CAS 文件与资源行，而导入会按内容复用已有的文件与资源，
+    /// 两者同时执行可能留下文件缺失的 active 资源。最早的任务与正在执行的任务互斥时，这一轮不领取
+    /// 任何任务（保持先后顺序，不会饿死清空回收站），等正在执行的任务结束后再领取。
+    pub fn claim_next_job(&self, classes: &[ResourceClass]) -> AppResult<Option<JobId>> {
+        let mut tx = self.ports.store.begin()?;
+        let Some(mut job) = tx.next_runnable_job(classes)? else {
+            return Ok(None);
+        };
+        let running = tx.jobs_with_status(JobStatus::Running)?;
+        if running.iter().any(|r| exclusive(r.kind(), job.kind())) {
+            return Ok(None);
+        }
+        job.start(self.ports.clock.now())?;
+        tx.update_job(&job)?;
+        tx.commit()?;
+        Ok(Some(job.id))
+    }
+
+    /// 执行任务的下一步：生成任务项、处理一项，或者结束任务。取消在两项之间生效。
+    pub fn run_job_step(&self, id: JobId) -> AppResult<Step> {
+        let now = self.ports.clock.now();
+        let mut tx = self.ports.store.begin()?;
+        let mut job = tx
+            .job(id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
+        if job.status != JobStatus::Running {
+            return Ok(Step::Finished(job.status));
+        }
+        if job.cancel_requested {
+            let skipped = tx.skip_pending_items(id)?;
+            job.skip_pending(skipped);
+            job.finish(now);
+            tx.update_job(&job)?;
+            tx.commit()?;
+            self.tidy_finished_upload(&job);
+            return Ok(Step::Finished(job.status));
+        }
+        if !job.planned {
+            drop(tx);
+            return self.plan_job(job);
+        }
+        let Some(item) = tx.next_pending_item(id)? else {
+            job.finish(now);
+            tx.update_job(&job)?;
+            tx.commit()?;
+            self.tidy_finished_upload(&job);
+            return Ok(Step::Finished(job.status));
+        };
+        drop(tx);
+
+        match &job.params {
+            JobParams::Import {
+                source,
+                collection_id,
+            } => {
+                let (result, collections_changed) =
+                    self.import_item(id, source, *collection_id, &item)?;
+                let asset = match result {
+                    ItemResult::Done { asset_id, .. } => asset_id,
+                    _ => None,
+                };
+                Ok(Step::Continue(StepReport {
+                    asset,
+                    collections_changed,
+                }))
+            }
+            JobParams::TrashPurge => self.purge_item(id, &item),
+        }
+    }
+
+    /// 任务执行中出现意外错误时，把任务整体标记为失败。
+    pub fn fail_job(&self, id: JobId, error: &AppError) -> AppResult<()> {
+        let mut tx = self.ports.store.begin()?;
+        let Some(mut job) = tx.job(id)? else {
+            return Ok(());
+        };
+        if job.status.is_finished() {
+            return Ok(());
+        }
+        job.fail(
+            JobError::new(error.code(), error.to_string()),
+            self.ports.clock.now(),
+        );
+        tx.update_job(&job)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn plan_job(&self, job: Job) -> AppResult<Step> {
+        let planned: Result<Vec<JobItem>, JobError> = match &job.params {
+            JobParams::Import {
+                source: ImportSource::Paths { paths, recursive },
+                ..
+            } => self.scan_import_paths(paths, *recursive),
+            // 上传任务的项在上传时生成
+            JobParams::Import {
+                source: ImportSource::Upload { .. },
+                ..
+            } => Ok(Vec::new()),
+            JobParams::TrashPurge => {
+                let mut tx = self.ports.store.begin()?;
+                Ok(tx
+                    .trashed_assets()?
+                    .into_iter()
+                    .map(|(id, title)| JobItem {
+                        key: id.to_string(),
+                        label: title,
+                    })
+                    .collect())
+            }
+        };
+        let now = self.ports.clock.now();
+        let mut tx = self.ports.store.begin()?;
+        // 重新读取：扫描期间可能收到了取消请求
+        let mut fresh = tx
+            .job(job.id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {}", job.id)))?;
+        match planned {
+            Ok(items) => {
+                tx.insert_items(job.id, &items)?;
+                let total = tx.item_count(job.id)?;
+                fresh.plan(total);
+                tx.update_job(&fresh)?;
+                tx.commit()?;
+                Ok(Step::Continue(StepReport::default()))
+            }
+            Err(error) => {
+                fresh.fail(error, now);
+                tx.update_job(&fresh)?;
+                tx.commit()?;
+                Ok(Step::Finished(JobStatus::Failed))
+            }
+        }
+    }
+
+    /// 清除回收站中的一个资源：先在事务里删除元数据行，提交后删除 CAS 文件与缩略图。
+    fn purge_item(&self, job_id: JobId, item: &JobItem) -> AppResult<Step> {
+        let asset_id = AssetId::parse(&item.key).map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut tx = self.ports.store.begin()?;
+        let mut job = tx
+            .job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("job {job_id}")))?;
+        // 计划之后被恢复或已被别的任务清除的资源跳过
+        let result = if tx.asset_status(&asset_id)? == Some(AssetStatus::Trashed) {
+            tx.delete_asset(&asset_id)?;
+            ItemResult::Done {
+                outcome: ItemOutcome::Purged,
+                asset_id: Some(asset_id.clone()),
+            }
+        } else {
+            ItemResult::Skipped
+        };
+        tx.set_item_result(job_id, &item.key, &result)?;
+        job.record(&result);
+        tx.update_job(&job)?;
+        tx.commit()?;
+
+        if !matches!(result, ItemResult::Done { .. }) {
+            return Ok(Step::Continue(StepReport::default()));
+        }
+        if let Err(e) = self.ports.cas.remove(&asset_id) {
+            tracing::warn!(error = %e, %asset_id, "failed to remove CAS file");
+        }
+        if let Err(e) = self.ports.thumbs.remove_all(&asset_id) {
+            tracing::warn!(error = %e, %asset_id, "failed to remove thumbnails");
+        }
+        Ok(Step::Continue(StepReport {
+            asset: Some(asset_id),
+            collections_changed: true,
+        }))
+    }
+}
+
+/// 两类任务不能同时执行。
+fn exclusive(a: JobKind, b: JobKind) -> bool {
+    a == JobKind::TrashPurge || b == JobKind::TrashPurge
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Harness, png_bytes};
+    use descrit_domain::{ErrorCode, ItemStatus, JobResult};
+
+    const CPU: &[ResourceClass] = &[ResourceClass::Cpu];
+
+    fn import_dir(h: &Harness, n: u8) -> JobId {
+        for i in 0..n {
+            h.add_file(&format!("/roots/a/{i:02}.png"), png_bytes(i));
+        }
+        h.app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn cancel_queued_and_running() {
+        let h = Harness::new();
+        let id = import_dir(&h, 5);
+        h.app.cancel_job(id).unwrap();
+        assert_eq!(h.state().jobs[&id].status, JobStatus::Cancelled);
+        assert!(matches!(h.app.cancel_job(id), Err(AppError::Conflict(_))));
+
+        let id = h
+            .app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap();
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(id));
+        assert!(
+            matches!(h.app.run_job_step(id).unwrap(), Step::Continue(_)),
+            "扫描"
+        );
+        assert!(
+            matches!(h.app.run_job_step(id).unwrap(), Step::Continue(_)),
+            "第 1 项"
+        );
+        h.app.cancel_job(id).unwrap();
+        assert_eq!(
+            h.state().jobs[&id].status,
+            JobStatus::Running,
+            "当前项处理完后才取消"
+        );
+        assert_eq!(
+            h.app.run_job_step(id).unwrap(),
+            Step::Finished(JobStatus::Cancelled)
+        );
+        let job = h.state().jobs[&id].clone();
+        assert_eq!((job.done, job.skipped, job.total), (1, 4, Some(5)));
+        let skipped = h.state().items[&id]
+            .iter()
+            .filter(|i| i.status == ItemStatus::Skipped)
+            .count();
+        assert_eq!(skipped, 4);
+    }
+
+    /// 可重试的失败项（例如文件在扫描后消失）重新执行；只取决于内容的失败项保持 failed。
+    #[test]
+    fn retry_failed_items() {
+        let h = Harness::new();
+        h.add_file("/roots/a/good.png", png_bytes(1));
+        h.add_file("/roots/a/flaky.png", png_bytes(2));
+        h.add_file(
+            "/roots/a/broken.png",
+            [png_bytes(3), b"BAD".to_vec()].concat(),
+        );
+        let id = h
+            .app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap();
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(id));
+        assert!(matches!(h.app.run_job_step(id).unwrap(), Step::Continue(_))); // 扫描
+        h.remove_file("/roots/a/flaky.png");
+        while let Step::Continue(_) = h.app.run_job_step(id).unwrap() {}
+        assert_eq!(h.state().jobs[&id].failed, 2);
+
+        assert!(matches!(h.app.retry_job(id), Ok(())));
+        let job = h.state().jobs[&id].clone();
+        assert_eq!(
+            (job.status, job.failed),
+            (JobStatus::Queued, 1),
+            "只重置可重试的一项"
+        );
+        assert!(
+            matches!(h.app.retry_job(id), Err(AppError::Conflict(_))),
+            "queued 不能重试"
+        );
+
+        // 文件恢复后重试成功；无法解码的一项仍然失败
+        h.add_file("/roots/a/flaky.png", png_bytes(2));
+        h.run_all();
+        let job = h.state().jobs[&id].clone();
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!(
+            job.result(),
+            Some(JobResult::Import {
+                added: 2,
+                duplicates: 0,
+                failed: 1
+            })
+        );
+        assert!(
+            matches!(h.app.retry_job(id), Err(AppError::Conflict(_))),
+            "只剩只取决于内容的失败项"
+        );
+    }
+
+    /// 只能移除已结束的任务（含有失败项的也可以）。
+    #[test]
+    fn delete_finished_jobs_only() {
+        let h = Harness::new();
+        h.add_file("/roots/a/notes.txt", b"plain text".to_vec());
+        let id = h
+            .app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap();
+        assert!(
+            matches!(h.app.delete_job(id), Err(AppError::Conflict(_))),
+            "queued"
+        );
+        h.run_all();
+        assert_eq!(h.state().jobs[&id].failed, 1);
+        h.app.delete_job(id).unwrap();
+        assert!(!h.state().jobs.contains_key(&id));
+        assert!(matches!(h.app.delete_job(id), Err(AppError::NotFound(_))));
+
+        // 上传任务：同时清理暂存数据
+        let (session, job) = h.app.create_upload_session(None, None).unwrap();
+        let mut batch = h.app.begin_upload_batch(session).unwrap();
+        h.app
+            .stage_upload_file(&mut batch, "a.png", &mut png_bytes(1).as_slice())
+            .unwrap();
+        h.app.commit_upload_batch(batch).unwrap();
+        h.app.cancel_job(job).unwrap();
+        h.stage_raw(session, "LEFTOVER", b"x");
+        h.app.delete_job(job).unwrap();
+        assert!(h.state().staged.is_empty());
+        assert!(h.state().uploads.is_empty());
+    }
+
+    #[test]
+    fn whole_job_failure_can_be_retried() {
+        let h = Harness::new();
+        h.add_file("/roots/a/x.png", png_bytes(1));
+        let id = h
+            .app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap();
+        h.remove_file("/roots/a/x.png");
+        h.run_all();
+        let job = h.state().jobs[&id].clone();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error.unwrap().code, ErrorCode::NotFound);
+        h.add_file("/roots/a/x.png", png_bytes(1));
+        h.app.retry_job(id).unwrap();
+        h.run_all();
+        assert_eq!(h.state().jobs[&id].status, JobStatus::Done);
+        assert_eq!(h.state().jobs[&id].added, 1);
+    }
+
+    #[test]
+    fn restart_resumes_pending_items() {
+        let h = Harness::new();
+        let id = import_dir(&h, 4);
+        h.app.claim_next_job(CPU).unwrap();
+        h.app.run_job_step(id).unwrap();
+        h.app.run_job_step(id).unwrap();
+        h.app.run_job_step(id).unwrap();
+        // 进程在这里退出：任务仍为 running
+        assert_eq!(h.app.recover_jobs().unwrap(), 1);
+        assert_eq!(h.state().jobs[&id].status, JobStatus::Queued);
+        h.run_all();
+        let job = h.state().jobs[&id].clone();
+        assert_eq!(job.status, JobStatus::Done);
+        assert_eq!(
+            job.result(),
+            Some(JobResult::Import {
+                added: 4,
+                duplicates: 0,
+                failed: 0
+            })
+        );
+    }
+
+    /// 清空回收站与导入互斥，并保持先后顺序：排在前面的清空回收站不会被后来的导入越过。
+    #[test]
+    fn trash_purge_and_imports_never_run_together() {
+        let h = Harness::new();
+        let first = import_dir(&h, 3);
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(first));
+        let purge = h.app.empty_trash().unwrap();
+        h.add_file("/roots/b/x.png", png_bytes(50));
+        let second = h
+            .app
+            .import_paths(&["/roots/b".into()], true, None)
+            .unwrap();
+        assert_eq!(
+            h.app.claim_next_job(CPU).unwrap(),
+            None,
+            "导入执行中，清空回收站等待"
+        );
+        while let Step::Continue(_) = h.app.run_job_step(first).unwrap() {}
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(purge));
+        assert_eq!(
+            h.app.claim_next_job(CPU).unwrap(),
+            None,
+            "清空回收站执行中，导入等待"
+        );
+        while let Step::Continue(_) = h.app.run_job_step(purge).unwrap() {}
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(second));
+        // 导入之间不互斥
+        let third = import_dir(&h, 1);
+        assert_eq!(h.app.claim_next_job(CPU).unwrap(), Some(third));
+    }
+
+    #[test]
+    fn purge_removes_files_and_rows() {
+        let h = Harness::new();
+        let a = h.seed_asset(1);
+        let b = h.seed_asset(2);
+        let c = h.seed_asset(3);
+        let coll = h
+            .app
+            .create_collection(
+                "m".into(),
+                descrit_domain::CollectionKind::Manual,
+                None,
+                None,
+            )
+            .unwrap();
+        h.app
+            .add_collection_members(coll, &[a.clone(), b.clone()])
+            .unwrap();
+        h.app.trash_assets(&[a.clone(), b.clone()]).unwrap();
+        let id = h.app.empty_trash().unwrap();
+        h.app.claim_next_job(CPU).unwrap();
+        h.app.run_job_step(id).unwrap(); // 生成清单
+        h.app.restore_assets(std::slice::from_ref(&b)).unwrap(); // 计划之后恢复
+        while let Step::Continue(_) = h.app.run_job_step(id).unwrap() {}
+        let state = h.state();
+        let job = &state.jobs[&id];
+        assert_eq!(job.result(), Some(JobResult::TrashPurge { purged: 1 }));
+        assert_eq!(job.skipped, 1);
+        assert!(!state.assets.contains_key(&a));
+        assert!(state.assets.contains_key(&b) && state.assets.contains_key(&c));
+        assert!(!state.cas.contains_key(&a) && !state.thumbs.iter().any(|(id, _)| id == &a));
+        assert!(state.sources.iter().all(|s| s.asset_id != a));
+        assert!(state.members.iter().all(|(_, id)| id != &a));
+    }
+
+    #[test]
+    fn clear_finished_keeps_jobs_with_failures() {
+        let h = Harness::new();
+        h.add_file("/roots/a/ok.png", png_bytes(1));
+        let ok = h
+            .app
+            .import_paths(&["/roots/a".into()], true, None)
+            .unwrap();
+        h.run_all();
+        h.add_file("/roots/b/bad.txt", b"not an image at all".to_vec());
+        let bad = h
+            .app
+            .import_paths(&["/roots/b".into()], true, None)
+            .unwrap();
+        h.run_all();
+        let purge = h.app.empty_trash().unwrap();
+        h.run_all();
+        let queued = h.app.empty_trash().unwrap();
+        assert_eq!(
+            h.app.clear_finished_jobs().unwrap(),
+            2,
+            "ok 与已完成的清空任务"
+        );
+        let state = h.state();
+        assert!(!state.jobs.contains_key(&ok) && !state.items.contains_key(&ok));
+        assert!(!state.jobs.contains_key(&purge));
+        assert!(state.jobs.contains_key(&bad), "有失败项的任务保留");
+        assert!(state.jobs.contains_key(&queued), "未结束的任务保留");
+    }
+}

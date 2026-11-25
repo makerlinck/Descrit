@@ -1,0 +1,19 @@
+[package]
+name = "descrit-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 导出端口的内存实现（testing::Harness），供其它 crate 的测试使用
+testing = []
+
+[dependencies]
+descrit-domain.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ulid.workspace = true
