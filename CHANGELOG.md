@@ -4,7 +4,15 @@
 
 Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`，前端 `package.json` 与之保持一致。
 
-## [0.1.0] - 2026-11-25
+## [Unreleased]
+
+### 新增（M1 · 资源库，服务器形态）
+
+- 后端（Rust）：分层 workspace（domain / app / query / store / jobs / api / runtime / server）；本地路径与浏览器上传导入（SHA-256 去重、来源合并、EXIF 方向校正、缩略图）；手动与智能集合；回收站；持久任务队列（取消、重试、移除、重启续跑）；会话与 token 鉴权、Host 与 Origin 校验；WebSocket 实时事件。
+- 前端（React）：通栏外壳、Logo 菜单、任务队列浮层；资源库（筛选、虚拟网格、选择与批量操作、集合、回收站、快速预览）；单图视图的查看模式；任务中心；导入面板；设置弹窗（外观、关于）。
+- 契约：`contracts/openapi.yaml` 覆盖 M1 全部接口，前后端均以契约校验。
+
+
 
 ### 新增
 
