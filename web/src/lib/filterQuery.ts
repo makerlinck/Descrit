@@ -1,0 +1,228 @@
+// 资源库筛选状态 ↔ 地址栏参数 ↔ 契约中的 AssetFilter / AssetQuery。
+//
+// 范围（scope）由路由决定：全部资源、回收站、某个集合。其余筛选条件放在查询参数里，
+// 这样前进后退、刷新页面、从单图视图返回时，筛选结果保持一致。
+import {
+  ASSET_MIMES,
+  ASSET_ORIGINS,
+  ASSET_SORTS,
+  type AssetFilter,
+  type AssetMime,
+  type AssetOrigin,
+  type AssetQuery,
+  type AssetSort,
+  REVIEW_STATES,
+  type ReviewState,
+  type Ulid,
+} from "../api/types";
+
+export type LibraryScope =
+  | { kind: "all" }
+  | { kind: "trash" }
+  | { kind: "collection"; collectionId: Ulid };
+
+export interface LibraryFilter {
+  text: string;
+  reviewStates: ReviewState[];
+  mimes: AssetMime[];
+  origin: AssetOrigin | null;
+  /** RFC 3339 UTC */
+  importedAfter: string | null;
+  /** RFC 3339 UTC */
+  importedBefore: string | null;
+  minWidth: number | null;
+  minHeight: number | null;
+}
+
+export interface LibraryView {
+  scope: LibraryScope;
+  filter: LibraryFilter;
+  sort: AssetSort;
+}
+
+export const DEFAULT_SORT: AssetSort = "imported_desc";
+export const TEXT_MAX_LENGTH = 200;
+export const PAGE_SIZE = 200;
+
+export const emptyFilter: LibraryFilter = {
+  text: "",
+  reviewStates: [],
+  mimes: [],
+  origin: null,
+  importedAfter: null,
+  importedBefore: null,
+  minWidth: null,
+  minHeight: null,
+};
+
+function ordered<T>(values: readonly T[], order: readonly T[]): T[] {
+  const set = new Set(values);
+  return order.filter((v) => set.has(v));
+}
+
+function positiveInt(v: number | null): number | null {
+  if (v === null || !Number.isFinite(v)) return null;
+  const n = Math.floor(v);
+  return n >= 1 ? n : null;
+}
+
+/** 筛选条件本身（不含 status 与 collection_id），用于保存智能集合 */
+export function filterConditions(filter: LibraryFilter): AssetFilter {
+  const out: AssetFilter = {};
+  const text = filter.text.trim().slice(0, TEXT_MAX_LENGTH);
+  if (text) out.text = text;
+  const states = ordered(filter.reviewStates, REVIEW_STATES);
+  if (states.length > 0) out.review_states = states;
+  const mimes = ordered(filter.mimes, ASSET_MIMES);
+  if (mimes.length > 0) out.mime = mimes;
+  if (filter.origin) out.origin = filter.origin;
+  if (filter.importedAfter) out.imported_after = filter.importedAfter;
+  if (filter.importedBefore) out.imported_before = filter.importedBefore;
+  const w = positiveInt(filter.minWidth);
+  if (w !== null) out.min_width = w;
+  const h = positiveInt(filter.minHeight);
+  if (h !== null) out.min_height = h;
+  return out;
+}
+
+/** 当前视图对应的 AssetFilter（同时用于查询与 Selection.filter） */
+export function toAssetFilter(view: Pick<LibraryView, "scope" | "filter">): AssetFilter {
+  const out: AssetFilter = {
+    status: view.scope.kind === "trash" ? "trashed" : "active",
+    ...filterConditions(view.filter),
+  };
+  if (view.scope.kind === "collection") out.collection_id = view.scope.collectionId;
+  return out;
+}
+
+export function toAssetQuery(
+  view: LibraryView,
+  cursor: string | null = null,
+  limit = PAGE_SIZE,
+): AssetQuery {
+  const q: AssetQuery = { filter: toAssetFilter(view), sort: view.sort, limit };
+  if (cursor) q.cursor = cursor;
+  return q;
+}
+
+/** 有没有设置除范围以外的筛选条件 */
+export function hasConditions(filter: LibraryFilter): boolean {
+  return Object.keys(filterConditions(filter)).length > 0;
+}
+
+// ---------- 地址栏参数 ----------
+
+const MIME_SHORT: Record<AssetMime, string> = {
+  "image/jpeg": "jpeg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+const MIME_FROM_SHORT = new Map(Object.entries(MIME_SHORT).map(([k, v]) => [v, k as AssetMime]));
+
+function list(params: URLSearchParams, key: string): string[] {
+  const raw = params.get(key);
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function num(params: URLSearchParams, key: string): number | null {
+  const raw = params.get(key);
+  if (!raw) return null;
+  return positiveInt(Number(raw));
+}
+
+function timestamp(params: URLSearchParams, key: string): string | null {
+  const raw = params.get(key);
+  if (!raw) return null;
+  const t = Date.parse(raw);
+  return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+export function parseFilterParams(params: URLSearchParams): {
+  filter: LibraryFilter;
+  sort: AssetSort;
+} {
+  const states = list(params, "state").filter((s): s is ReviewState =>
+    (REVIEW_STATES as readonly string[]).includes(s),
+  );
+  const mimes = list(params, "mime")
+    .map((s) => MIME_FROM_SHORT.get(s))
+    .filter((m): m is AssetMime => m !== undefined);
+  const originRaw = params.get("origin");
+  const origin = (ASSET_ORIGINS as readonly string[]).includes(originRaw ?? "")
+    ? (originRaw as AssetOrigin)
+    : null;
+  const sortRaw = params.get("sort");
+  const sort = (ASSET_SORTS as readonly string[]).includes(sortRaw ?? "")
+    ? (sortRaw as AssetSort)
+    : DEFAULT_SORT;
+  return {
+    filter: {
+      text: (params.get("q") ?? "").slice(0, TEXT_MAX_LENGTH),
+      reviewStates: ordered(states, REVIEW_STATES),
+      mimes: ordered(mimes, ASSET_MIMES),
+      origin,
+      importedAfter: timestamp(params, "after"),
+      importedBefore: timestamp(params, "before"),
+      minWidth: num(params, "minw"),
+      minHeight: num(params, "minh"),
+    },
+    sort,
+  };
+}
+
+/**
+ * 把筛选条件写回查询参数。保留与筛选无关的参数（例如 asset）。
+ */
+export function writeFilterParams(
+  base: URLSearchParams,
+  filter: LibraryFilter,
+  sort: AssetSort,
+): URLSearchParams {
+  const params = new URLSearchParams(base);
+  for (const key of ["q", "state", "mime", "origin", "after", "before", "minw", "minh", "sort"]) {
+    params.delete(key);
+  }
+  const c = filterConditions(filter);
+  if (c.text) params.set("q", c.text);
+  if (c.review_states) params.set("state", c.review_states.join(","));
+  if (c.mime) params.set("mime", c.mime.map((m) => MIME_SHORT[m]).join(","));
+  if (c.origin) params.set("origin", c.origin);
+  if (c.imported_after) params.set("after", c.imported_after);
+  if (c.imported_before) params.set("before", c.imported_before);
+  if (c.min_width) params.set("minw", String(c.min_width));
+  if (c.min_height) params.set("minh", String(c.min_height));
+  if (sort !== DEFAULT_SORT) params.set("sort", sort);
+  return params;
+}
+
+// ---------- 路由 ----------
+
+export function scopePath(scope: LibraryScope): string {
+  switch (scope.kind) {
+    case "all":
+      return "/library";
+    case "trash":
+      return "/library/trash";
+    case "collection":
+      return `/library/collections/${scope.collectionId}`;
+  }
+}
+
+/** 本地日期（YYYY-MM-DD）的起点 → RFC 3339 UTC */
+export function localDateToTimestamp(date: string, endOfDay = false): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + (endOfDay ? 1 : 0));
+  return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** RFC 3339 → 本地日期（YYYY-MM-DD）。endOfDay 与 localDateToTimestamp 对应 */
+export function timestampToLocalDate(ts: string, endOfDay = false): string {
+  const d = new Date(Date.parse(ts) - (endOfDay ? 1 : 0));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}

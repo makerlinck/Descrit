@@ -1,0 +1,259 @@
+// 实时事件：订阅 /api/events（WebSocket），按事件让查询失效；断线后指数退避重连。
+// 每次连上（包括第一次）都重新拉取当前可见数据（契约 README「实时事件」）；
+// 握手失败时探测会话，会话失效则显示解锁对话框。
+import type { QueryClient } from "@tanstack/react-query";
+import { authStore } from "../auth/authStore";
+import { api, eventsUrl, unwrap } from "./client";
+import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
+import type { ApiEvent, Job } from "./types";
+
+export const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000, 30000] as const;
+
+export function backoffDelay(attempt: number, random: () => number = Math.random): number {
+  const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)] ?? 30000;
+  return Math.round(base * (0.75 + random() * 0.5));
+}
+
+export interface EventsOptions {
+  queryClient: QueryClient;
+  /** 任务进入结束状态（done / failed / cancelled）时调用，用于轻提示 */
+  onJobFinished?: (job: Job) => void;
+  url?: string;
+  /** 合并失效请求的间隔 */
+  coalesceMs?: number;
+  /**
+   * 资源列表的刷新至多每隔多久一次（每次只拉取第一页，见 refreshAssetLists）。
+   * 导入过程中 assets.changed 很频繁，合并后再刷新。
+   */
+  listThrottleMs?: number;
+  /** 任务中心分页列表与任务逐项状态的失效至多每隔多久一次（进度事件每个任务至多每 250ms 一条） */
+  jobThrottleMs?: number;
+}
+
+const TERMINAL = new Set(["done", "failed", "cancelled"]);
+
+export function parseEvent(raw: unknown): ApiEvent | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const v = JSON.parse(raw) as { type?: unknown };
+    if (
+      v &&
+      (v.type === "job.updated" ||
+        v.type === "assets.changed" ||
+        v.type === "collections.changed" ||
+        v.type === "library.changed")
+    ) {
+      return v as ApiEvent;
+    }
+  } catch {
+    // 忽略无法解析的消息
+  }
+  return null;
+}
+
+/**
+ * 建立事件连接。返回关闭函数。
+ */
+export function connectEvents(opts: EventsOptions): () => void {
+  const qc = opts.queryClient;
+  const coalesceMs = opts.coalesceMs ?? 400;
+  const listThrottleMs = opts.listThrottleMs ?? 2000;
+  let ws: WebSocket | null = null;
+  let attempt = 0;
+  let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  // 只按事件记录任务状态，用于轻提示去重。job.updated 只在状态或进度变化时推送，
+  // 因此第一次收到某任务的结束状态就是它刚刚结束（后端立即执行任务，可能没有中间事件）。
+  // 不用缓存中的状态：创建任务的响应可能晚于结束事件写入缓存，会误判为「已经结束」。
+  const lastStatus = new Map<string, string>();
+
+  // 合并短时间内的多个失效请求（导入过程中 assets.changed 会很频繁）
+  const pending = new Set<string>();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  const schedule = (key: string) => {
+    pending.add(key);
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      const keys = [...pending];
+      pending.clear();
+      for (const k of keys) {
+        if (k === "asset") void qc.invalidateQueries({ queryKey: queryKeys.assetAll });
+        else if (k.startsWith("asset:"))
+          void qc.invalidateQueries({ queryKey: queryKeys.asset(k.slice(6)) });
+        else if (k === "collections")
+          void qc.invalidateQueries({ queryKey: queryKeys.collections });
+        else if (k === "stats") void qc.invalidateQueries({ queryKey: queryKeys.stats });
+      }
+    }, coalesceMs);
+  };
+
+  // 任务相关的失效：进度事件很频繁，按键合并、节流
+  const jobThrottleMs = opts.jobThrottleMs ?? 1000;
+  const pendingJobs = new Set<string>();
+  let lastJobFlush = 0;
+  let jobTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleJobs = (key: string) => {
+    pendingJobs.add(key);
+    if (jobTimer) return;
+    const wait = Math.max(0, lastJobFlush + jobThrottleMs - Date.now());
+    jobTimer = setTimeout(() => {
+      jobTimer = null;
+      lastJobFlush = Date.now();
+      const keys = [...pendingJobs];
+      pendingJobs.clear();
+      for (const k of keys) {
+        if (k === "pages") {
+          void qc.invalidateQueries({
+            queryKey: ["jobs", "list"],
+            predicate: (q) => q.queryKey.includes("pages"),
+          });
+        } else if (k.startsWith("items:")) {
+          void qc.invalidateQueries({ queryKey: ["jobs", "items", k.slice(6)] });
+        }
+      }
+    }, wait);
+  };
+
+  // 资源列表的刷新：合并节流窗口内的变化。变化的资源 ID 累积起来交给 refreshAssetLists 判断能否接上；
+  // 事件中 asset_ids 为空（数量过多）时为未知；集合变化只影响按集合筛选的列表，按未知处理
+  let lastListFlush = 0;
+  let listTimer: ReturnType<typeof setTimeout> | null = null;
+  let changedIds = new Set<string>();
+  let changedUnknown = false;
+  let collectionsChanged = false;
+  const scheduleList = (change: {
+    ids?: readonly string[];
+    unknown?: boolean;
+    collections?: boolean;
+  }) => {
+    for (const id of change.ids ?? []) changedIds.add(id);
+    if (change.unknown) changedUnknown = true;
+    if (change.collections) collectionsChanged = true;
+    if (listTimer) return;
+    const wait = Math.max(coalesceMs, lastListFlush + listThrottleMs - Date.now());
+    listTimer = setTimeout(() => {
+      listTimer = null;
+      lastListFlush = Date.now();
+      const ids = [...changedIds];
+      const unknown = changedUnknown;
+      const collections = collectionsChanged;
+      changedIds = new Set();
+      changedUnknown = false;
+      collectionsChanged = false;
+      const assetsChanged = unknown || ids.length > 0;
+      // 每个列表的刷新排队执行，不会因为列表正在拉取而丢失
+      void refreshAssetLists(qc, {
+        changed: unknown ? null : ids,
+        only: (q) => assetsChanged || (collections && q.filter.collection_id !== undefined),
+        unknownFor: (q) => collections && q.filter.collection_id !== undefined,
+      });
+    }, wait);
+  };
+
+  const handle = (event: ApiEvent) => {
+    switch (event.type) {
+      case "job.updated": {
+        const job = event.job;
+        const prev = lastStatus.get(job.job_id);
+        lastStatus.set(job.job_id, job.status);
+        noteJobEvent(job);
+        const { pagesMissing } = upsertJob(qc, job);
+        if (pagesMissing) scheduleJobs("pages");
+        scheduleJobs(`items:${job.job_id}`);
+        if (TERMINAL.has(job.status) && (prev === undefined || !TERMINAL.has(prev))) {
+          opts.onJobFinished?.(job);
+        }
+        break;
+      }
+      case "assets.changed":
+        scheduleList(event.asset_ids.length === 0 ? { unknown: true } : { ids: event.asset_ids });
+        if (event.asset_ids.length === 0) schedule("asset");
+        else for (const id of event.asset_ids) schedule(`asset:${id}`);
+        break;
+      case "collections.changed":
+        schedule("collections");
+        schedule("asset");
+        scheduleList({ collections: true });
+        break;
+      case "library.changed":
+        schedule("stats");
+        schedule("collections");
+        break;
+    }
+  };
+
+  const connect = () => {
+    if (disposed) return;
+    if (authStore.get() === "locked") return; // 解锁后再连接
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(opts.url ?? eventsUrl());
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    ws = socket;
+    let opened = false;
+    socket.onopen = () => {
+      opened = true;
+      attempt = 0;
+      // 连接建立之前（包括第一次）可能错过事件：重新拉取当前可见数据
+      void refreshAll(qc);
+    };
+    socket.onmessage = (msg) => {
+      const event = parseEvent(msg.data);
+      if (event) handle(event);
+    };
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      // 握手失败（例如服务重启后会话失效、Origin 不符）：浏览器拿不到状态码，
+      // 用一个普通请求探测；401 时客户端中间件锁定会话、显示解锁对话框，解锁后再连接
+      if (!opened) void probe();
+      scheduleReconnect();
+    };
+    socket.onerror = () => {
+      // onclose 随后触发
+    };
+  };
+
+  const probe = async () => {
+    try {
+      await unwrap(api.GET("/api/meta"));
+    } catch {
+      // 401 已由客户端中间件处理；其它错误照常退避重连
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (disposed || retryTimer) return;
+    const delay = backoffDelay(attempt);
+    attempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const unsubscribeAuth = authStore.subscribe(() => {
+    if (authStore.get() === "ok" && !ws && !retryTimer) {
+      attempt = 0;
+      connect();
+    }
+  });
+
+  connect();
+
+  return () => {
+    disposed = true;
+    unsubscribeAuth();
+    if (retryTimer) clearTimeout(retryTimer);
+    if (flushTimer) clearTimeout(flushTimer);
+    if (listTimer) clearTimeout(listTimer);
+    if (jobTimer) clearTimeout(jobTimer);
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+    }
+  };
+}
