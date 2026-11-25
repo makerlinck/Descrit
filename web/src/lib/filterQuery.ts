@@ -11,6 +11,8 @@ import {
   type AssetOrigin,
   type AssetQuery,
   type AssetSort,
+  RATINGS,
+  type Rating,
   REVIEW_STATES,
   type ReviewState,
   type Ulid,
@@ -32,6 +34,14 @@ export interface LibraryFilter {
   importedBefore: string | null;
   minWidth: number | null;
   minHeight: number | null;
+  /** 词条包含（AND）与排除；名称原样（不得含逗号） */
+  tagsInclude: string[];
+  tagsExclude: string[];
+  ratings: Rating[];
+  /** true 只看 protected 的 draft；false 排除它们；null 不限 */
+  protected: boolean | null;
+  /** true 只看有待审提议的；false 只看没有的；null 不限 */
+  hasPendingProposals: boolean | null;
 }
 
 export interface LibraryView {
@@ -43,6 +53,8 @@ export interface LibraryView {
 export const DEFAULT_SORT: AssetSort = "imported_desc";
 export const TEXT_MAX_LENGTH = 200;
 export const PAGE_SIZE = 200;
+/** 契约 AssetFilter.tags_include / tags_exclude 的上限 */
+export const TAGS_FILTER_MAX = 50;
 
 export const emptyFilter: LibraryFilter = {
   text: "",
@@ -53,7 +65,24 @@ export const emptyFilter: LibraryFilter = {
   importedBefore: null,
   minWidth: null,
   minHeight: null,
+  tagsInclude: [],
+  tagsExclude: [],
+  ratings: [],
+  protected: null,
+  hasPendingProposals: null,
 };
+
+/** 词条筛选中的名称：去掉首尾空白；空、过长、含逗号或控制字符的丢弃（契约 TermName） */
+export function cleanTagNames(names: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of names) {
+    const n = raw.trim();
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: 契约 TermName 不允许控制字符
+    if (!n || n.length > 200 || /[,\x00-\x1F\x7F]/.test(n) || out.includes(n)) continue;
+    out.push(n);
+  }
+  return out.slice(0, TAGS_FILTER_MAX);
+}
 
 function ordered<T>(values: readonly T[], order: readonly T[]): T[] {
   const set = new Set(values);
@@ -82,6 +111,14 @@ export function filterConditions(filter: LibraryFilter): AssetFilter {
   if (w !== null) out.min_width = w;
   const h = positiveInt(filter.minHeight);
   if (h !== null) out.min_height = h;
+  const include = cleanTagNames(filter.tagsInclude);
+  if (include.length > 0) out.tags_include = include;
+  const exclude = cleanTagNames(filter.tagsExclude);
+  if (exclude.length > 0) out.tags_exclude = exclude;
+  const ratings = ordered(filter.ratings, RATINGS);
+  if (ratings.length > 0) out.ratings = ratings;
+  if (filter.protected !== null) out.protected = filter.protected;
+  if (filter.hasPendingProposals !== null) out.has_pending_proposals = filter.hasPendingProposals;
   return out;
 }
 
@@ -134,6 +171,11 @@ function num(params: URLSearchParams, key: string): number | null {
   return positiveInt(Number(raw));
 }
 
+function bool(params: URLSearchParams, key: string): boolean | null {
+  const raw = params.get(key);
+  return raw === "1" ? true : raw === "0" ? false : null;
+}
+
 function timestamp(params: URLSearchParams, key: string): string | null {
   const raw = params.get(key);
   if (!raw) return null;
@@ -155,6 +197,9 @@ export function parseFilterParams(params: URLSearchParams): {
   const origin = (ASSET_ORIGINS as readonly string[]).includes(originRaw ?? "")
     ? (originRaw as AssetOrigin)
     : null;
+  const ratings = list(params, "rating").filter((r): r is Rating =>
+    (RATINGS as readonly string[]).includes(r),
+  );
   const sortRaw = params.get("sort");
   const sort = (ASSET_SORTS as readonly string[]).includes(sortRaw ?? "")
     ? (sortRaw as AssetSort)
@@ -169,6 +214,11 @@ export function parseFilterParams(params: URLSearchParams): {
       importedBefore: timestamp(params, "before"),
       minWidth: num(params, "minw"),
       minHeight: num(params, "minh"),
+      tagsInclude: cleanTagNames(list(params, "tag")),
+      tagsExclude: cleanTagNames(list(params, "xtag")),
+      ratings: ordered(ratings, RATINGS),
+      protected: bool(params, "protected"),
+      hasPendingProposals: bool(params, "pending"),
     },
     sort,
   };
@@ -183,7 +233,22 @@ export function writeFilterParams(
   sort: AssetSort,
 ): URLSearchParams {
   const params = new URLSearchParams(base);
-  for (const key of ["q", "state", "mime", "origin", "after", "before", "minw", "minh", "sort"]) {
+  for (const key of [
+    "q",
+    "state",
+    "mime",
+    "origin",
+    "after",
+    "before",
+    "minw",
+    "minh",
+    "tag",
+    "xtag",
+    "rating",
+    "protected",
+    "pending",
+    "sort",
+  ]) {
     params.delete(key);
   }
   const c = filterConditions(filter);
@@ -195,6 +260,13 @@ export function writeFilterParams(
   if (c.imported_before) params.set("before", c.imported_before);
   if (c.min_width) params.set("minw", String(c.min_width));
   if (c.min_height) params.set("minh", String(c.min_height));
+  if (c.tags_include) params.set("tag", c.tags_include.join(","));
+  if (c.tags_exclude) params.set("xtag", c.tags_exclude.join(","));
+  if (c.ratings) params.set("rating", c.ratings.join(","));
+  if (c.protected !== undefined) params.set("protected", c.protected ? "1" : "0");
+  if (c.has_pending_proposals !== undefined) {
+    params.set("pending", c.has_pending_proposals ? "1" : "0");
+  }
   if (sort !== DEFAULT_SORT) params.set("sort", sort);
   return params;
 }

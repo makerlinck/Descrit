@@ -1,11 +1,16 @@
 // 应用根：查询客户端、路由与全局层（解锁对话框、导入面板、设置弹窗、轻提示）。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useState } from "react";
 import { createBrowserRouter, Navigate, type RouteObject, RouterProvider } from "react-router";
 import { ApiRequestError } from "./api/client";
-import { JobsPage } from "./features/jobs/JobsPage";
 import { LibraryPage } from "./features/library/LibraryPage";
+import { setCurrentRouter } from "./lib/currentLocation";
 import { AppShell } from "./shell/AppShell";
+
+// 任务中心按需加载（plan §4.4「代码分割」）
+const JobsPage = lazy(() =>
+  import("./features/jobs/JobsPage").then((m) => ({ default: m.JobsPage })),
+);
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -33,7 +38,14 @@ export const routes: RouteObject[] = [
       { path: "library", element: <LibraryPage /> },
       { path: "library/trash", element: <LibraryPage /> },
       { path: "library/collections/:collectionId", element: <LibraryPage /> },
-      { path: "jobs", element: <JobsPage /> },
+      {
+        path: "jobs",
+        element: (
+          <Suspense fallback={null}>
+            <JobsPage />
+          </Suspense>
+        ),
+      },
       { path: "*", element: <Navigate to="/library" replace /> },
     ],
   },
@@ -42,6 +54,11 @@ export const routes: RouteObject[] = [
 export function App() {
   const [queryClient] = useState(createQueryClient);
   const [router] = useState(() => createBrowserRouter(routes));
+  // 写地址栏时读取路由的当前地址（见 lib/currentLocation）
+  useLayoutEffect(() => {
+    setCurrentRouter(router);
+    return () => setCurrentRouter(null);
+  }, [router]);
   return (
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />

@@ -37,6 +37,7 @@ describe("筛选到查询的映射", () => {
     const f = toAssetFilter(
       view({
         filter: {
+          ...emptyFilter,
           text: "  rain  ",
           reviewStates: ["verified", "empty"],
           mimes: ["image/webp", "image/png"],
@@ -88,6 +89,45 @@ describe("筛选到查询的映射", () => {
     const parsed = parseFilterParams(params);
     expect(parsed.sort).toBe("size_desc");
     expect(parsed.filter).toEqual(filter);
+  });
+
+  it("M2a：词条包含 / 排除、分级、protected、待审提议 ↔ AssetFilter ↔ 地址栏", () => {
+    const filter = {
+      ...emptyFilter,
+      tagsInclude: [" long_hair ", "school uniform", "long_hair", "bad,name", ""],
+      tagsExclude: ["signature"],
+      ratings: ["explicit" as const, "general" as const],
+      protected: true,
+      hasPendingProposals: false,
+    };
+    expect(toAssetFilter(view({ filter }))).toEqual({
+      status: "active",
+      tags_include: ["long_hair", "school uniform"],
+      tags_exclude: ["signature"],
+      ratings: ["general", "explicit"],
+      protected: true,
+      has_pending_proposals: false,
+    });
+    const params = writeFilterParams(new URLSearchParams(), filter, "imported_desc");
+    expect(params.get("tag")).toBe("long_hair,school uniform");
+    expect(params.get("xtag")).toBe("signature");
+    expect(params.get("rating")).toBe("general,explicit");
+    expect(params.get("protected")).toBe("1");
+    expect(params.get("pending")).toBe("0");
+    const parsed = parseFilterParams(new URLSearchParams(params.toString()));
+    expect(parsed.filter).toEqual({
+      ...emptyFilter,
+      tagsInclude: ["long_hair", "school uniform"],
+      tagsExclude: ["signature"],
+      ratings: ["general", "explicit"],
+      protected: true,
+      hasPendingProposals: false,
+    });
+    // 未设置的布尔条件不写入地址栏，也不进入 AssetFilter
+    expect(toAssetFilter(view())).not.toHaveProperty("protected");
+    expect(parseFilterParams(new URLSearchParams("protected=x&rating=nsfw")).filter).toEqual(
+      emptyFilter,
+    );
   });
 
   it("忽略地址栏中的非法值", () => {

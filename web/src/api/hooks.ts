@@ -1,5 +1,6 @@
 // TanStack Query 的查询键与数据钩子。所有请求都经过 openapi-fetch 客户端，类型来自契约。
 import {
+  hashKey,
   type InfiniteData,
   type Query,
   type QueryClient,
@@ -68,16 +69,22 @@ export function useLibraryStats() {
 // ---------- 资源 ----------
 
 export function useAssetPages(query: Omit<AssetQuery, "cursor">, enabled = true) {
+  const key = queryKeys.assets(query);
+  const hash = hashKey(key);
   const result = useInfiniteQuery({
-    queryKey: queryKeys.assets(query),
+    queryKey: key,
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam, signal }) =>
-      unwrap(
+    queryFn: ({ pageParam, signal }) => {
+      // 深度重拉留下的大页：从头重拉时按同样的大小，保持已加载的条数（见 deepRefetch）
+      const limit = bigPageLimit(hash, pageParam) ?? query.limit;
+      const body = { ...query, ...(limit !== undefined ? { limit } : {}) };
+      return unwrap(
         api.POST("/api/assets/query", {
-          body: pageParam ? { ...query, cursor: pageParam } : query,
+          body: pageParam ? { ...body, cursor: pageParam } : body,
           signal,
         }),
-      ),
+      );
+    },
     getNextPageParam: (last: AssetPage) => last.next_cursor,
     enabled,
   });
@@ -170,10 +177,96 @@ function removedRecently(id: string): boolean {
 /** 测试用 */
 export function resetRefreshState() {
   recentlyRemoved.clear();
+  bigPages.clear();
+  viewports.clear();
+}
+
+// ---------- 深度滚动列表的刷新回退（plan §4.4） ----------
+
+/** 深度重拉每次请求的条数与请求数上限（最多 5 000 项） */
+export const DEEP_PAGE_LIMIT = 500;
+export const DEEP_MAX_REQUESTS = 10;
+
+/** 深度重拉得到的大页：列表 × 游标 → 条数。之后从头重拉（TanStack Query 按页数重拉）时仍按这个大小 */
+const bigPages = new Map<string, number>();
+
+function bigPageLimit(hash: string, cursor: string | null): number | undefined {
+  return bigPages.get(`${hash}|${cursor ?? ""}`);
+}
+
+/** 列表当前的视口：第一个可见资源与最后一个可见位置，以及按资源恢复滚动位置 */
+export interface ListViewport {
+  firstId: string | null;
+  lastIndex: number;
+  restore: (assetId: string) => void;
+}
+
+const viewports = new Map<string, () => ListViewport | null>();
+
+/** 资源库页面登记列表的视口（刷新回退时用来决定重拉多少，并恢复滚动位置） */
+export function registerListViewport(
+  query: Omit<AssetQuery, "cursor">,
+  get: () => ListViewport | null,
+): () => void {
+  const hash = hashKey(queryKeys.assets(query));
+  viewports.set(hash, get);
+  return () => {
+    if (viewports.get(hash) === get) viewports.delete(hash);
+  };
+}
+
+/**
+ * 不能安全接上、且已加载超过 REFETCH_ALL_MAX_PAGES 页时：用 limit=500 依次重拉，直到覆盖当前视口之后一页，
+ * 最多 DEEP_MAX_REQUESTS 个请求；超过时返回 null（回退为只保留第一页）。
+ */
+async function deepRefetch(
+  query: Query,
+  q: AssetQuery,
+  loaded: number,
+): Promise<AssetPages | null> {
+  const vp = viewports.get(query.queryHash)?.() ?? null;
+  const need = (vp ? vp.lastIndex + 1 : loaded) + PAGE_SIZE_DEFAULT;
+  if (need > DEEP_PAGE_LIMIT * DEEP_MAX_REQUESTS) return null;
+  const pages: AssetPage[] = [];
+  const pageParams: (string | null)[] = [];
+  let cursor: string | null = null;
+  let count = 0;
+  for (let i = 0; i < DEEP_MAX_REQUESTS; i++) {
+    const body: AssetQuery = { ...q, limit: DEEP_PAGE_LIMIT, ...(cursor ? { cursor } : {}) };
+    let page: AssetPage;
+    try {
+      page = await unwrap(api.POST("/api/assets/query", { body }));
+    } catch {
+      return null;
+    }
+    pages.push(page);
+    pageParams.push(cursor);
+    count += page.items.length;
+    if (page.next_cursor === null || count >= need) break;
+    cursor = page.next_cursor;
+  }
+  const last = pages[pages.length - 1];
+  if (!last || (count < need && last.next_cursor !== null)) return null;
+  for (const p of pageParams) bigPages.set(`${query.queryHash}|${p ?? ""}`, DEEP_PAGE_LIMIT);
+  return { pages, pageParams };
+}
+
+/** 重拉后按视口中第一个可见资源恢复滚动位置 */
+function restoreViewport(query: Query) {
+  const vp = viewports.get(query.queryHash)?.() ?? null;
+  // 取重拉之前记下的资源：此时视口仍是旧位置
+  if (!vp?.firstId) return () => {};
+  const id = vp.firstId;
+  return () => {
+    const now = viewports.get(query.queryHash)?.() ?? null;
+    now?.restore(id);
+  };
 }
 
 /** 刷新时拉取第一页之外，已加载不超过这么多页的列表直接从头重新拉取（请求数有限，滚动位置不变） */
 const REFETCH_ALL_MAX_PAGES = 3;
+/** 资源列表默认的分页大小（与 lib/filterQuery 的 PAGE_SIZE 相同） */
+const PAGE_SIZE_DEFAULT = 200;
 
 /**
  * 刷新的依据。
@@ -364,6 +457,27 @@ async function refreshOne(qc: QueryClient, query: Query, hint: RefreshHint): Pro
     await qc.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
     return;
   }
+  // 一定不能接上（非默认排序、变化未知）：不必先拉第一页，直接深度重拉
+  if (
+    (q.sort ?? "imported_desc") !== "imported_desc" ||
+    hint.changed === null ||
+    hint.unknownFor?.(q)
+  ) {
+    const restore = restoreViewport(query);
+    const loaded = data.pages.reduce((n, p) => n + p.items.length, 0);
+    const deep = await deepRefetch(query, q, loaded);
+    await whenIdle(qc, query);
+    if (deep) {
+      qc.setQueryData<AssetPages>(key, deep);
+      requestAnimationFrame(restore);
+    } else {
+      qc.setQueryData<AssetPages>(key, (cur) =>
+        cur ? { pages: cur.pages.slice(0, 1), pageParams: cur.pageParams.slice(0, 1) } : cur,
+      );
+      await qc.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
+    }
+    return;
+  }
   let first: AssetPage;
   try {
     first = await unwrap(api.POST("/api/assets/query", { body: q }));
@@ -399,7 +513,13 @@ async function refreshOne(qc: QueryClient, query: Query, hint: RefreshHint): Pro
     !again.splice ||
     again.verify.some((id) => !decision.verify.includes(id))
   ) {
-    qc.setQueryData<AssetPages>(key, onlyFirst);
+    // 不能接上：深度重拉覆盖到视口之后一页，恢复滚动位置；超过上限时只保留第一页
+    const restore = restoreViewport(query);
+    const loaded = current.pages.reduce((n, p) => n + p.items.length, 0);
+    const deep = await deepRefetch(query, q, loaded);
+    await whenIdle(qc, query);
+    qc.setQueryData<AssetPages>(key, deep ?? onlyFirst);
+    if (deep) requestAnimationFrame(restore);
     return;
   }
   const spliced = spliceFirstPage(current, first, hint.removed);

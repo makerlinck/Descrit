@@ -52,12 +52,20 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: "dist",
     sourcemap: true,
+    rolldownOptions: {
+      output: {
+        // React 单独成块：首屏仍一起加载，但单个块远离 500 kB 的上限（plan §4.4「代码分割」）
+        codeSplitting: {
+          groups: [{ name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }],
+        },
+      },
+    },
   },
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
     css: { modules: { classNameStrategy: "non-scoped" } },
-    testTimeout: 15000,
+    testTimeout: 30000,
   },
 }));

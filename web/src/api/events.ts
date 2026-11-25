@@ -3,9 +3,23 @@
 // 握手失败时探测会话，会话失效则显示解锁对话框。
 import type { QueryClient } from "@tanstack/react-query";
 import { authStore } from "../auth/authStore";
+import { annotationKeys } from "./annotation";
 import { api, eventsUrl, unwrap } from "./client";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
 import type { ApiEvent, Job } from "./types";
+
+/** 事件通道连上的次数，与最近一次连上后重新拉取的完成（测试等待用，不依赖时间） */
+const sync: { opens: number; done: Promise<unknown> } = { opens: 0, done: Promise.resolve() };
+
+export function eventsSync(): { opens: number; done: Promise<unknown> } {
+  return sync;
+}
+
+/** 测试用 */
+export function resetEventsSync() {
+  sync.opens = 0;
+  sync.done = Promise.resolve();
+}
 
 export const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000, 30000] as const;
 
@@ -32,17 +46,23 @@ export interface EventsOptions {
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
 
+const KNOWN_EVENTS: ReadonlySet<string> = new Set([
+  "job.updated",
+  "assets.changed",
+  "collections.changed",
+  "library.changed",
+  "baseline.changed",
+  "proposals.changed",
+  "terms.changed",
+  "settings.changed",
+]);
+
+/** 解析一条事件；未知的事件类型忽略（契约：客户端遇到未知的事件类型时应忽略） */
 export function parseEvent(raw: unknown): ApiEvent | null {
   if (typeof raw !== "string") return null;
   try {
     const v = JSON.parse(raw) as { type?: unknown };
-    if (
-      v &&
-      (v.type === "job.updated" ||
-        v.type === "assets.changed" ||
-        v.type === "collections.changed" ||
-        v.type === "library.changed")
-    ) {
+    if (v && typeof v.type === "string" && KNOWN_EVENTS.has(v.type)) {
       return v as ApiEvent;
     }
   } catch {
@@ -84,6 +104,32 @@ export function connectEvents(opts: EventsOptions): () => void {
         else if (k === "collections")
           void qc.invalidateQueries({ queryKey: queryKeys.collections });
         else if (k === "stats") void qc.invalidateQueries({ queryKey: queryKeys.stats });
+        else if (k === "baseline") {
+          void qc.invalidateQueries({ queryKey: annotationKeys.baselineAll });
+          void qc.invalidateQueries({ queryKey: annotationKeys.revisionsAll });
+        } else if (k.startsWith("baseline:")) {
+          void qc.invalidateQueries({ queryKey: annotationKeys.baseline(k.slice(9)) });
+          void qc.invalidateQueries({ queryKey: annotationKeys.revisions(k.slice(9)) });
+        } else if (k === "proposals") {
+          void qc.invalidateQueries({ queryKey: annotationKeys.proposalsAll });
+        } else if (k.startsWith("proposals:")) {
+          void qc.invalidateQueries({ queryKey: annotationKeys.proposals(k.slice(10)) });
+        } else if (k === "terms") {
+          // 词表变化：自动补全，以及正在显示的基准与提议中的词条分类
+          void qc.invalidateQueries({ queryKey: annotationKeys.termsAll });
+          void qc.invalidateQueries({
+            queryKey: annotationKeys.baselineAll,
+            refetchType: "active",
+          });
+          void qc.invalidateQueries({
+            queryKey: annotationKeys.proposalsAll,
+            refetchType: "active",
+          });
+        } else if (k === "settings") {
+          void qc.invalidateQueries({ queryKey: annotationKeys.settings });
+          void qc.invalidateQueries({ queryKey: annotationKeys.models });
+          void qc.invalidateQueries({ queryKey: annotationKeys.annotators });
+        }
       }
     }, coalesceMs);
   };
@@ -180,6 +226,21 @@ export function connectEvents(opts: EventsOptions): () => void {
         schedule("stats");
         schedule("collections");
         break;
+      // 基准与提议：只让相应资源的查询失效（资源列表随同时推送的 assets.changed 刷新）
+      case "baseline.changed":
+        if (event.items.length === 0) schedule("baseline");
+        else for (const it of event.items) schedule(`baseline:${it.asset_id}`);
+        break;
+      case "proposals.changed":
+        if (event.asset_ids.length === 0) schedule("proposals");
+        else for (const id of event.asset_ids) schedule(`proposals:${id}`);
+        break;
+      case "terms.changed":
+        schedule("terms");
+        break;
+      case "settings.changed":
+        schedule("settings");
+        break;
     }
   };
 
@@ -199,7 +260,8 @@ export function connectEvents(opts: EventsOptions): () => void {
       opened = true;
       attempt = 0;
       // 连接建立之前（包括第一次）可能错过事件：重新拉取当前可见数据
-      void refreshAll(qc);
+      sync.opens += 1;
+      sync.done = refreshAll(qc);
     };
     socket.onmessage = (msg) => {
       const event = parseEvent(msg.data);

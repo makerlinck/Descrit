@@ -489,6 +489,344 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/terms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 词条自动补全与浏览
+         * @description - 提供 `q` 时为自动补全：先匹配前缀，再匹配包含；两组内部都按 usage 降序、name 升序。
+         *       匹配在「近似键」上进行（见 TermName），同时匹配词条名与别名；通过别名命中时 matched_alias 为该别名。
+         *       只返回前 `limit` 项，next_cursor 恒为 null；
+         *     - 不提供 `q` 时按 name 升序浏览，游标分页。
+         */
+        get: operations["listTerms"];
+        put?: never;
+        /**
+         * 新建词条
+         * @description name 与 aliases 去掉首尾空白后原样保存；含逗号或控制字符时 400 `invalid_request`。
+         *     - name 与某个词条名或别名完全相同：409 `term_exists`（details.term_id）；
+         *     - aliases 中有与已有词条名或别名完全相同的：409 `term_exists`；
+         *     - name 与已有词条名或别名只差大小写或空格/下划线，且 allow_near_duplicate 不为 true：409 `near_duplicate`（details.term_ids）。
+         *       界面先调用 `POST /api/terms/resolve`，由用户选择「作为别名」（`PATCH /api/terms/{term_id}` 的 add_aliases）或「新建」（allow_near_duplicate=true）。
+         */
+        post: operations["createTerm"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terms/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 批量解析名称：完全匹配、别名、近似重复
+         * @description 只读。结果顺序与请求中的 names 相同；names 先去掉首尾空白。
+         */
+        post: operations["resolveTerms"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/terms/{term_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                term_id: components["parameters"]["TermIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getTerm"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * 修改分类、特征、别名与蕴含关系
+         * @description - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
+         *     - remove_aliases 中不存在的别名忽略；
+         *     - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环：409 `conflict`；
+         *     - M2a 不能修改词条名，也不能删除词条。
+         */
+        patch: operations["patchTerm"];
+        trace?: never;
+    };
+    "/api/assets/{asset_id}/baseline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 资源的当前基准
+         * @description 从未提交过的资源返回 revision 0、review_state empty、空内容。回收站中的资源同样可读。
+         */
+        get: operations["getBaseline"];
+        put?: never;
+        /**
+         * 人工提交基准（确认 / 保存为草稿 / 回退 / 清空）
+         * @description 基准的唯一人工写入口（docs/01 §3.3、docs/02 §3）。
+         *     - expected_revision 与当前修订不一致：409 `revision_conflict`（details.current_revision），不做任何修改；
+         *     - 资源在回收站中：409 `conflict`；
+         *     - 内容规范化后与当前相同、且状态与 protected 也相同：不产生新修订，changed=false（reject 仍然生效）；
+         *     - 规范化后内容为空的提交，结果状态为 empty；
+         *     - verify / save_draft：当前待审提议中被新内容满足的 open 条目记为 accepted，reject 中列出的记为 rejected，其余保持 open；
+         *     - revert / clear：该资源的全部待审提议标为 superseded；
+         *     - 内容中的词条名若既不是词条也不是别名，自动建为 `unknown` 分类的词条；别名解析为词条名后去重（保留第一次出现的位置）。
+         *     响应中的 content 是规范化之后的内容，客户端以它为准。
+         */
+        post: operations["commitBaseline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{asset_id}/baseline/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 修订历史（按 revision 倒序） */
+        get: operations["listBaselineRevisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{asset_id}/baseline/revisions/{revision}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+                revision: components["parameters"]["RevisionPath"];
+            };
+            cookie?: never;
+        };
+        /** 某个修订的完整内容（回退前预览） */
+        get: operations["getBaselineRevision"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/nl/language": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * NL 语言检测（编辑时提示用）
+         * @description 只读、无状态。与 Baseline.nl_language、自动来源的校验使用同一实现（规则见 docs/plans/M2a-annotation.md §3.5.7）。
+         */
+        post: operations["checkNlLanguage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{asset_id}/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 资源的提议
+         * @description 按 created_at 倒序，最多 100 条。默认只返回 pending。
+         */
+        get: operations["listAssetProposals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/proposals/{proposal_id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: components["parameters"]["ProposalIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 不提交基准，直接拒绝提议的条目
+         * @description keys 省略时拒绝全部 open 条目。keys 中有提议不存在的条目：400；已经不是 open 的条目忽略。
+         *     提议不是 pending：409 `conflict`。不改变基准，不产生修订。
+         */
+        post: operations["rejectProposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/annotators": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 标注提供方（运行标注对话框、自动填充来源的可选项） */
+        get: operations["listAnnotators"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/annotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 对选择运行标注提供方（以任务执行）
+         * @description 只处理选择中 status=active 的资源，每个资源一个任务项。没有资源时任务立即 done（total 0）。
+         *     - runs 中的 provider 不得重复（400）；model_id 不存在：404；
+         *     - 提交时模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
+         *     - 任务开始处理资源之前，先把各 run 所用模型的标签表自动导入词表（该标签表此前没有导入过时；规则见 Model.vocabulary_imported），计入 AnnotateResult.imported_terms；
+         *     - 每个资源在一个事务内写入：自动填充（至多一个 auto_fill 修订）或待审提议，规则见 docs/02 §4；
+         *     - 只保留置信度不低于本次阈值的标签（加入条目）；不保存完整的概率分布，WD14 不产生 remove 条目；
+         *     - 任务的 resource_class：使用 GPU 执行提供方时为 gpu，否则 cpu。
+         */
+        post: operations["annotateAssets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 推理运行库状态与模型注册表（设置 · 模型）
+         * @description 返回最近一次扫描的结果（启动时扫描一次）；不重新计算文件哈希。
+         */
+        get: operations["listModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/rescan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新扫描模型目录
+         * @description 已加载、且文件大小与修改时间都没有变化的模型保持加载。
+         */
+        post: operations["rescanModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/{model_id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: components["parameters"]["ModelIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 测试推理
+         * @description 同步执行：按需加载模型，对 asset_id 指定的资源（省略时为内置的合成测试图）推理一次，返回耗时与结果。
+         *     不写入任何提议或基准。模型或运行库不可用：409 `model_unavailable`；model_id 或 asset_id 不存在：404。
+         */
+        post: operations["testModel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 服务端保存的设置（自动填充来源） */
+        get: operations["getSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** @description 只修改提供的字段；null 表示「无」。提供方必须是 /api/annotators 中支持该类型的 provider（不要求当前可用），否则 400。 */
+        patch: operations["patchSettings"];
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -575,8 +913,15 @@ export interface components {
                 };
             };
         };
-        /** @enum {string} */
-        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "internal";
+        /**
+         * @description M2a 新增：
+         *     - revision_conflict：基准提交的 expected_revision 不是当前修订（details.current_revision）；
+         *     - term_exists：词条名或别名已存在（details.term_id）；
+         *     - near_duplicate：与已有词条只差大小写或空格/下划线（details.term_ids）；
+         *     - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
+         * @enum {string}
+         */
+        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "internal";
         Health: {
             /** @constant */
             status: "ok";
@@ -599,7 +944,7 @@ export interface components {
             };
         };
         /**
-         * @description M1 尚无基准，所有资源均为 empty
+         * @description 见 docs/02 §1。M2a 只产生 empty、draft、verified；derived（M5）与 sampled（M2b）暂时不会出现。
          * @enum {string}
          */
         ReviewState: "empty" | "draft" | "derived" | "sampled" | "verified";
@@ -625,9 +970,17 @@ export interface components {
             imported_at: components["schemas"]["Timestamp"];
             trashed_at: components["schemas"]["Timestamp"] | null;
             review_state: components["schemas"]["ReviewState"];
-            /** @description M1 恒为 0 */
+            /** @description draft 被人工保存过（自动结果只进提议）；review_state 不是 draft 时恒为 false */
+            protected: boolean;
+            /** @description 当前基准修订；从未提交过为 0 */
             revision: number;
-            /** @description M1 恒为 0 */
+            rating: components["schemas"]["Rating"] | null;
+            tag_count: number;
+            /** @description 基准 tags 的前 8 个（按基准顺序），供卡片悬停显示 */
+            tags_preview: string[];
+            /** @description status=pending 的提议数 */
+            pending_proposals: number;
+            /** @description 问题队列在 M2b 实现，M2a 恒为 0 */
             issue_count: number;
         };
         /** @description AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。 */
@@ -646,7 +999,12 @@ export interface components {
             imported_at: components["schemas"]["Timestamp"];
             trashed_at: components["schemas"]["Timestamp"] | null;
             review_state: components["schemas"]["ReviewState"];
+            protected: boolean;
             revision: number;
+            rating: components["schemas"]["Rating"] | null;
+            tag_count: number;
+            tags_preview: string[];
+            pending_proposals: number;
             issue_count: number;
             sources: components["schemas"]["Source"][];
             /** @description 该资源所在的手动集合 */
@@ -683,6 +1041,20 @@ export interface components {
             origin?: components["schemas"]["AssetOrigin"];
             mime?: ("image/jpeg" | "image/png" | "image/webp")[];
             review_states?: components["schemas"]["ReviewState"][];
+            /** @description true 只包含 protected 的 draft；false 排除它们 */
+            protected?: boolean;
+            /** @description 基准分级在其中的资源（没有分级的不匹配）；空数组不限制 */
+            ratings?: components["schemas"]["Rating"][];
+            /**
+             * @description 每个词条都必须命中（AND）。名称去掉首尾空白后按词条名或别名解析（区分大小写、原样匹配）；
+             *     命中按蕴含关系展开：资源含有该词条，或含有（直接或间接）蕴含它的词条。例如 long_hair 也命中 very_long_hair。
+             *     无法解析的名称不命中任何资源。
+             */
+            tags_include?: components["schemas"]["TermName"][];
+            /** @description 任一词条命中（同样按蕴含关系展开）的资源被排除；无法解析的名称不排除任何资源。 */
+            tags_exclude?: components["schemas"]["TermName"][];
+            /** @description true 只包含有待审提议的资源；false 只包含没有的 */
+            has_pending_proposals?: boolean;
             imported_after?: components["schemas"]["Timestamp"];
             imported_before?: components["schemas"]["Timestamp"];
             min_width?: number;
@@ -730,10 +1102,10 @@ export interface components {
         CountResult: {
             count: number;
         };
+        /** @description 除 trashed 外只统计 active 资源 */
         LibraryStats: {
             active: number;
             trashed: number;
-            /** @description 只统计 active 资源 */
             by_review_state: {
                 empty: number;
                 draft: number;
@@ -741,6 +1113,9 @@ export interface components {
                 sampled: number;
                 verified: number;
             };
+            /** @description draft 中 protected 的数量（包含在 by_review_state.draft 内） */
+            draft_protected: number;
+            /** @description M2a 恒为 0 */
             with_issues: number;
             with_pending_proposals: number;
         };
@@ -803,7 +1178,7 @@ export interface components {
             received: number;
         };
         /** @enum {string} */
-        JobKind: "import" | "trash_purge";
+        JobKind: "import" | "trash_purge" | "annotate";
         /**
          * @description done 表示处理结束，可能含失败项（progress.failed > 0，界面归入「失败」组）；
          *     failed 表示任务整体失败（例如路径不可读），见 error。
@@ -845,11 +1220,36 @@ export interface components {
             kind: "trash_purge";
             purged: number;
         };
-        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"];
+        /**
+         * @description auto_filled / proposed / unchanged 按「资源 × 提议类型」计数（例如一张图的 tags 自动填充、rating 进入提议，各计 1）；
+         *     failed 按资源计数（同 progress.failed）。
+         */
+        AnnotateResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "annotate";
+            /** @description 直接写入基准（提议 status=applied） */
+            auto_filled: number;
+            /** @description 新建的待审提议 */
+            proposed: number;
+            /** @description 结果与基准一致，或与上一次相同提供方、模型与参数的提议相同，没有写入 */
+            unchanged: number;
+            failed: number;
+            /** @description 自动新建的 unknown 词条数 */
+            new_terms: number;
+            /** @description 本次任务自动导入模型标签表时新建或改了分类的词条数（标签表已导入过时为 0） */
+            imported_terms: number;
+        };
+        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"];
         Job: {
             job_id: components["schemas"]["Ulid"];
             kind: components["schemas"]["JobKind"];
-            /** @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名 */
+            /**
+             * @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
+             *     annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
+             */
             subject: string | null;
             status: components["schemas"]["JobStatus"];
             resource_class: components["schemas"]["ResourceClass"];
@@ -865,6 +1265,7 @@ export interface components {
             /**
              * @description 调用 retry 是否有意义：status=failed 的任务，或含有可重试失败项的已结束任务为 true。
              *     只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
+             *     annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
              */
             retryable: boolean;
             /** @description 结束后的结构化结果；界面文案由前端生成 */
@@ -879,18 +1280,495 @@ export interface components {
         };
         JobItem: {
             item_key: string;
-            /** @description 如文件的相对路径 */
+            /** @description 如文件的相对路径；annotate 为资源标题 */
             label: string;
             status: components["schemas"]["JobItemStatus"];
             error: components["schemas"]["JobError"] | null;
-            /** @description 导入成功后对应的资源 */
+            /** @description 导入成功后对应的资源；annotate 为被标注的资源 */
             asset_id: components["schemas"]["AssetId"] | null;
         };
         JobItemPage: {
             items: components["schemas"]["JobItem"][];
             next_cursor: string | null;
         };
-        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"];
+        TermId: number;
+        /**
+         * @description 词条名或别名，按输入原样保存（docs/01 §3.2「词条文本」）：只去掉首尾空白（去掉后不得为空），
+         *     不做空格与下划线的转换，不改大小写；不得包含逗号与控制字符，经接口传入的名称含有它们时返回 400 `invalid_request`。
+         *     提供方与模型标签表给出的标签不走这条校验，而是先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，
+         *     去掉首尾空白；清理后为空的标签丢弃。
+         *     「近似键」= 转小写（Unicode）并把空格换成下划线；两个名称近似键相同而原文不同，即为近似重复。
+         */
+        TermName: string;
+        /**
+         * @description unknown 为自动来源给出的词表外标签，审核时醒目显示
+         * @enum {string}
+         */
+        TermCategory: "general" | "character" | "copyright" | "artist" | "meta" | "unknown";
+        /**
+         * @description framing 构图类、directional 方向性、quality 画质类、verbatim 渲染时不做字符转换
+         * @enum {string}
+         */
+        TermTrait: "framing" | "directional" | "quality" | "verbatim";
+        TermBrief: {
+            term_id: components["schemas"]["TermId"];
+            name: string;
+            category: components["schemas"]["TermCategory"];
+            traits: components["schemas"]["TermTrait"][];
+        };
+        Term: {
+            term_id: components["schemas"]["TermId"];
+            name: string;
+            category: components["schemas"]["TermCategory"];
+            traits: components["schemas"]["TermTrait"][];
+            /** @description 按名称升序 */
+            aliases: string[];
+            /** @description 直接蕴含的词条（very_long_hair → long_hair） */
+            implies: components["schemas"]["TermBrief"][];
+            /** @description 当前基准中含有该词条的资源数（含回收站） */
+            usage: number;
+        };
+        TermMatch: {
+            term_id: components["schemas"]["TermId"];
+            name: string;
+            category: components["schemas"]["TermCategory"];
+            traits: components["schemas"]["TermTrait"][];
+            usage: number;
+            /** @description 通过别名命中时为该别名 */
+            matched_alias: string | null;
+        };
+        TermPage: {
+            items: components["schemas"]["TermMatch"][];
+            next_cursor: string | null;
+        };
+        TermCreate: {
+            name: components["schemas"]["TermName"];
+            category: components["schemas"]["TermCategory"];
+            traits?: components["schemas"]["TermTrait"][];
+            aliases?: components["schemas"]["TermName"][];
+            /**
+             * @description 用户已确认「确实新建」
+             * @default false
+             */
+            allow_near_duplicate: boolean;
+        };
+        TermPatch: {
+            category?: components["schemas"]["TermCategory"];
+            /** @description 整体替换 */
+            traits?: components["schemas"]["TermTrait"][];
+            add_aliases?: components["schemas"]["TermName"][];
+            remove_aliases?: string[];
+            /** @description 整体替换直接蕴含关系 */
+            implies?: components["schemas"]["TermId"][];
+        };
+        TermResolveRequest: {
+            names: components["schemas"]["TermName"][];
+        };
+        TermResolution: {
+            items: {
+                /** @description 去掉首尾空白后的输入 */
+                name: string;
+                /** @description 词条名与之完全相同的词条 */
+                exact: components["schemas"]["TermBrief"] | null;
+                /** @description 以它为别名的词条 */
+                alias_of: components["schemas"]["TermBrief"] | null;
+                /** @description 词条名或某个别名与之近似重复（近似键相同、原文不同）的词条；不含 exact 与 alias_of */
+                near: components["schemas"]["TermBrief"][];
+            }[];
+        };
+        /** @enum {string} */
+        Rating: "general" | "sensitive" | "questionable" | "explicit";
+        /** @enum {string} */
+        ItemLabel: "object" | "watermark" | "censor" | "border" | "style";
+        /**
+         * @description [y_min, x_min, y_max, x_max]，abs_centralized：绝对像素，原点在图像中心，+x 向右，+y 向下；
+         *     参考尺寸为 EXIF 方向校正后的原图（reference_size）。必须是有限数、正面积，并落在
+         *     [-height/2, height/2] × [-width/2, width/2] 之内（含边界）。服务端保留两位小数。
+         *     label 为 border / style 的条目必须是整图 bbox。
+         */
+        BBox: number[];
+        BaselineItem: {
+            /** @description 由客户端生成，文档内唯一，跨修订保持不变 */
+            id: string;
+            label: components["schemas"]["ItemLabel"];
+            /** @description 英文描述，可以为空串 */
+            text: string;
+            bbox: components["schemas"]["BBox"];
+            /** @description Grounding：落在这个区域的词条，必须是 content.tags 的子集 */
+            terms: components["schemas"]["TermName"][];
+        };
+        /**
+         * @description 基准文档 descrit.baseline.v1 中由人编辑的部分（reference_size 等由服务端补全）。提交时整体替换。
+         *     规范化：词条名去掉首尾空白、别名解析为词条名、去重；nl 去掉首尾空白，空串归为 null；bbox 保留两位小数。
+         */
+        BaselineContent: {
+            /** @description 词条名，顺序即人工排序 */
+            tags: components["schemas"]["TermName"][];
+            /** @description 只存英文；人工提交非英文不拒绝，由界面提示（Baseline.nl_language） */
+            nl: string | null;
+            rating: components["schemas"]["Rating"] | null;
+            items: components["schemas"]["BaselineItem"][];
+        };
+        ReferenceSize: {
+            width: number;
+            height: number;
+        };
+        /**
+         * @description undetermined 表示文本过短或无法判断，界面不提示
+         * @enum {string}
+         */
+        NlVerdict: "english" | "not_english" | "undetermined";
+        Baseline: {
+            asset_id: components["schemas"]["AssetId"];
+            /** @description 从未提交过为 0；第一次提交的 expected_revision 为 0 */
+            revision: number;
+            review_state: components["schemas"]["ReviewState"];
+            protected: boolean;
+            reference_size: components["schemas"]["ReferenceSize"];
+            content: components["schemas"]["BaselineContent"];
+            /** @description content.tags 中每个词条的信息，顺序与 content.tags 相同 */
+            terms: components["schemas"]["TermBrief"][];
+            /** @description content.nl 的检测结果；nl 为 null 时为 null */
+            nl_language: components["schemas"]["NlVerdict"] | null;
+            updated_at: components["schemas"]["Timestamp"] | null;
+        };
+        ProposalRejection: {
+            proposal_id: components["schemas"]["Ulid"];
+            keys: string[];
+        };
+        /**
+         * @description 人工动作（docs/02 §3）。
+         *     - verify（确认，`Enter`）：状态变为 verified；
+         *     - save_draft（保存为草稿，`Shift+Enter`）：状态变为 draft 并设置 protected，任何状态都可以；
+         *     - revert（回退）：用 to_revision 的内容生成新修订，状态 verified；
+         *     - clear（清空）：内容清空，状态 empty。
+         *     以上动作在规范化后内容为空时，结果状态都是 empty。
+         */
+        BaselineCommit: components["schemas"]["BaselineVerify"] | components["schemas"]["BaselineSaveDraft"] | components["schemas"]["BaselineRevert"] | components["schemas"]["BaselineClear"];
+        BaselineVerify: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "verify";
+            expected_revision: number;
+            content: components["schemas"]["BaselineContent"];
+            /**
+             * @description 本次一并拒绝的提议条目。提议必须属于该资源，key 必须存在于提议中，否则 400；已不是 open 的条目忽略。
+             *     拒绝的条目不得被 content 满足（例如拒绝 add:X 却在 tags 中保留 X），否则 400。
+             */
+            reject?: components["schemas"]["ProposalRejection"][];
+        };
+        BaselineSaveDraft: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "save_draft";
+            expected_revision: number;
+            content: components["schemas"]["BaselineContent"];
+            reject?: components["schemas"]["ProposalRejection"][];
+        };
+        BaselineRevert: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "revert";
+            expected_revision: number;
+            /** @description 必须是已有修订且小于当前修订，否则 400 */
+            to_revision: number;
+        };
+        BaselineClear: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "clear";
+            expected_revision: number;
+        };
+        BaselineCommitResult: {
+            /** @description 是否产生了新修订 */
+            changed: boolean;
+            baseline: components["schemas"]["Baseline"];
+        };
+        /**
+         * @description auto_fill 自动填充；verify 人工确认（之前不是 verified）；edit 对已 verified 基准的人工修改；
+         *     save_draft 人工保存为草稿；revert 回退；clear 清空。batch_pass / batch_fail（M2b）、derive / rederive（M5）暂不出现。
+         * @enum {string}
+         */
+        RevisionAction: "auto_fill" | "verify" | "edit" | "save_draft" | "revert" | "clear" | "batch_pass" | "batch_fail" | "derive" | "rederive";
+        RevisionSummary: {
+            revision: number;
+            action: components["schemas"]["RevisionAction"];
+            /** @description `human` 或提供方 id（如 `builtin:wd14`） */
+            actor: string;
+            review_state: components["schemas"]["ReviewState"];
+            protected: boolean;
+            /** @description 本次修订中被接受（或自动填入）条目所属的提议 */
+            proposal_ids: components["schemas"]["Ulid"][];
+            tag_count: number;
+            item_count: number;
+            has_nl: boolean;
+            rating: components["schemas"]["Rating"] | null;
+            created_at: components["schemas"]["Timestamp"];
+        };
+        RevisionPage: {
+            items: components["schemas"]["RevisionSummary"][];
+            next_cursor: string | null;
+        };
+        RevisionDetail: {
+            revision: number;
+            action: components["schemas"]["RevisionAction"];
+            actor: string;
+            review_state: components["schemas"]["ReviewState"];
+            protected: boolean;
+            proposal_ids: components["schemas"]["Ulid"][];
+            created_at: components["schemas"]["Timestamp"];
+            content: components["schemas"]["BaselineContent"];
+            /** @description content.tags 中仍存在的词条的当前信息，顺序与 content.tags 相同 */
+            terms: components["schemas"]["TermBrief"][];
+        };
+        NlLanguageRequest: {
+            text: string;
+        };
+        NlLanguageResult: {
+            verdict: components["schemas"]["NlVerdict"];
+        };
+        /** @description 提供方 id，如 `builtin:wd14`。同一资源、同一提供方、同一类型的新结果会替代旧的待审提议（superseded） */
+        ProviderId: string;
+        /**
+         * @description M2a 只产生 tags 与 rating；nl（M4）与 items（Grounding）的条目结构届时定义
+         * @enum {string}
+         */
+        ProposalKind: "tags" | "nl" | "items" | "rating";
+        /**
+         * @description pending：还有 open 条目；applied：已自动填入基准；accepted：条目全部处理完且至少接受一条；
+         *     rejected：条目全部被拒绝；superseded：被同一提供方的新结果替代，或基准被回退 / 清空。
+         *     superseded 的提议中尚未处理的条目保持 open（不再参与审核），客户端以提议的 status 为准，而不是看条目是否为 open。
+         * @enum {string}
+         */
+        ProposalStatus: "pending" | "applied" | "accepted" | "rejected" | "superseded";
+        /** @enum {string} */
+        EntryResolution: "open" | "accepted" | "rejected" | "applied";
+        /**
+         * @description 相对于生成时基准（base_revision）的差异。add：提供方给出（置信度不低于本次阈值）、基准中没有的词条；
+         *     remove：提供方建议从基准中删去的词条。M2a 的 WD14 只产生 add；remove 保留给以后的提供方，客户端仍按 docs/07 的编码显示。
+         *     「满足」：add 的 tag 在基准 tags 中；remove 的 tag 不在基准 tags 中。
+         */
+        TagProposalEntry: {
+            /** @description `add:<tag>` 或 `remove:<tag>` */
+            key: string;
+            /** @enum {string} */
+            op: "add" | "remove";
+            /** @description 已按别名解析的词条名 */
+            tag: string;
+            /** @description 读取时的词表分类；不在词表中为 unknown */
+            category: components["schemas"]["TermCategory"];
+            confidence: number;
+            resolution: components["schemas"]["EntryResolution"];
+        };
+        /** @description 「满足」：基准 rating 等于该值。 */
+        RatingProposalEntry: {
+            /** @constant */
+            key: "set";
+            /** @constant */
+            op: "set";
+            rating: components["schemas"]["Rating"];
+            confidence: number;
+            resolution: components["schemas"]["EntryResolution"];
+        };
+        RatingScores: {
+            general: number;
+            sensitive: number;
+            questionable: number;
+            explicit: number;
+        };
+        TagsProposal: {
+            proposal_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "tags";
+            provider: components["schemas"]["ProviderId"];
+            /** @description 如 `wd-vit-tagger-v3@35f23693620b`（model_id@模型 sha256 前 12 位） */
+            provider_version: string;
+            status: components["schemas"]["ProposalStatus"];
+            base_revision: number;
+            /** @description add 在前（按置信度降序），remove 在后（按置信度升序） */
+            entries: components["schemas"]["TagProposalEntry"][];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        RatingProposal: {
+            proposal_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "rating";
+            provider: components["schemas"]["ProviderId"];
+            provider_version: string;
+            status: components["schemas"]["ProposalStatus"];
+            base_revision: number;
+            entries: components["schemas"]["RatingProposalEntry"][];
+            scores: components["schemas"]["RatingScores"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        Proposal: components["schemas"]["TagsProposal"] | components["schemas"]["RatingProposal"];
+        ProposalList: {
+            items: components["schemas"]["Proposal"][];
+        };
+        ProposalRejectRequest: {
+            /** @description 省略时拒绝全部 open 条目 */
+            keys?: string[];
+        };
+        Annotator: {
+            provider: components["schemas"]["ProviderId"];
+            kinds: components["schemas"]["ProposalKind"][];
+            /** @description builtin:wd14 在推理运行库可用且至少有一个可用模型时为 true */
+            available: boolean;
+        };
+        AnnotatorList: {
+            items: components["schemas"]["Annotator"][];
+        };
+        /**
+         * @description 阈值省略时取模型 manifest 中的默认值（推荐模型为 general 0.35、character 0.85）。
+         *     阈值只在标注时使用：低于阈值的标签不进入提议，也不保存它们的置信度。
+         */
+        Wd14Run: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            provider: "builtin:wd14";
+            model_id: components["schemas"]["ModelId"];
+            /** @description 默认 [tags, rating] */
+            kinds?: ("tags" | "rating")[];
+            general_threshold?: number;
+            character_threshold?: number;
+        };
+        AnnotatorRun: components["schemas"]["Wd14Run"];
+        AnnotateRequest: {
+            selection: components["schemas"]["Selection"];
+            runs: components["schemas"]["AnnotatorRun"][];
+        };
+        /** @description 模型目录名（`<models_dir>/<model_id>/`）；不符合此格式的目录不注册 */
+        ModelId: string;
+        /** @enum {string} */
+        ExecutionProvider: "cpu" | "cuda" | "directml" | "coreml";
+        /**
+         * @description runtime_missing：找不到 ONNX Runtime 动态库；runtime_incompatible：版本过低或无法初始化；
+         *     files_missing：缺少 model.onnx 或标签表；manifest_invalid：manifest.json 无法解析或字段不合法；
+         *     tags_invalid：标签表无法解析；checksum_mismatch：文件 sha256 与 manifest 不符；load_failed：会话创建失败（如输入形状不符）。
+         * @enum {string}
+         */
+        ModelProblem: "runtime_missing" | "runtime_incompatible" | "files_missing" | "manifest_invalid" | "tags_invalid" | "checksum_mismatch" | "load_failed";
+        InferenceRuntime: {
+            /** @enum {string} */
+            status: "available" | "unavailable";
+            problem: ("runtime_missing" | "runtime_incompatible") | null;
+            /** @description ONNX Runtime 版本，如 1.22.0 */
+            version: string | null;
+            /** @description 实际加载（或尝试加载）的动态库路径 */
+            library_path: string | null;
+            /** @description 配置中启用、且本机可用的执行提供方，按优先顺序；cpu 恒在最后 */
+            execution_providers: components["schemas"]["ExecutionProvider"][];
+            /** @description 新建会话将使用的执行提供方 */
+            active: components["schemas"]["ExecutionProvider"] | null;
+        };
+        Model: {
+            model_id: components["schemas"]["ModelId"];
+            name: string;
+            /** @constant */
+            task: "tagger";
+            provider: components["schemas"]["ProviderId"];
+            /**
+             * @description available 表示文件齐全、manifest 合法且运行库可用；首次加载时才校验 sha256 与会话
+             * @enum {string}
+             */
+            status: "available" | "unavailable";
+            problem: components["schemas"]["ModelProblem"] | null;
+            /**
+             * @description inferred 表示目录中没有 manifest.json，按 WD14 默认值推断
+             * @enum {string}
+             */
+            manifest: "file" | "inferred";
+            /** @description 模型目录的绝对路径 */
+            path: string;
+            /** @description model.onnx 的 sha256；首次加载后才有值 */
+            sha256: string | null;
+            /** @description 正方形输入边长；首次加载后以模型为准 */
+            input_size: number | null;
+            /** @description 标签表中 general 与 character 标签数 */
+            tag_count: number | null;
+            thresholds: {
+                general: number;
+                character: number;
+            };
+            /**
+             * @description 当前标签表（按其 sha256 识别）是否已导入词表。模型第一次用于标注任务时，在处理任何资源之前自动导入（这是唯一的导入时机）：
+             *     general / character 标签按标签表分类建词条（rating 类不导入），已有的同名 unknown 词条改为标签表的分类，
+             *     其它已有名称不改动；verbatim 名单（WD14 的颜文字）中的标签带 verbatim 特征。标签表变化后再次导入。
+             */
+            vocabulary_imported: boolean;
+            /** @description 会话当前是否常驻内存 */
+            loaded: boolean;
+            license: string | null;
+            source_url: string | null;
+        };
+        ModelList: {
+            /** @description 模型目录的绝对路径 */
+            models_dir: string;
+            runtime: components["schemas"]["InferenceRuntime"];
+            /** @description 按 model_id 升序 */
+            items: components["schemas"]["Model"][];
+        };
+        ModelTestRequest: {
+            asset_id?: components["schemas"]["AssetId"];
+        };
+        ModelTestResult: {
+            execution_provider: components["schemas"]["ExecutionProvider"];
+            /** @description 本次加载会话的耗时；已常驻时为 0 */
+            load_ms: number;
+            /** @description 预处理与推理的耗时 */
+            run_ms: number;
+            /** @description 高于默认阈值的标签，按置信度降序 */
+            tags: {
+                name: string;
+                /** @enum {string} */
+                category: "general" | "character";
+                confidence: number;
+            }[];
+            rating: {
+                value: components["schemas"]["Rating"];
+                scores: components["schemas"]["RatingScores"];
+            };
+        };
+        /**
+         * @description 各类型的自动填充主来源（docs/02 §4）。只有主来源的结果可以直接写入 empty 或未保护的 draft；其它提供方的结果一律进入待审提议。
+         *     默认 tags 与 rating 为 builtin:wd14；nl 与 items 在 M2a 没有可选的提供方，恒为 null。
+         */
+        AutofillSettings: {
+            tags: components["schemas"]["ProviderId"] | null;
+            rating: components["schemas"]["ProviderId"] | null;
+            nl: components["schemas"]["ProviderId"] | null;
+            items: components["schemas"]["ProviderId"] | null;
+        };
+        Settings: {
+            autofill: components["schemas"]["AutofillSettings"];
+        };
+        SettingsPatch: {
+            autofill?: {
+                tags?: components["schemas"]["ProviderId"] | null;
+                rating?: components["schemas"]["ProviderId"] | null;
+                nl?: components["schemas"]["ProviderId"] | null;
+                items?: components["schemas"]["ProviderId"] | null;
+            };
+        };
+        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
             /**
@@ -924,6 +1802,50 @@ export interface components {
              * @enum {string}
              */
             type: "library.changed";
+        };
+        /**
+         * @description 基准产生了新修订（人工提交或自动填充）。同时还会推送 assets.changed（同一批资源）与 library.changed。
+         *     items 为空数组表示数量过多，客户端应整体刷新。标注任务中按批合并，同一任务至多每秒一条。
+         */
+        BaselineChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "baseline.changed";
+            items: {
+                asset_id: components["schemas"]["AssetId"];
+                /** @description 新的当前修订 */
+                revision: number;
+            }[];
+        };
+        /**
+         * @description 这些资源的提议被新增、替代、接受或拒绝（含随基准提交发生的变化）。asset_ids 为空数组表示数量过多。
+         *     标注任务中按批合并，同一任务至多每秒一条。
+         */
+        ProposalsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "proposals.changed";
+            asset_ids: components["schemas"]["AssetId"][];
+        };
+        /** @description 词表变化（新建、修改、自动导入模型标签表，或提交时自动新建 unknown 词条），客户端让词条相关的缓存失效 */
+        TermsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "terms.changed";
+        };
+        /** @description 设置或模型注册表变化（PATCH /api/settings、重新扫描、模型加载或卸载），客户端重新拉取 /api/settings 与 /api/models */
+        SettingsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "settings.changed";
         };
     };
     responses: {
@@ -963,7 +1885,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description 与当前状态冲突（conflict） */
+        /** @description 与当前状态冲突（conflict / revision_conflict / term_exists / near_duplicate / model_unavailable，见各接口） */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -987,6 +1909,10 @@ export interface components {
         CollectionIdPath: components["schemas"]["Ulid"];
         JobIdPath: components["schemas"]["Ulid"];
         SessionIdPath: components["schemas"]["Ulid"];
+        TermIdPath: components["schemas"]["TermId"];
+        ProposalIdPath: components["schemas"]["Ulid"];
+        ModelIdPath: components["schemas"]["ModelId"];
+        RevisionPath: number;
     };
     requestBodies: never;
     headers: never;
@@ -1719,6 +2645,501 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    listTerms: {
+        parameters: {
+            query?: {
+                q?: string;
+                /** @description 可重复；只返回这些分类的词条 */
+                category?: components["schemas"]["TermCategory"][];
+                /** @description 提供 q 时上限为 50，超过时返回 400 */
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TermPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createTerm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TermCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Term"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    resolveTerms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TermResolveRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TermResolution"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getTerm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                term_id: components["parameters"]["TermIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Term"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    patchTerm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                term_id: components["parameters"]["TermIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TermPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Term"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getBaseline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Baseline"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    commitBaseline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BaselineCommit"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BaselineCommitResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listBaselineRevisions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevisionPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getBaselineRevision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+                revision: components["parameters"]["RevisionPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevisionDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    checkNlLanguage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NlLanguageRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NlLanguageResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listAssetProposals: {
+        parameters: {
+            query?: {
+                /** @description 可重复；默认 pending */
+                status?: components["schemas"]["ProposalStatus"][];
+            };
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalList"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    rejectProposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: components["parameters"]["ProposalIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProposalRejectRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listAnnotators: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnnotatorList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    annotateAssets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnnotateRequest"];
+            };
+        };
+        responses: {
+            /** @description 已创建任务 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Job"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rescanModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    testModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: components["parameters"]["ModelIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelTestRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelTestResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    patchSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
         };
     };
     subscribeEvents: {
