@@ -72,7 +72,7 @@ impl App {
             if raw.contains('\0') {
                 return Err(AppError::Invalid("path must not contain NUL".into()));
             }
-            if !Path::new(raw).is_absolute() {
+            if !self.ports.files.is_absolute(Path::new(raw)) {
                 return Err(AppError::Invalid(format!("path must be absolute: {raw}")));
             }
         }

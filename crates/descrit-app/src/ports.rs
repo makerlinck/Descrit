@@ -179,6 +179,10 @@ pub struct OpenedFile {
 
 /// 服务器本地文件（路径导入）。
 pub trait LocalFiles: Send + Sync {
+    /// `path` 在这个文件系统上是否为绝对路径。
+    /// 由端口判断而不是直接用 `Path::is_absolute`：宿主系统的规则（例如 Windows 需要盘符）
+    /// 只适用于真实文件系统，测试用的内存实现有自己的路径形式。
+    fn is_absolute(&self, path: &Path) -> bool;
     /// 解析符号链接后的绝对路径。
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     /// `path` 为文件时返回它自己；为目录时列出其中的文件（跳过隐藏项与符号链接），按路径排序。

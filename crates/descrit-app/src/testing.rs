@@ -502,6 +502,12 @@ impl MemState {
 }
 
 impl LocalFiles for MemFiles {
+    /// 内存文件系统使用 POSIX 形式的路径（`/roots/a`）；在 Windows 上它们没有盘符，
+    /// `Path::is_absolute` 为 false，所以这里以「有根」作为绝对路径。
+    fn is_absolute(&self, path: &Path) -> bool {
+        path.has_root()
+    }
+
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         let s = self.0.lock().unwrap();
         let real = s.resolve(path);

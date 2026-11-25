@@ -232,6 +232,11 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 pub struct FsFiles;
 
 impl LocalFiles for FsFiles {
+    /// 宿主系统的规则：Windows 上必须带盘符或 UNC 前缀。
+    fn is_absolute(&self, path: &Path) -> bool {
+        path.is_absolute()
+    }
+
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         canonicalize(path)
     }
