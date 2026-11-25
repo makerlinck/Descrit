@@ -2,21 +2,38 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AssetId, CollectionId, DomainError, JobId, Timestamp, UploadSessionId};
+use crate::{AnnotateRun, AssetId, CollectionId, DomainError, JobId, Timestamp, UploadSessionId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     Import,
     TrashPurge,
+    Annotate,
 }
 
 impl JobKind {
+    pub const ALL: [JobKind; 3] = [Self::Import, Self::TrashPurge, Self::Annotate];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Import => "import",
             Self::TrashPurge => "trash_purge",
+            Self::Annotate => "annotate",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// 两类任务不能同时执行：
+    /// - 清空回收站与一切任务互斥（它删除 CAS 文件、资源行与基准）；
+    /// - 标注任务之间互斥（同一时间只有一个在推理）；标注与导入不互斥。
+    pub fn exclusive_with(self, other: JobKind) -> bool {
+        self == Self::TrashPurge
+            || other == Self::TrashPurge
+            || (self == Self::Annotate && other == Self::Annotate)
     }
 }
 
@@ -127,6 +144,10 @@ pub enum ErrorCode {
     PayloadTooLarge,
     UnsupportedMedia,
     MediaTooLarge,
+    RevisionConflict,
+    TermExists,
+    NearDuplicate,
+    ModelUnavailable,
     Internal,
 }
 
@@ -151,21 +172,56 @@ impl ErrorCode {
             Self::PayloadTooLarge => "payload_too_large",
             Self::UnsupportedMedia => "unsupported_media",
             Self::MediaTooLarge => "media_too_large",
+            Self::RevisionConflict => "revision_conflict",
+            Self::TermExists => "term_exists",
+            Self::NearDuplicate => "near_duplicate",
+            Self::ModelUnavailable => "model_unavailable",
             Self::Internal => "internal",
         }
     }
 }
 
-/// SQL 条件：任务项的错误（`job_items.error`，JobError 的 JSON）不是只取决于内容的失败。
-/// 存储层（重试时重置）与查询层（`Job.retryable`）共用，保证两边判断一致。
-pub fn retryable_item_error_sql(column: &str) -> String {
-    let codes: Vec<String> = ErrorCode::CONTENT_ERRORS
+/// 某类任务中不可重试的失败项错误码（契约 `Job.retryable`）：
+/// - 只取决于内容的失败（重试结果不会改变）；
+/// - 标注任务中资源已不存在或已移入回收站（not_found）；
+/// - 标注任务中写入基准时内容校验失败（invalid_request）。
+pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
+    match kind {
+        JobKind::Annotate => &[
+            ErrorCode::UnsupportedMedia,
+            ErrorCode::MediaTooLarge,
+            ErrorCode::NotFound,
+            ErrorCode::InvalidRequest,
+        ],
+        JobKind::Import | JobKind::TrashPurge => &ErrorCode::CONTENT_ERRORS,
+    }
+}
+
+/// 该类任务中这个错误码的失败项是否可以重试。
+pub fn item_error_retryable(kind: JobKind, code: ErrorCode) -> bool {
+    !non_retryable_item_errors(kind).contains(&code)
+}
+
+/// SQL 条件：任务项的错误（`job_items.error`，JobError 的 JSON）可以重试。`kind_column` 为任务类型列
+/// （`jobs.kind`）。存储层（重试时重置）与查询层（`Job.retryable`）共用，保证两边判断一致。
+pub fn retryable_item_error_sql(kind_column: &str, error_column: &str) -> String {
+    let cases: Vec<String> = JobKind::ALL
         .iter()
-        .map(|c| format!("'{}'", c.as_str()))
+        .map(|k| {
+            let codes: Vec<String> = non_retryable_item_errors(*k)
+                .iter()
+                .map(|c| format!("'{}'", c.as_str()))
+                .collect();
+            format!(
+                "WHEN '{}' THEN json_extract({error_column}, '$.code') NOT IN ({})",
+                k.as_str(),
+                codes.join(", ")
+            )
+        })
         .collect();
     format!(
-        "json_extract({column}, '$.code') NOT IN ({})",
-        codes.join(", ")
+        "({error_column} IS NULL OR CASE {kind_column} {} ELSE 1 END)",
+        cases.join(" ")
     )
 }
 
@@ -195,6 +251,10 @@ pub enum JobParams {
         collection_id: Option<CollectionId>,
     },
     TrashPurge,
+    /// 对资源运行标注提供方；任务项在提交时生成（每个资源一项）
+    Annotate {
+        runs: Vec<AnnotateRun>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -211,6 +271,7 @@ impl JobParams {
         match self {
             Self::Import { .. } => JobKind::Import,
             Self::TrashPurge => JobKind::TrashPurge,
+            Self::Annotate { .. } => JobKind::Annotate,
         }
     }
 }
@@ -227,6 +288,24 @@ pub enum JobResult {
     TrashPurge {
         purged: u64,
     },
+    Annotate {
+        auto_filled: u64,
+        proposed: u64,
+        unchanged: u64,
+        failed: u64,
+        new_terms: u64,
+        imported_terms: u64,
+    },
+}
+
+/// 标注一个资源的结果，按「资源 × 提议类型」计数。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct AnnotateCounts {
+    pub auto_filled: u64,
+    pub proposed: u64,
+    pub unchanged: u64,
+    /// 自动填充时新建的 unknown 词条
+    pub new_terms: u64,
 }
 
 /// 单项处理成功时的结果分类，用于累计任务结果。
@@ -238,16 +317,8 @@ pub enum ItemOutcome {
     Duplicate,
     /// 已从回收站清除
     Purged,
-}
-
-impl ItemOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Duplicate => "duplicate",
-            Self::Purged => "purged",
-        }
-    }
+    /// 已标注
+    Annotated(AnnotateCounts),
 }
 
 /// 单项的处理结果。
@@ -303,6 +374,10 @@ pub struct Job {
     pub added: u64,
     pub duplicates: u64,
     pub purged: u64,
+    /// 标注任务的计数
+    pub annotate: AnnotateCounts,
+    /// 标注任务开始时自动导入模型标签表所新建或改了分类的词条数
+    pub imported_terms: u64,
     /// status=failed 时的整体错误
     pub error: Option<JobError>,
     pub cancel_requested: bool,
@@ -330,6 +405,8 @@ impl Job {
             added: 0,
             duplicates: 0,
             purged: 0,
+            annotate: AnnotateCounts::default(),
+            imported_terms: 0,
             error: None,
             cancel_requested: false,
             held: false,
@@ -428,6 +505,12 @@ impl Job {
                     ItemOutcome::Added => self.added += 1,
                     ItemOutcome::Duplicate => self.duplicates += 1,
                     ItemOutcome::Purged => self.purged += 1,
+                    ItemOutcome::Annotated(c) => {
+                        self.annotate.auto_filled += c.auto_filled;
+                        self.annotate.proposed += c.proposed;
+                        self.annotate.unchanged += c.unchanged;
+                        self.annotate.new_terms += c.new_terms;
+                    }
                 }
             }
             ItemResult::Failed(_) => self.failed += 1,
@@ -465,6 +548,14 @@ impl Job {
             },
             JobKind::TrashPurge => JobResult::TrashPurge {
                 purged: self.purged,
+            },
+            JobKind::Annotate => JobResult::Annotate {
+                auto_filled: self.annotate.auto_filled,
+                proposed: self.annotate.proposed,
+                unchanged: self.annotate.unchanged,
+                failed: self.failed,
+                new_terms: self.annotate.new_terms,
+                imported_terms: self.imported_terms,
             },
         })
     }

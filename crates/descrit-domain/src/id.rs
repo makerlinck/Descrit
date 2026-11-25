@@ -124,6 +124,10 @@ ulid_id!(
     /// 上传会话 ID
     UploadSessionId
 );
+ulid_id!(
+    /// 提议 ID
+    ProposalId
+);
 
 #[cfg(test)]
 mod tests {

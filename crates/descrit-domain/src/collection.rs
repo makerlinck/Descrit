@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetOrigin, AssetStatus, CollectionId, DomainError, MediaType, ReviewState, Timestamp,
+    AssetOrigin, AssetStatus, CollectionId, DomainError, MediaType, Rating, ReviewState, Timestamp,
+    validate_term_name,
 };
 
 pub const FILTER_TEXT_MAX_CHARS: usize = 200;
 pub const COLLECTION_NAME_MAX_CHARS: usize = 120;
+/// `tags_include` / `tags_exclude` 的上限。
+pub const FILTER_TAGS_MAX: usize = 50;
 
 /// 资源筛选条件（契约 `AssetFilter`）。所有条件取交集；未提供的条件不限制。
 ///
@@ -30,6 +33,21 @@ pub struct AssetFilter {
     pub mime: Option<Vec<MediaType>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_states: Option<Vec<ReviewState>>,
+    /// true 只包含 protected 的 draft；false 排除它们
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<bool>,
+    /// 基准分级在其中（没有分级的不匹配）；空数组不限制
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratings: Option<Vec<Rating>>,
+    /// 每个词条都必须命中（按蕴含关系展开）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_include: Option<Vec<String>>,
+    /// 任一词条命中（按蕴含关系展开）的资源被排除
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_exclude: Option<Vec<String>>,
+    /// true 只包含有待审提议的资源；false 只包含没有的
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_pending_proposals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_after: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +71,23 @@ impl AssetFilter {
             return Err(DomainError::Invalid(
                 "filter.min_width/min_height must be >= 1".into(),
             ));
+        }
+        for (field, names) in [
+            ("tags_include", &self.tags_include),
+            ("tags_exclude", &self.tags_exclude),
+        ] {
+            let Some(names) = names else { continue };
+            if names.len() > FILTER_TAGS_MAX {
+                return Err(DomainError::Invalid(format!(
+                    "filter.{field} must have at most {FILTER_TAGS_MAX} names"
+                )));
+            }
+            for (i, name) in names.iter().enumerate() {
+                validate_term_name(name).map_err(|e| DomainError::InvalidAt {
+                    path: format!("filter.{field}[{i}]"),
+                    message: e.to_string(),
+                })?;
+            }
         }
         Ok(())
     }
@@ -223,6 +258,21 @@ mod tests {
             serde_json::from_str(r#"{"text":"rain","mime":["image/png"]}"#).unwrap();
         assert_eq!(f.mime, Some(vec![MediaType::Png]));
         assert!(serde_json::from_str::<AssetFilter>(r#"{"tags":[]}"#).is_err());
+        let f: AssetFilter = serde_json::from_str(
+            r#"{"tags_include":["long_hair"],"tags_exclude":[],"ratings":["general"],"protected":true,"has_pending_proposals":false}"#,
+        )
+        .unwrap();
+        assert!(f.validate().is_ok());
+        let comma = AssetFilter {
+            tags_include: Some(vec!["a,b".into()]),
+            ..Default::default()
+        };
+        assert!(comma.validate().is_err());
+        let many = AssetFilter {
+            tags_exclude: Some(vec!["x".into(); FILTER_TAGS_MAX + 1]),
+            ..Default::default()
+        };
+        assert!(many.validate().is_err());
         assert!(serde_json::from_str::<AssetFilter>(r#"{"mime":["image/gif"]}"#).is_err());
         let long = AssetFilter {
             text: Some("x".repeat(201)),
