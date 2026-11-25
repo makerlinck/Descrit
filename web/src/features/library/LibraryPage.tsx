@@ -1,0 +1,383 @@
+// 资源库（S1）：侧栏 · 筛选栏 + 虚拟网格 + 批量操作条 · 检查器；单图视图叠加在上面，
+// 关闭后网格的滚动位置与选择保持不变（plan §4.3）。
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router";
+import { errorText } from "../../api/errorText";
+import {
+  useAssetPages,
+  useCollectionMembers,
+  useCollections,
+  useEmptyTrash,
+  useLibraryStats,
+  useRestoreAssets,
+  useTrashAssets,
+} from "../../api/hooks";
+import type { Selection } from "../../api/types";
+import { ConfirmDialog } from "../../components/Dialog";
+import { showToast } from "../../components/toast";
+import { t } from "../../i18n/zh";
+import { toAssetQuery } from "../../lib/filterQuery";
+import { formatCount } from "../../lib/format";
+import { isModalOpen, isTypingTarget } from "../../lib/keys";
+import {
+  clearSelection,
+  emptySelection,
+  isSelected,
+  moveLead,
+  type SelectionModel,
+  selectAll,
+  selectedCount,
+  toSelection,
+} from "../../lib/selection";
+import { Viewer } from "../viewer/Viewer";
+import { AssetGrid, type GridHandle } from "./AssetGrid";
+import { BatchBar } from "./BatchBar";
+import { FilterBar, THUMB_MAX, THUMB_MIN } from "./FilterBar";
+import { Inspector } from "./Inspector";
+import s from "./LibraryPage.module.css";
+import { QuickPreview } from "./QuickPreview";
+import { Sidebar } from "./Sidebar";
+import { useLibraryView } from "./useLibraryView";
+
+const THUMB_KEY = "descrit.thumbSize";
+const DEFAULT_THUMB = 136;
+
+function readThumbSize(): number {
+  try {
+    const v = Number(localStorage.getItem(THUMB_KEY));
+    if (Number.isFinite(v) && v >= THUMB_MIN && v <= THUMB_MAX) return v;
+  } catch {
+    // localStorage 不可用时用默认值
+  }
+  return DEFAULT_THUMB;
+}
+
+export function LibraryPage() {
+  const { view, scope, setFilter, setSort, goScope, openAssetId } = useLibraryView();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const collections = useCollections();
+  const stats = useLibraryStats();
+  const [thumbSize, setThumbSize] = useState(readThumbSize);
+  const [selection, setSelection] = useState<SelectionModel>(emptySelection);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const cols = useRef(1);
+  const grid = useRef<GridHandle>(null);
+
+  const query = useMemo(() => toAssetQuery(view), [view]);
+  const assetFilter = query.filter;
+  const queryKey = JSON.stringify(query);
+  const pages = useAssetPages(query);
+  const { items, total, hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
+  const ids = useMemo(() => items.map((a) => a.asset_id), [items]);
+
+  // 筛选、范围或排序变化时清空选择
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 只在查询变化时触发
+  useEffect(() => {
+    setSelection(emptySelection);
+    setPreviewId(null);
+  }, [queryKey]);
+
+  const trashMut = useTrashAssets();
+  const restoreMut = useRestoreAssets();
+  const addMut = useCollectionMembers("add");
+  const removeMut = useCollectionMembers("remove");
+  const emptyTrash = useEmptyTrash();
+  const busy =
+    trashMut.isPending || restoreMut.isPending || addMut.isPending || removeMut.isPending;
+
+  const currentCollection =
+    scope.kind === "collection"
+      ? (collections.data ?? []).find((c) => c.collection_id === scope.collectionId)
+      : undefined;
+  const count = selectedCount(selection, total);
+  const loadedSelected = useMemo(
+    () => items.filter((a) => isSelected(selection, a.asset_id)),
+    [items, selection],
+  );
+  const singleId =
+    count === 1
+      ? (loadedSelected[0]?.asset_id ??
+        (selection.mode === "ids" ? [...selection.ids][0] : null) ??
+        null)
+      : null;
+
+  const scopeLabel =
+    scope.kind === "trash"
+      ? t.library.trash
+      : scope.kind === "collection"
+        ? (currentCollection?.name ?? "")
+        : t.library.allAssets;
+
+  const fetchMore = useCallback(() => {
+    if (hasNextPage && !isFetchingNextPage) void fetchNextPage();
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  // ---------- 批量操作 ----------
+
+  const runBatch = (run: (sel: Selection) => Promise<number>, message: (n: number) => string) => {
+    const sel = toSelection(selection, assetFilter);
+    if (!sel) return;
+    run(sel)
+      .then((n) => {
+        showToast({ kind: "success", title: message(n) });
+        setSelection(clearSelection());
+      })
+      .catch((e) => showToast({ kind: "error", title: errorText(e) }));
+  };
+
+  const doTrash = () =>
+    runBatch((sel) => trashMut.mutateAsync(sel), t.selection.countResult.trashed);
+  const doRestore = () =>
+    runBatch((sel) => restoreMut.mutateAsync(sel), t.selection.countResult.restored);
+  const doAdd = (id: string) =>
+    runBatch((sel) => addMut.mutateAsync({ id, selection: sel }), t.selection.countResult.added);
+  const doRemove = () => {
+    if (scope.kind !== "collection") return;
+    runBatch(
+      (sel) => removeMut.mutateAsync({ id: scope.collectionId, selection: sel }),
+      t.selection.countResult.removed,
+    );
+  };
+
+  // ---------- 单图视图 ----------
+
+  const openViewer = useCallback(
+    (id: string) => {
+      const p = new URLSearchParams(location.search);
+      p.set("asset", id);
+      navigate(`${location.pathname}?${p.toString()}`, { state: { viewerFromLibrary: true } });
+    },
+    [navigate, location.pathname, location.search],
+  );
+
+  const closeViewer = useCallback(() => {
+    if ((location.state as { viewerFromLibrary?: boolean } | null)?.viewerFromLibrary) {
+      navigate(-1);
+    } else {
+      const p = new URLSearchParams(location.search);
+      p.delete("asset");
+      const q = p.toString();
+      navigate(`${location.pathname}${q ? `?${q}` : ""}`, { replace: true });
+    }
+    requestAnimationFrame(() => grid.current?.focus());
+  }, [navigate, location]);
+
+  const switchViewer = useCallback(
+    (id: string) => {
+      const p = new URLSearchParams(location.search);
+      p.set("asset", id);
+      navigate(`${location.pathname}?${p.toString()}`, { replace: true, state: location.state });
+    },
+    [navigate, location],
+  );
+
+  // ---------- 键盘 ----------
+
+  const stateRef = useRef({ selection, ids, previewId, count, scope, openAssetId });
+  stateRef.current = { selection, ids, previewId, count, scope, openAssetId };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const st = stateRef.current;
+      if (st.openAssetId) return; // 单图视图自己处理按键
+      if (isTypingTarget(e.target) || (isModalOpen() && !st.previewId)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const move = (delta: number) => {
+        const next = moveLead(st.selection, st.ids, delta, e.shiftKey);
+        setSelection(next);
+        const idx = next.lead ? st.ids.indexOf(next.lead) : -1;
+        if (idx >= 0) {
+          grid.current?.scrollToIndex(idx);
+          if (st.previewId && next.lead) setPreviewId(next.lead);
+          if (idx >= st.ids.length - cols.current * 2) fetchMore();
+        }
+      };
+      if (st.previewId) {
+        if (e.key === " " || e.key === "Escape") {
+          e.preventDefault();
+          setPreviewId(null);
+        } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+          e.preventDefault();
+          move(e.key === "ArrowRight" ? 1 : cols.current);
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          move(e.key === "ArrowLeft" ? -1 : -cols.current);
+        }
+        return;
+      }
+      const focusId =
+        st.selection.lead ?? st.ids.find((id) => isSelected(st.selection, id)) ?? null;
+      // 单键快捷键（Enter、空格、Delete、方向键）只在焦点位于网格（或没有焦点）时生效；
+      // 焦点在按钮等控件上时，这些键属于控件本身。Ctrl+A 与 Esc 全局有效
+      const target = e.target as Node | null;
+      const onGrid =
+        target === null || target === document.body || !!grid.current?.contains(target);
+      if (!onGrid && !(e.key === "Escape" || ((e.key === "a" || e.key === "A") && mod))) return;
+      switch (e.key) {
+        case "a":
+        case "A":
+          if (mod) {
+            e.preventDefault();
+            setSelection((m) => selectAll(m));
+          }
+          break;
+        case "Escape":
+          if (st.count > 0) {
+            e.preventDefault();
+            setSelection(clearSelection());
+          }
+          break;
+        case "Enter":
+          if (focusId && st.count > 0) {
+            e.preventDefault();
+            openViewer(focusId);
+          }
+          break;
+        case " ":
+          if (focusId && st.count > 0) {
+            e.preventDefault();
+            setPreviewId(focusId);
+          }
+          break;
+        case "ArrowRight":
+          e.preventDefault();
+          move(1);
+          break;
+        case "ArrowLeft":
+          e.preventDefault();
+          move(-1);
+          break;
+        case "ArrowDown":
+          e.preventDefault();
+          move(cols.current);
+          break;
+        case "ArrowUp":
+          e.preventDefault();
+          move(-cols.current);
+          break;
+        case "Delete":
+        case "Backspace":
+          if (st.count > 0 && st.scope.kind !== "trash") {
+            e.preventDefault();
+            doTrashRef.current();
+          }
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fetchMore, openViewer]);
+
+  const doTrashRef = useRef(doTrash);
+  doTrashRef.current = doTrash;
+
+  const previewAsset = previewId ? items.find((a) => a.asset_id === previewId) : undefined;
+
+  return (
+    <div className={s.page}>
+      <Sidebar scope={scope} filter={view.filter} onScope={goScope} />
+      <div className={s.center}>
+        <FilterBar
+          filter={view.filter}
+          sort={view.sort}
+          total={total}
+          loading={pages.isPending}
+          thumbSize={thumbSize}
+          onFilter={(f) => setFilter(f)}
+          onSort={setSort}
+          onThumbSize={(n) => {
+            setThumbSize(n);
+            try {
+              localStorage.setItem(THUMB_KEY, String(n));
+            } catch {
+              // 忽略
+            }
+          }}
+          trash={scope.kind === "trash"}
+          onEmptyTrash={() => setConfirmEmpty(true)}
+        />
+        <div className={s.gridArea}>
+          <AssetGrid
+            handle={grid}
+            items={items}
+            total={total}
+            hasNextPage={hasNextPage}
+            isFetchingNextPage={isFetchingNextPage}
+            fetchNextPage={fetchMore}
+            thumbSize={thumbSize}
+            selection={selection}
+            onSelectionChange={setSelection}
+            onOpen={openViewer}
+            onColumnsChange={(n) => {
+              cols.current = n;
+            }}
+            label={t.library.gridLabel}
+          />
+          {!pages.isPending && total === 0 ? (
+            <div className={s.empty}>{t.library.empty}</div>
+          ) : null}
+          {pages.isError ? <div className={s.empty}>{errorText(pages.error)}</div> : null}
+          <BatchBar
+            count={count}
+            total={total}
+            trash={scope.kind === "trash"}
+            inManualCollection={currentCollection?.kind === "manual"}
+            busy={busy}
+            onAddTo={doAdd}
+            onRemoveFromCollection={doRemove}
+            onTrash={doTrash}
+            onRestore={doRestore}
+            onClear={() => setSelection(clearSelection())}
+          />
+        </div>
+      </div>
+      <Inspector
+        singleId={singleId}
+        count={count}
+        total={total}
+        allMode={selection.mode === "all"}
+        loadedSelected={loadedSelected}
+        scopeLabel={scopeLabel}
+        onSelectAll={() => setSelection((m) => selectAll(m))}
+        onClear={() => setSelection(clearSelection())}
+        onOpenCollection={(id) => goScope({ kind: "collection", collectionId: id })}
+      />
+      {openAssetId ? (
+        <Viewer
+          assetId={openAssetId}
+          items={items}
+          total={total}
+          hasNextPage={hasNextPage}
+          fetchNextPage={fetchMore}
+          queueLabel={scopeLabel}
+          onNavigate={switchViewer}
+          onClose={closeViewer}
+          onOpenCollection={(id) => goScope({ kind: "collection", collectionId: id })}
+        />
+      ) : null}
+      {previewAsset ? (
+        <QuickPreview asset={previewAsset} onClose={() => setPreviewId(null)} />
+      ) : null}
+      <ConfirmDialog
+        open={confirmEmpty}
+        title={t.library.emptyTrashConfirmTitle}
+        message={t.library.emptyTrashConfirm(stats.data?.trashed ?? total)}
+        confirmLabel={t.library.emptyTrash}
+        danger
+        busy={emptyTrash.isPending}
+        onClose={() => setConfirmEmpty(false)}
+        onConfirm={() => {
+          setConfirmEmpty(false);
+          emptyTrash.mutate(undefined, {
+            onError: (e) => showToast({ kind: "error", title: errorText(e) }),
+          });
+        }}
+      />
+      <span className="visually-hidden" aria-live="polite">
+        {count > 0 ? t.selection.selected(count) : formatCount(total)}
+      </span>
+    </div>
+  );
+}

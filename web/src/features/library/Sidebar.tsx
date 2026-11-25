@@ -1,0 +1,646 @@
+// 资源库侧栏：快捷筛选、手动集合树、智能集合、回收站（docs/07 S1，plan §4.3）。
+import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  Funnel,
+  Images,
+  MoreHorizontal,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import { type DragEvent, type ReactNode, useMemo, useRef, useState } from "react";
+import { errorText } from "../../api/errorText";
+import {
+  useCollections,
+  useCreateCollection,
+  useDeleteCollection,
+  useLibraryStats,
+  usePatchCollection,
+} from "../../api/hooks";
+import { type Collection, REVIEW_STATES, type ReviewState } from "../../api/types";
+import { ConfirmDialog } from "../../components/Dialog";
+import { Popover } from "../../components/Popover";
+import { showToast } from "../../components/toast";
+import { cx, IconButton, StateDot, uiStyles as u } from "../../components/ui";
+import { t } from "../../i18n/zh";
+import {
+  emptyFilter,
+  filterConditions,
+  type LibraryFilter,
+  type LibraryScope,
+} from "../../lib/filterQuery";
+import { formatCount } from "../../lib/format";
+import s from "./Sidebar.module.css";
+
+const DRAG_TYPE = "application/x-descrit-collection";
+
+type Editing =
+  | { mode: "rename"; id: string }
+  | { mode: "create"; kind: Collection["kind"]; parentId: string | null }
+  | null;
+
+interface TreeNode {
+  c: Collection;
+  children: TreeNode[];
+}
+
+function buildTree(list: readonly Collection[]): TreeNode[] {
+  const manual = list.filter((c) => c.kind === "manual");
+  const ids = new Set(manual.map((c) => c.collection_id));
+  const children = new Map<string | null, Collection[]>();
+  for (const c of manual) {
+    const parent = c.parent_id && ids.has(c.parent_id) ? c.parent_id : null;
+    const arr = children.get(parent) ?? [];
+    arr.push(c);
+    children.set(parent, arr);
+  }
+  const byName = (a: Collection, b: Collection) => a.name.localeCompare(b.name, "zh-CN");
+  const build = (parent: string | null, seen: Set<string>): TreeNode[] =>
+    (children.get(parent) ?? [])
+      .slice()
+      .sort(byName)
+      .filter((c) => !seen.has(c.collection_id))
+      .map((c) => {
+        const next = new Set(seen);
+        next.add(c.collection_id);
+        return { c, children: build(c.collection_id, next) };
+      });
+  return build(null, new Set());
+}
+
+function descendants(list: readonly Collection[], id: string): Set<string> {
+  const out = new Set<string>();
+  const walk = (pid: string) => {
+    for (const c of list) {
+      if (c.parent_id === pid && !out.has(c.collection_id)) {
+        out.add(c.collection_id);
+        walk(c.collection_id);
+      }
+    }
+  };
+  walk(id);
+  return out;
+}
+
+function NameInput({
+  initial,
+  onCommit,
+  onCancel,
+}: {
+  initial: string;
+  onCommit: (name: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const done = useRef(false);
+  const commit = () => {
+    if (done.current) return;
+    done.current = true;
+    const name = value.trim().slice(0, 120);
+    if (name && name !== initial) onCommit(name);
+    else onCancel();
+  };
+  return (
+    <input
+      className={cx(u.input, s.nameInput)}
+      aria-label={t.library.collectionNameLabel}
+      // biome-ignore lint/a11y/noAutofocus: 新建或重命名时直接进入输入
+      autoFocus
+      value={value}
+      maxLength={120}
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.currentTarget.select()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") commit();
+        else if (e.key === "Escape") {
+          done.current = true;
+          onCancel();
+        }
+      }}
+      onBlur={commit}
+    />
+  );
+}
+
+function RowMenu({ children }: { children: (close: () => void) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <IconButton
+        ref={anchor}
+        size="sm"
+        label={t.library.collectionActions}
+        className={cx(s.rowMenuButton, open && s.rowMenuOpen)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        <MoreHorizontal />
+      </IconButton>
+      <Popover
+        anchor={anchor}
+        open={open}
+        onClose={() => setOpen(false)}
+        label={t.library.collectionActions}
+      >
+        <div className={u.menu} role="menu">
+          {children(() => setOpen(false))}
+        </div>
+      </Popover>
+    </>
+  );
+}
+
+function MenuItem({
+  onClick,
+  children,
+  danger,
+}: {
+  onClick: () => void;
+  children: ReactNode;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className={cx(u.menuItem, danger && s.danger)}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function Sidebar({
+  scope,
+  filter,
+  onScope,
+}: {
+  scope: LibraryScope;
+  filter: LibraryFilter;
+  onScope: (scope: LibraryScope, filter?: LibraryFilter) => void;
+}) {
+  const stats = useLibraryStats();
+  const collections = useCollections();
+  const create = useCreateCollection();
+  const patch = usePatchCollection();
+  const remove = useDeleteCollection();
+  const [editing, setEditing] = useState<Editing>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [confirmDelete, setConfirmDelete] = useState<Collection | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const dragging = useRef<string | null>(null);
+
+  const list = collections.data ?? [];
+  const tree = useMemo(() => buildTree(list), [list]);
+  const smart = useMemo(
+    () =>
+      list.filter((c) => c.kind === "smart").sort((a, b) => a.name.localeCompare(b.name, "zh-CN")),
+    [list],
+  );
+  const activeId = scope.kind === "collection" ? scope.collectionId : null;
+  const conditions = filterConditions(filter);
+  const hasConditions = Object.keys(conditions).length > 0;
+  const onError = (e: unknown) => showToast({ kind: "error", title: errorText(e) });
+
+  const quickActive = (state: ReviewState | null) => {
+    if (scope.kind !== "all") return false;
+    if (state === null) return !hasConditions;
+    return (
+      filter.reviewStates.length === 1 &&
+      filter.reviewStates[0] === state &&
+      Object.keys(conditions).length === 1
+    );
+  };
+
+  const commitCreate = (name: string, kind: Collection["kind"], parentId: string | null) => {
+    setEditing(null);
+    if (kind === "smart") {
+      const saved = { ...conditions };
+      if (scope.kind === "collection") saved.collection_id = scope.collectionId;
+      create.mutate(
+        { name, kind: "smart", parent_id: null, filter: saved },
+        {
+          onSuccess: (c) =>
+            onScope({ kind: "collection", collectionId: c.collection_id }, emptyFilter),
+          onError,
+        },
+      );
+    } else {
+      create.mutate(
+        { name, kind: "manual", parent_id: parentId },
+        {
+          onSuccess: () => {
+            if (parentId) {
+              setCollapsed((prev) => {
+                const next = new Set(prev);
+                next.delete(parentId);
+                return next;
+              });
+            }
+          },
+          onError,
+        },
+      );
+    }
+  };
+
+  const moveTo = (id: string, parentId: string | null) => {
+    patch.mutate({ id, patch: { parent_id: parentId } }, { onError });
+  };
+
+  const dragProps = (c: Collection) => ({
+    draggable: editing === null,
+    onDragStart: (e: DragEvent) => {
+      dragging.current = c.collection_id;
+      e.dataTransfer.setData(DRAG_TYPE, c.collection_id);
+      e.dataTransfer.effectAllowed = "move";
+    },
+    onDragEnd: () => {
+      dragging.current = null;
+      setDropTarget(null);
+    },
+  });
+
+  const canDropOn = (targetId: string | null): boolean => {
+    const src = dragging.current;
+    if (!src) return false;
+    if (targetId === null) return list.find((c) => c.collection_id === src)?.parent_id !== null;
+    if (targetId === src) return false;
+    return !descendants(list, src).has(targetId);
+  };
+
+  const dropProps = (targetId: string | null) => ({
+    onDragOver: (e: DragEvent) => {
+      if (!e.dataTransfer.types.includes(DRAG_TYPE) || !canDropOn(targetId)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDropTarget(targetId ?? "root");
+    },
+    onDragLeave: () => setDropTarget((cur) => (cur === (targetId ?? "root") ? null : cur)),
+    onDrop: (e: DragEvent) => {
+      const src = e.dataTransfer.getData(DRAG_TYPE);
+      setDropTarget(null);
+      if (!src || !canDropOn(targetId)) return;
+      e.preventDefault();
+      moveTo(src, targetId);
+    },
+  });
+
+  const renderNode = (node: TreeNode, depth: number): ReactNode => {
+    const c = node.c;
+    const isOpen = !collapsed.has(c.collection_id);
+    const isEditing = editing?.mode === "rename" && editing.id === c.collection_id;
+    const creatingChild =
+      editing?.mode === "create" &&
+      editing.kind === "manual" &&
+      editing.parentId === c.collection_id;
+    return (
+      <li key={c.collection_id}>
+        <div
+          className={cx(
+            s.row,
+            activeId === c.collection_id && s.active,
+            dropTarget === c.collection_id && s.dropTarget,
+          )}
+          style={{ paddingLeft: 8 + depth * 14 }}
+          {...dragProps(c)}
+          {...dropProps(c.collection_id)}
+        >
+          {node.children.length > 0 ? (
+            <button
+              type="button"
+              className={s.twisty}
+              aria-label={c.name}
+              aria-expanded={isOpen}
+              onClick={() =>
+                setCollapsed((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(c.collection_id)) next.delete(c.collection_id);
+                  else next.add(c.collection_id);
+                  return next;
+                })
+              }
+            >
+              {isOpen ? <ChevronDown /> : <ChevronRight />}
+            </button>
+          ) : (
+            <span className={s.twistySpacer} />
+          )}
+          {isEditing ? (
+            <NameInput
+              initial={c.name}
+              onCancel={() => setEditing(null)}
+              onCommit={(name) => {
+                setEditing(null);
+                patch.mutate({ id: c.collection_id, patch: { name } }, { onError });
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className={s.rowButton}
+              aria-current={activeId === c.collection_id ? "page" : undefined}
+              onClick={() =>
+                onScope({ kind: "collection", collectionId: c.collection_id }, emptyFilter)
+              }
+              onDoubleClick={() => setEditing({ mode: "rename", id: c.collection_id })}
+            >
+              {activeId === c.collection_id ? (
+                <FolderOpen className={s.icon} />
+              ) : (
+                <Folder className={s.icon} />
+              )}
+              <span className={s.name}>{c.name}</span>
+              <span className={s.count}>{formatCount(c.asset_count)}</span>
+            </button>
+          )}
+          {!isEditing ? (
+            <RowMenu>
+              {(close) => (
+                <>
+                  <MenuItem
+                    onClick={() => {
+                      close();
+                      setEditing({ mode: "create", kind: "manual", parentId: c.collection_id });
+                    }}
+                  >
+                    {t.library.newChildCollection}
+                  </MenuItem>
+                  <MenuItem
+                    onClick={() => {
+                      close();
+                      setEditing({ mode: "rename", id: c.collection_id });
+                    }}
+                  >
+                    {t.common.rename}
+                  </MenuItem>
+                  {c.parent_id ? (
+                    <MenuItem
+                      onClick={() => {
+                        close();
+                        moveTo(c.collection_id, null);
+                      }}
+                    >
+                      {t.library.moveToRoot}
+                    </MenuItem>
+                  ) : null}
+                  <div className={u.menuSeparator} />
+                  <MenuItem
+                    danger
+                    onClick={() => {
+                      close();
+                      setConfirmDelete(c);
+                    }}
+                  >
+                    {t.library.deleteCollection}
+                  </MenuItem>
+                </>
+              )}
+            </RowMenu>
+          ) : null}
+        </div>
+        {isOpen && (node.children.length > 0 || creatingChild) ? (
+          <ul className={s.list}>
+            {creatingChild ? (
+              <li className={s.row} style={{ paddingLeft: 8 + (depth + 1) * 14 }}>
+                <span className={s.twistySpacer} />
+                <NameInput
+                  initial={t.library.defaultCollectionName}
+                  onCancel={() => setEditing(null)}
+                  onCommit={(name) => commitCreate(name, "manual", c.collection_id)}
+                />
+              </li>
+            ) : null}
+            {node.children.map((child) => renderNode(child, depth + 1))}
+          </ul>
+        ) : null}
+      </li>
+    );
+  };
+
+  const st = stats.data;
+  return (
+    <aside className={s.sidebar}>
+      <div className={s.scroll}>
+        <section className={s.section}>
+          <h3 className={s.sectionTitle}>{t.library.quickFilters}</h3>
+          <ul className={s.list}>
+            <li>
+              <button
+                type="button"
+                className={cx(s.row, s.rowButton, quickActive(null) && s.active)}
+                onClick={() => onScope({ kind: "all" }, emptyFilter)}
+              >
+                <Images className={s.icon} />
+                <span className={s.name}>{t.library.allAssets}</span>
+                <span className={s.count}>{st ? formatCount(st.active) : ""}</span>
+              </button>
+            </li>
+            {REVIEW_STATES.map((state) => (
+              <li key={state}>
+                <button
+                  type="button"
+                  className={cx(s.row, s.rowButton, quickActive(state) && s.active)}
+                  onClick={() =>
+                    onScope({ kind: "all" }, { ...emptyFilter, reviewStates: [state] })
+                  }
+                >
+                  <span className={s.dotSlot}>
+                    <StateDot state={state} />
+                  </span>
+                  <span className={cx(s.name, s.mono)}>{t.library.reviewState[state]}</span>
+                  <span className={s.count}>
+                    {st ? formatCount(st.by_review_state[state]) : ""}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className={s.section}>
+          <div
+            className={cx(s.sectionHeader, dropTarget === "root" && s.dropTarget)}
+            {...dropProps(null)}
+          >
+            <h3 className={s.sectionTitle}>{t.library.manualCollections}</h3>
+            <IconButton
+              size="sm"
+              label={t.library.newCollection}
+              onClick={() => setEditing({ mode: "create", kind: "manual", parentId: null })}
+            >
+              <Plus />
+            </IconButton>
+          </div>
+          <ul className={s.list}>
+            {editing?.mode === "create" &&
+            editing.kind === "manual" &&
+            editing.parentId === null ? (
+              <li className={s.row}>
+                <span className={s.twistySpacer} />
+                <NameInput
+                  initial={t.library.defaultCollectionName}
+                  onCancel={() => setEditing(null)}
+                  onCommit={(name) => commitCreate(name, "manual", null)}
+                />
+              </li>
+            ) : null}
+            {tree.map((n) => renderNode(n, 0))}
+          </ul>
+        </section>
+
+        <section className={s.section}>
+          <div className={s.sectionHeader}>
+            <h3 className={s.sectionTitle}>{t.library.smartCollections}</h3>
+            <IconButton
+              size="sm"
+              label={t.library.newSmartCollection}
+              disabled={!hasConditions || scope.kind === "trash"}
+              onClick={() => setEditing({ mode: "create", kind: "smart", parentId: null })}
+            >
+              <Plus />
+            </IconButton>
+          </div>
+          <ul className={s.list}>
+            {editing?.mode === "create" && editing.kind === "smart" ? (
+              <li className={s.row}>
+                <span className={s.twistySpacer} />
+                <NameInput
+                  initial={t.library.defaultSmartName}
+                  onCancel={() => setEditing(null)}
+                  onCommit={(name) => commitCreate(name, "smart", null)}
+                />
+              </li>
+            ) : null}
+            {smart.map((c) => {
+              const isEditing = editing?.mode === "rename" && editing.id === c.collection_id;
+              return (
+                <li key={c.collection_id}>
+                  <div className={cx(s.row, activeId === c.collection_id && s.active)}>
+                    <span className={s.twistySpacer} />
+                    {isEditing ? (
+                      <NameInput
+                        initial={c.name}
+                        onCancel={() => setEditing(null)}
+                        onCommit={(name) => {
+                          setEditing(null);
+                          patch.mutate({ id: c.collection_id, patch: { name } }, { onError });
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className={s.rowButton}
+                        aria-current={activeId === c.collection_id ? "page" : undefined}
+                        onClick={() =>
+                          onScope(
+                            { kind: "collection", collectionId: c.collection_id },
+                            emptyFilter,
+                          )
+                        }
+                        onDoubleClick={() => setEditing({ mode: "rename", id: c.collection_id })}
+                      >
+                        <Funnel className={s.icon} />
+                        <span className={s.name}>{c.name}</span>
+                        <span className={s.count}>{formatCount(c.asset_count)}</span>
+                      </button>
+                    )}
+                    {!isEditing ? (
+                      <RowMenu>
+                        {(close) => (
+                          <>
+                            <MenuItem
+                              onClick={() => {
+                                close();
+                                setEditing({ mode: "rename", id: c.collection_id });
+                              }}
+                            >
+                              {t.common.rename}
+                            </MenuItem>
+                            {activeId === c.collection_id && hasConditions ? (
+                              <MenuItem
+                                onClick={() => {
+                                  close();
+                                  patch.mutate(
+                                    {
+                                      id: c.collection_id,
+                                      patch: { filter: { ...(c.filter ?? {}), ...conditions } },
+                                    },
+                                    { onSuccess: () => onScope(scope, emptyFilter), onError },
+                                  );
+                                }}
+                              >
+                                {t.library.updateSmartFilter}
+                              </MenuItem>
+                            ) : null}
+                            <div className={u.menuSeparator} />
+                            <MenuItem
+                              danger
+                              onClick={() => {
+                                close();
+                                setConfirmDelete(c);
+                              }}
+                            >
+                              {t.library.deleteCollection}
+                            </MenuItem>
+                          </>
+                        )}
+                      </RowMenu>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      </div>
+
+      <button
+        type="button"
+        className={cx(s.row, s.rowButton, s.trash, scope.kind === "trash" && s.active)}
+        onClick={() => onScope({ kind: "trash" }, emptyFilter)}
+      >
+        <Trash2 className={s.icon} />
+        <span className={s.name}>{t.library.trash}</span>
+        <span className={s.count}>{st ? formatCount(st.trashed) : ""}</span>
+      </button>
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title={t.library.deleteCollection}
+        message={
+          confirmDelete
+            ? t.library.deleteCollectionConfirm(
+                confirmDelete.name,
+                descendants(list, confirmDelete.collection_id).size,
+              )
+            : ""
+        }
+        confirmLabel={t.common.delete}
+        danger
+        busy={remove.isPending}
+        onClose={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          const c = confirmDelete;
+          setConfirmDelete(null);
+          if (!c) return;
+          remove.mutate(c.collection_id, {
+            onSuccess: () => {
+              const gone = descendants(list, c.collection_id);
+              gone.add(c.collection_id);
+              if (activeId && gone.has(activeId)) onScope({ kind: "all" }, emptyFilter);
+            },
+            onError,
+          });
+        }}
+      />
+    </aside>
+  );
+}

@@ -1,0 +1,169 @@
+.sidebar {
+  width: 240px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-subtle);
+  min-height: 0;
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-5) var(--space-4) var(--space-4);
+}
+
+.section + .section {
+  margin-top: var(--space-6);
+}
+
+.sectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.sectionTitle {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-regular);
+  color: var(--text-tertiary);
+  line-height: var(--line-height-sm);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 30px;
+  padding: 0 var(--space-2) 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  width: 100%;
+  color: var(--text-primary);
+}
+
+.row:hover {
+  background: var(--bg-hover);
+}
+
+.active,
+.active:hover {
+  background: var(--bg-selected);
+}
+
+.dropTarget {
+  outline: 1px dashed var(--accent-default);
+  background: var(--accent-subtle);
+}
+
+.rowButton {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  text-align: left;
+  font-size: var(--font-size-md);
+}
+
+/* 快捷筛选与回收站的按钮本身就是行（.row.rowButton）：保持行高，不随 .rowButton 的 100% 塌成内容高度 */
+.row.rowButton {
+  height: 30px;
+}
+
+.icon {
+  width: 15px;
+  height: 15px;
+  color: var(--text-secondary);
+  flex: none;
+}
+
+.dotSlot {
+  width: 15px;
+  display: inline-flex;
+  justify-content: center;
+  flex: none;
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.twisty {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-tertiary);
+  flex: none;
+}
+
+.twisty svg {
+  width: 12px;
+  height: 12px;
+}
+
+.twistySpacer {
+  width: 14px;
+  flex: none;
+}
+
+.rowMenuButton {
+  opacity: 0;
+}
+
+.row:hover .rowMenuButton,
+.row:focus-within .rowMenuButton,
+.rowMenuOpen {
+  opacity: 1;
+}
+
+.nameInput {
+  flex: 1;
+  height: 24px;
+  font-size: var(--font-size-md);
+}
+
+.danger {
+  color: var(--issue-default);
+}
+
+.trash {
+  flex: none;
+  margin: var(--space-2) var(--space-4) var(--space-4);
+  width: auto;
+  border-top: 1px solid var(--border-default);
+  border-radius: 0;
+  height: 40px;
+  padding-top: var(--space-2);
+}

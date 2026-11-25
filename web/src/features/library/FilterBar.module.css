@@ -1,0 +1,200 @@
+.bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  min-height: 48px;
+  padding: var(--space-4) var(--space-6);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.filters {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  margin-left: auto;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-raised);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.chip:hover {
+  background: var(--bg-hover);
+}
+
+.chipActive {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.chipLabel {
+  color: var(--text-tertiary);
+}
+
+.chipValue {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chipChevron {
+  width: 12px;
+  height: 12px;
+  color: var(--text-tertiary);
+}
+
+.textChip {
+  padding-right: 2px;
+}
+
+.chipRemove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  color: var(--text-tertiary);
+}
+
+.chipRemove:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.chipRemove svg {
+  width: 12px;
+  height: 12px;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+}
+
+.option,
+.optionButton {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: 30px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-md);
+  text-align: left;
+  cursor: pointer;
+}
+
+.option:hover,
+.optionButton:hover {
+  background: var(--bg-hover);
+}
+
+.checkSlot {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  flex: none;
+}
+
+.checkSlot svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.separator {
+  height: 1px;
+  margin: var(--space-2) 0;
+  background: var(--border-default);
+}
+
+.field {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.reset {
+  align-self: flex-end;
+}
+
+.count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sortButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.sortButton:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sortButton svg {
+  width: 14px;
+  height: 14px;
+}
+
+.slider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--text-tertiary);
+}
+
+.slider svg {
+  width: 14px;
+  height: 14px;
+}
+
+.slider input {
+  width: 72px;
+  accent-color: var(--text-primary);
+}
