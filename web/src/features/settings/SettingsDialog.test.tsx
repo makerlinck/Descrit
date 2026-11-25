@@ -5,9 +5,12 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
+import type { ModelList, ModelProblem } from "../../api/types";
 import { t } from "../../i18n/zh";
 import { getAdvanceAfterConfirm } from "../../lib/reviewPrefs";
+import { server } from "../../mocks/node";
 import { ui } from "../../shell/uiStore";
 import { recordRequests, renderApp } from "../../test/renderApp";
 
@@ -79,6 +82,44 @@ describe("设置 · M2a 分区", () => {
     );
     rec.stop();
     expect(within(dialog).getByText(db.modelsDir)).toBeInTheDocument();
+  });
+
+  it("模型：每种问题都有文案；file_rejected（链接到目录外或不是普通文件）显示在状态列", async () => {
+    // 契约中的全部 ModelProblem 都有非空文案（新增取值时这里与 zh.ts 的 satisfies 一起提醒）
+    const problems: ModelProblem[] = [
+      "runtime_missing",
+      "runtime_incompatible",
+      "files_missing",
+      "file_rejected",
+      "manifest_invalid",
+      "tags_invalid",
+      "checksum_mismatch",
+      "load_failed",
+    ];
+    for (const p of problems) expect(t.modelProblem[p]).toBeTruthy();
+    const { db } = renderApp("/library");
+    server.use(
+      http.get("*/api/models", () => {
+        const list = db.modelList();
+        return HttpResponse.json<ModelList>({
+          ...list,
+          items: list.items.map((m) =>
+            m.model_id.includes("eva02") ? { ...m, problem: "file_rejected" } : m,
+          ),
+        });
+      }),
+    );
+    act(() => ui.openSettings("models"));
+    const dialog = await screen.findByRole("dialog", { name: t.settings.sections.models });
+    const eva = await waitFor(() => {
+      const row = within(dialog)
+        .getAllByRole("row")
+        .find((r) => r.textContent?.includes("eva02"));
+      expect(row).toBeDefined();
+      return row as HTMLElement;
+    });
+    expect(eva).toHaveTextContent(t.modelProblem.file_rejected);
+    expect(within(eva).getByRole("button", { name: t.settings.test })).toBeDisabled();
   });
 
   it("自动填充来源：tags、rating 两行，选项为支持该类型的提供方加「无」，修改后 PATCH", async () => {

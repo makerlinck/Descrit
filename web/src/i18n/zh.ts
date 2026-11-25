@@ -101,6 +101,7 @@ export const zh = {
     runtime_missing: "找不到推理运行库",
     runtime_incompatible: "运行库版本不兼容",
     files_missing: "缺少模型文件",
+    file_rejected: "模型文件不可用（链接到目录外或不是普通文件）",
     manifest_invalid: "manifest 无效",
     tags_invalid: "标签表无效",
     checksum_mismatch: "sha256 不符",
