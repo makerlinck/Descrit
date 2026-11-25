@@ -1,13 +1,15 @@
 //! 读侧返回的视图数据，形状与契约一致，可以直接序列化为响应体。
 
 use descrit_domain::{
-    AssetFilter, AssetId, AssetOrigin, AssetStatus, CollectionId, CollectionKind, ItemStatus,
-    JobError, JobId, JobKind, JobResult, JobStatus, MediaType, ResourceClass, ReviewState,
-    SourceId, Timestamp,
+    AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent,
+    CollectionId, CollectionKind, EntryOp, EntryResolution, ItemStatus, JobError, JobId, JobKind,
+    JobResult, JobStatus, MediaType, NlVerdict, ProposalId, ProposalStatus, Rating, RatingScores,
+    ReferenceSize, ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId,
+    TermTrait, Timestamp,
 };
 use serde::Serialize;
 
-/// 契约 `AssetSummary`。M1 尚无基准：review_state 恒为 empty，revision 与 issue_count 恒为 0。
+/// 契约 `AssetSummary`。问题队列在 M2b 实现，issue_count 恒为 0。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AssetSummary {
     pub asset_id: AssetId,
@@ -22,7 +24,14 @@ pub struct AssetSummary {
     pub imported_at: Timestamp,
     pub trashed_at: Option<Timestamp>,
     pub review_state: ReviewState,
+    pub protected: bool,
     pub revision: u64,
+    pub rating: Option<Rating>,
+    pub tag_count: u64,
+    /// 基准 tags 的前 8 个（按基准顺序）
+    pub tags_preview: Vec<String>,
+    /// status=pending 的提议数
+    pub pending_proposals: u64,
     pub issue_count: u64,
 }
 
@@ -69,6 +78,8 @@ pub struct LibraryStats {
     pub active: u64,
     pub trashed: u64,
     pub by_review_state: ByReviewState,
+    /// draft 中 protected 的数量
+    pub draft_protected: u64,
     pub with_issues: u64,
     pub with_pending_proposals: u64,
 }
@@ -146,4 +157,171 @@ pub struct JobItemView {
 pub struct JobItemPage {
     pub items: Vec<JobItemView>,
     pub next_cursor: Option<String>,
+}
+
+/// 契约 `TermBrief`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermBrief {
+    pub term_id: TermId,
+    pub name: String,
+    pub category: TermCategory,
+    pub traits: Vec<TermTrait>,
+}
+
+/// 契约 `Term`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermView {
+    pub term_id: TermId,
+    pub name: String,
+    pub category: TermCategory,
+    pub traits: Vec<TermTrait>,
+    /// 按名称升序
+    pub aliases: Vec<String>,
+    /// 直接蕴含的词条
+    pub implies: Vec<TermBrief>,
+    /// 当前基准中含有该词条的资源数（含回收站）
+    pub usage: u64,
+}
+
+/// 契约 `TermMatch`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermMatch {
+    pub term_id: TermId,
+    pub name: String,
+    pub category: TermCategory,
+    pub traits: Vec<TermTrait>,
+    pub usage: u64,
+    /// 通过别名命中时为该别名
+    pub matched_alias: Option<String>,
+}
+
+/// 契约 `TermPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermPage {
+    pub items: Vec<TermMatch>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `TermResolution` 的一项。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermResolutionItem {
+    /// 去掉首尾空白后的输入
+    pub name: String,
+    pub exact: Option<TermBrief>,
+    pub alias_of: Option<TermBrief>,
+    pub near: Vec<TermBrief>,
+}
+
+/// 契约 `Baseline`。`nl_language` 由传输层用 app 的 NL 语言检测补全。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BaselineView {
+    pub asset_id: AssetId,
+    pub revision: u64,
+    pub review_state: ReviewState,
+    pub protected: bool,
+    pub reference_size: ReferenceSize,
+    pub content: BaselineContent,
+    /// content.tags 中每个词条的信息，顺序相同
+    pub terms: Vec<TermBrief>,
+    pub nl_language: Option<NlVerdict>,
+    pub updated_at: Option<Timestamp>,
+}
+
+/// 契约 `RevisionSummary`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RevisionSummary {
+    pub revision: u64,
+    pub action: RevisionAction,
+    pub actor: String,
+    pub review_state: ReviewState,
+    pub protected: bool,
+    pub proposal_ids: Vec<ProposalId>,
+    pub tag_count: u64,
+    pub item_count: u64,
+    pub has_nl: bool,
+    pub rating: Option<Rating>,
+    pub created_at: Timestamp,
+}
+
+/// 契约 `RevisionPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RevisionPage {
+    pub items: Vec<RevisionSummary>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `RevisionDetail`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RevisionDetail {
+    pub revision: u64,
+    pub action: RevisionAction,
+    pub actor: String,
+    pub review_state: ReviewState,
+    pub protected: bool,
+    pub proposal_ids: Vec<ProposalId>,
+    pub created_at: Timestamp,
+    pub content: BaselineContent,
+    /// content.tags 中仍存在的词条的当前信息，顺序相同
+    pub terms: Vec<TermBrief>,
+}
+
+/// 契约 `TagProposalEntry`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TagEntryView {
+    pub key: String,
+    pub op: EntryOp,
+    pub tag: String,
+    /// 读取时的词表分类；不在词表中为 unknown
+    pub category: TermCategory,
+    pub confidence: f64,
+    pub resolution: EntryResolution,
+}
+
+/// 契约 `RatingProposalEntry`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RatingEntryView {
+    pub key: String,
+    pub op: EntryOp,
+    pub rating: Rating,
+    pub confidence: f64,
+    pub resolution: EntryResolution,
+}
+
+/// 契约 `Proposal`（`TagsProposal` / `RatingProposal`）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProposalView {
+    Tags {
+        proposal_id: ProposalId,
+        asset_id: AssetId,
+        provider: String,
+        provider_version: String,
+        status: ProposalStatus,
+        base_revision: u64,
+        entries: Vec<TagEntryView>,
+        created_at: Timestamp,
+    },
+    Rating {
+        proposal_id: ProposalId,
+        asset_id: AssetId,
+        provider: String,
+        provider_version: String,
+        status: ProposalStatus,
+        base_revision: u64,
+        entries: Vec<RatingEntryView>,
+        scores: RatingScores,
+        created_at: Timestamp,
+    },
+}
+
+/// 契约 `ProposalList`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProposalList {
+    pub items: Vec<ProposalView>,
+}
+
+/// 契约 `Settings`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SettingsView {
+    pub autofill: AutofillSettings,
 }

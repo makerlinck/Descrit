@@ -60,13 +60,7 @@ fn smart_count(conn: &Connection, id: CollectionId) -> QueryResult<u64> {
     let mut w = Where::default();
     w.push_status(AssetStatus::Active);
     push_collection(conn, id, &mut Vec::new(), &mut w)?;
-    let n: i64 = conn
-        .prepare_cached(&format!(
-            "SELECT COUNT(*) FROM assets a WHERE {}",
-            w.scan_sql()
-        ))?
-        .query_row(params_from_iter(w.params.iter()), |r| r.get(0))?;
-    Ok(n as u64)
+    w.count(conn)
 }
 
 /// 手动集合的 active 成员数。

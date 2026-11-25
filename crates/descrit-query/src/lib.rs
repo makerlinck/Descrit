@@ -1,5 +1,6 @@
 //! Descrit 读侧：资源库筛选、计数与各种列表。直接查 SQLite，只读，返回视图数据。
 
+mod annotation;
 mod assets;
 mod collections;
 mod cursor;
@@ -15,6 +16,10 @@ use descrit_domain::{AssetFilter, AssetSort};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
+pub use annotation::{
+    PROPOSAL_LIST_MAX, REVISION_PAGE_DEFAULT, REVISION_PAGE_MAX, TERM_PAGE_DEFAULT, TERM_PAGE_MAX,
+    TERM_SUGGEST_MAX,
+};
 pub use views::*;
 
 #[derive(Debug, thiserror::Error)]

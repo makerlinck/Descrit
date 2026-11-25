@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use descrit_domain::{
-    AssetId, ItemStatus, JobError, JobId, JobKind, JobResult, JobStatus, ResourceClass, Timestamp,
-    retryable_item_error_sql,
+    AnnotateCounts, AssetId, ItemStatus, JobError, JobId, JobKind, JobResult, JobStatus,
+    ResourceClass, Timestamp, retryable_item_error_sql,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
@@ -31,6 +31,8 @@ struct StoredProgress {
     added: u64,
     duplicates: u64,
     purged: u64,
+    annotate: AnnotateCounts,
+    imported_terms: u64,
 }
 
 const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progress_json, error, held, \
@@ -49,11 +51,7 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             .transpose()
             .map_err(data_err)
     };
-    let kind = match text(1)?.as_str() {
-        "import" => JobKind::Import,
-        "trash_purge" => JobKind::TrashPurge,
-        other => return Err(data_err(format!("job kind {other}"))),
-    };
+    let kind = JobKind::parse(&text(1)?).ok_or_else(|| data_err("job kind"))?;
     let status = JobStatus::parse(&text(3)?).ok_or_else(|| data_err("job status"))?;
     let p: StoredProgress = serde_json::from_str(&text(5)?).map_err(data_err)?;
     let error: Option<String> = row.get(6)?;
@@ -64,6 +62,14 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             failed: p.failed,
         },
         JobKind::TrashPurge => JobResult::TrashPurge { purged: p.purged },
+        JobKind::Annotate => JobResult::Annotate {
+            auto_filled: p.annotate.auto_filled,
+            proposed: p.annotate.proposed,
+            unchanged: p.annotate.unchanged,
+            failed: p.failed,
+            new_terms: p.annotate.new_terms,
+            imported_terms: p.imported_terms,
+        },
     });
     Ok(JobRow {
         view: JobView {
@@ -111,8 +117,8 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
         "SELECT error FROM job_items WHERE job_id = ?1 AND status = 'failed' ORDER BY seq LIMIT 1",
     )?;
     let mut has_retryable = conn.prepare_cached(&format!(
-        "SELECT EXISTS (SELECT 1 FROM job_items WHERE job_id = ?1 AND status = 'failed' AND (error IS NULL OR {}))",
-        retryable_item_error_sql("error")
+        "SELECT EXISTS (SELECT 1 FROM job_items WHERE job_id = ?1 AND status = 'failed' AND {})",
+        retryable_item_error_sql("(SELECT kind FROM jobs WHERE job_id = ?1)", "error")
     ))?;
     rows.into_iter()
         .map(|JobRow { mut view, held }| {
@@ -264,14 +270,15 @@ impl Queries {
         let limit = check_limit(limit, ITEM_PAGE_DEFAULT, ITEM_PAGE_MAX)?;
         let after: Option<i64> = cursor_str.map(cursor::decode).transpose()?;
         self.with(|conn| {
-            let exists = conn
-                .prepare_cached("SELECT 1 FROM jobs WHERE job_id = ?1")?
-                .query_row([id.to_string()], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !exists {
+            let kind: Option<String> = conn
+                .prepare_cached("SELECT kind FROM jobs WHERE job_id = ?1")?
+                .query_row([id.to_string()], |r| r.get(0))
+                .optional()?;
+            let Some(kind) = kind else {
                 return Ok(None);
-            }
+            };
+            // 标注任务的任务项就是资源（item_key 为 asset_id），失败的项同样给出被标注的资源
+            let annotate = JobKind::parse(&kind) == Some(JobKind::Annotate);
             let mut params = vec![Value::from(id.to_string())];
             let mut sql = format!(
                 "SELECT seq, item_key, label, status, error, asset_id FROM job_items WHERE job_id = ? AND {}",
@@ -297,7 +304,11 @@ impl Queries {
                         label: r.get(2)?,
                         status: ItemStatus::parse(&status).ok_or_else(|| data_err("item status"))?,
                         error: error.map(|e| serde_json::from_str(&e)).transpose().map_err(data_err)?,
-                        asset_id: asset.map(|a| AssetId::parse(&a)).transpose().map_err(data_err)?,
+                        asset_id: match asset {
+                            Some(a) => Some(AssetId::parse(&a).map_err(data_err)?),
+                            None if annotate => AssetId::parse(&r.get::<_, String>(1)?).ok(),
+                            None => None,
+                        },
                     },
                 ));
             }

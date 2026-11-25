@@ -24,6 +24,18 @@ fn fixture() -> Fixture {
     }
 }
 
+/// 写入资源及其初始基准（revision 0、empty），与导入一致。
+fn insert(tx: &mut dyn descrit_app::Tx, a: &Asset) {
+    tx.insert_asset(a).unwrap();
+    let body = descrit_app::empty_document_json(ReferenceSize {
+        width: a.width,
+        height: a.height,
+    });
+    let hash = descrit_app::sha256_hex(body.as_bytes());
+    tx.insert_blob(&hash, &body).unwrap();
+    tx.insert_baseline(&a.id, &hash).unwrap();
+}
+
 fn t(s: i64) -> Timestamp {
     Timestamp::from_unix_millis(1_795_581_060_000 + s * 1000)
 }
@@ -63,7 +75,7 @@ fn seed(f: &Fixture) -> Vec<Asset> {
         .collect();
     let mut tx = f.store.begin().unwrap();
     for (i, a) in assets.iter().enumerate() {
-        tx.insert_asset(a).unwrap();
+        insert(tx.as_mut(), a);
         tx.insert_source(&Source {
             id: SourceId(ulid::Ulid(i as u128 + 1)),
             asset_id: a.id.clone(),
@@ -325,7 +337,7 @@ fn text_filter_folds_unicode_case() {
     let mut tx = f.store.begin().unwrap();
     for (n, title, name) in items {
         let a = asset(n, title, 0, 100, 10, 10, MediaType::Png);
-        tx.insert_asset(&a).unwrap();
+        insert(tx.as_mut(), &a);
         tx.insert_source(&Source {
             id: SourceId(ulid::Ulid(u128::from(n))),
             asset_id: a.id.clone(),
@@ -718,4 +730,77 @@ fn sorted_pages_use_indexes() {
             "{expr} {dir}: {plan:?}"
         );
     }
+}
+
+/// 自动补全：前缀组在前、包含组在后；组内按 usage 降序、name 升序；通过别名命中时带 matched_alias；
+/// 同一词条只出现一次；查询中的 `_` 按字面匹配。
+#[test]
+fn autocomplete_orders_prefix_usage_and_aliases() {
+    let f = fixture();
+    let mut tx = f.store.begin().unwrap();
+    let id = |tx: &mut Box<dyn descrit_app::Tx + '_>, name: &str| {
+        tx.insert_term(name, TermCategory::General, &[]).unwrap()
+    };
+    let hair_a = id(&mut tx, "hair_a");
+    let hair_b = id(&mut tx, "hair_b");
+    let long = id(&mut tx, "long_hair");
+    let fur = id(&mut tx, "fur");
+    let both = id(&mut tx, "hair_both");
+    tx.insert_alias("hairy", fur).unwrap();
+    tx.insert_alias("hair both", both).unwrap();
+    tx.insert_alias("x_hair_y", hair_a).unwrap();
+    tx.insert_blob("h", "{}").unwrap();
+    // usage：hair_b 3、long_hair 4、hair_a 1、fur 1、hair_both 0
+    let usage = [(hair_b, 3), (long, 4), (hair_a, 1), (fur, 1)];
+    let mut n = 0u8;
+    for (term, count) in usage {
+        for _ in 0..count {
+            n += 1;
+            let a = asset(n, "t", 0, 1, 10, 10, MediaType::Png);
+            insert(tx.as_mut(), &a);
+            tx.write_baseline(&descrit_app::BaselineWrite {
+                asset_id: a.id.clone(),
+                revision: 1,
+                review_state: ReviewState::Verified,
+                protected: false,
+                content_hash: "h".into(),
+                content: BaselineContent::default(),
+                term_ids: vec![term],
+                item_terms: vec![],
+                updated_at: t(1),
+            })
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let page = f.q.terms(Some("Hair"), &[], None, None).unwrap();
+    let got: Vec<(&str, Option<&str>, u64)> = page
+        .items
+        .iter()
+        .map(|m| (m.name.as_str(), m.matched_alias.as_deref(), m.usage))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("hair_b", None, 3),
+            ("fur", Some("hairy"), 1),
+            ("hair_a", None, 1),
+            ("hair_both", None, 0),
+            ("long_hair", None, 4),
+        ]
+    );
+    // `_` 不是通配符：「r_a」只命中 hair_a（以及以 _ 为字面字符的别名）
+    let page = f.q.terms(Some("r_a"), &[], None, None).unwrap();
+    let names: Vec<&str> = page.items.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, vec!["hair_a"]);
+    let page = f.q.terms(Some("rxa"), &[], None, None).unwrap();
+    assert!(page.items.is_empty());
+    // 分类筛选与上限
+    let page =
+        f.q.terms(Some("hair"), &[TermCategory::Character], None, None)
+            .unwrap();
+    assert!(page.items.is_empty());
+    assert!(f.q.terms(Some("hair"), &[], Some(51), None).is_err());
+    let page = f.q.terms(Some("hair"), &[], Some(2), None).unwrap();
+    assert_eq!(page.items.len(), 2);
 }

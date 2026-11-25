@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use descrit_domain::{
-    AssetFilter, AssetId, AssetOrigin, AssetSort, AssetStatus, CollectionId, MediaType,
+    AssetFilter, AssetId, AssetOrigin, AssetSort, AssetStatus, CollectionId, MediaType, Rating,
     ReviewState, SourceId, Timestamp,
 };
 use rusqlite::types::Value;
@@ -17,7 +17,11 @@ use crate::{
     cursor, data_err,
 };
 
-const SUMMARY_COLUMNS: &str = "a.asset_id, a.mime, a.width, a.height, a.byte_size, a.title, a.origin, a.status, a.imported_at, a.trashed_at";
+const SUMMARY_COLUMNS: &str = "a.asset_id, a.mime, a.width, a.height, a.byte_size, a.title, a.origin, a.status, a.imported_at, a.trashed_at, \
+     b.review_state, b.protected, b.revision, b.rating, b.tag_count, b.pending_proposals, b.tags_preview";
+
+/// 资源与基准（每个资源都有一行基准，按整数键连接）。
+const SUMMARY_FROM: &str = "assets a JOIN baselines b ON b.rid = a.rid";
 
 /// 排序键的 SQL 表达式与方向；表达式与 schema 中的索引一致。
 fn sort_key(sort: AssetSort) -> (&'static str, bool) {
@@ -89,6 +93,9 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AssetSummary> {
     let status: String = row.get(7)?;
     let imported: String = row.get(8)?;
     let trashed: Option<String> = row.get(9)?;
+    let state: String = row.get(10)?;
+    let rating: Option<String> = row.get(13)?;
+    let preview: String = row.get(16)?;
     Ok(AssetSummary {
         asset_id: AssetId::parse(&id).map_err(conversion)?,
         kind: "image",
@@ -103,42 +110,77 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AssetSummary> {
             .ok_or_else(|| conversion(format!("status {status}")))?,
         imported_at: parse_ts(&imported)?,
         trashed_at: trashed.as_deref().map(parse_ts).transpose()?,
-        review_state: ReviewState::Empty,
-        revision: 0,
+        review_state: ReviewState::parse(&state)
+            .ok_or_else(|| conversion(format!("review state {state}")))?,
+        protected: row.get(11)?,
+        revision: row.get::<_, i64>(12)? as u64,
+        rating: rating
+            .map(|r| Rating::parse(&r).ok_or_else(|| conversion(format!("rating {r}"))))
+            .transpose()?,
+        tag_count: row.get::<_, i64>(14)? as u64,
+        tags_preview: serde_json::from_str(&preview).map_err(conversion)?,
+        pending_proposals: row.get::<_, i64>(15)? as u64,
         issue_count: 0,
     })
 }
 
 impl Queries {
+    /// 计数：读由触发器维护的 `library_counts`（按资源状态、审核状态、protected、有待审提议分组，至多几十行），
+    /// 耗时与资源数无关。
     pub fn library_stats(&self) -> QueryResult<LibraryStats> {
         self.with(|conn| {
-            let mut st =
-                conn.prepare_cached("SELECT status, COUNT(*) FROM assets GROUP BY status")?;
-            let mut rows = st.query([])?;
-            let (mut active, mut trashed) = (0u64, 0u64);
-            while let Some(row) = rows.next()? {
-                let status: String = row.get(0)?;
-                let n = row.get::<_, i64>(1)? as u64;
-                match status.as_str() {
-                    "active" => active = n,
-                    "trashed" => trashed = n,
-                    _ => {}
-                }
-            }
-            Ok(LibraryStats {
-                active,
-                trashed,
-                // M1 尚无基准：全部 active 资源都是 empty
+            let mut stats = LibraryStats {
+                active: 0,
+                trashed: 0,
                 by_review_state: ByReviewState {
-                    empty: active,
+                    empty: 0,
                     draft: 0,
                     derived: 0,
                     sampled: 0,
                     verified: 0,
                 },
+                draft_protected: 0,
                 with_issues: 0,
                 with_pending_proposals: 0,
-            })
+            };
+            let mut st = conn.prepare_cached(
+                "SELECT status, review_state, protected, pending, n FROM library_counts WHERE n <> 0",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(row) = rows.next()? {
+                let status: String = row.get(0)?;
+                let state: String = row.get(1)?;
+                let protected: bool = row.get(2)?;
+                let pending: bool = row.get(3)?;
+                let n: i64 = row.get(4)?;
+                let n = u64::try_from(n).map_err(|_| {
+                    data_err(format!("library count {status}/{state} is negative: {n}"))
+                })?;
+                match status.as_str() {
+                    "active" => stats.active += n,
+                    "trashed" => {
+                        stats.trashed += n;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let by = &mut stats.by_review_state;
+                match ReviewState::parse(&state) {
+                    Some(ReviewState::Empty) => by.empty += n,
+                    Some(ReviewState::Draft) => by.draft += n,
+                    Some(ReviewState::Derived) => by.derived += n,
+                    Some(ReviewState::Sampled) => by.sampled += n,
+                    Some(ReviewState::Verified) => by.verified += n,
+                    None => return Err(data_err(format!("review state {state}"))),
+                }
+                if protected {
+                    stats.draft_protected += n;
+                }
+                if pending {
+                    stats.with_pending_proposals += n;
+                }
+            }
+            Ok(stats)
         })
     }
 
@@ -166,18 +208,13 @@ impl Queries {
         let (expr, desc) = sort_key(q.sort);
         self.with(|conn| {
             let filter = request_filter(conn, &q.filter)?;
-            let total: i64 = conn
-                .prepare_cached(&format!(
-                    "SELECT COUNT(*) FROM assets a WHERE {}",
-                    filter.scan_sql()
-                ))?
-                .query_row(params_from_iter(filter.params.iter()), |r| r.get(0))?;
+            let total = filter.count(conn)?;
 
             let mut sql = format!(
-                "SELECT {SUMMARY_COLUMNS} FROM assets a WHERE {}",
+                "SELECT {SUMMARY_COLUMNS} FROM {SUMMARY_FROM} WHERE {}",
                 filter.sql()
             );
-            let mut params = filter.params.clone();
+            let mut params = filter.params();
             if let Some(c) = after {
                 let (cmp, range) = if desc { ("<", "<=") } else { (">", ">=") };
                 // 前一个条件给出索引范围，后一个精确定位到上一页最后一行之后
@@ -209,7 +246,7 @@ impl Queries {
             Ok(AssetPage {
                 items,
                 next_cursor,
-                total: total as u64,
+                total,
             })
         })
     }
@@ -227,10 +264,11 @@ impl Queries {
         self.with(|conn| {
             let w = request_filter(conn, filter)?;
             let mut st = conn.prepare_cached(&format!(
-                "SELECT a.asset_id FROM assets a WHERE {}",
+                "SELECT a.asset_id FROM {} WHERE {}",
+                w.from(),
                 w.scan_sql()
             ))?;
-            let mut rows = st.query(params_from_iter(w.params.iter()))?;
+            let mut rows = st.query(params_from_iter(w.params().iter()))?;
             let mut ids = Vec::new();
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
@@ -246,7 +284,7 @@ impl Queries {
     pub fn asset(&self, id: &AssetId) -> QueryResult<Option<AssetDetail>> {
         self.with(|conn| {
             let summary = conn
-                .prepare_cached(&format!("SELECT {SUMMARY_COLUMNS} FROM assets a WHERE a.asset_id = ?1"))?
+                .prepare_cached(&format!("SELECT {SUMMARY_COLUMNS} FROM {SUMMARY_FROM} WHERE a.asset_id = ?1"))?
                 .query_row([id.as_str()], summary_from_row)
                 .optional()?;
             let Some(summary) = summary else { return Ok(None) };
