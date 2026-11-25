@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# GPU 执行提供方（CUDA / DirectML / CoreML）
+gpu = ["descrit-runtime/gpu"]
+
 [dependencies]
 descrit-api.workspace = true
 descrit-runtime.workspace = true
@@ -19,11 +23,16 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# 假的推理端口（testing::FakeModels）：契约测试不依赖 ONNX Runtime
+descrit-app = { workspace = true, features = ["testing"] }
+descrit-domain.workspace = true
+descrit-ml.workspace = true
 dunce.workspace = true
 futures-util.workspace = true
 image.workspace = true
 jsonschema.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tempfile.workspace = true

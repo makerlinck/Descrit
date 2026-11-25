@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use descrit_runtime::SchedulerConfig;
-use descrit_server::{RunningServer, Settings, start};
+use descrit_runtime::{MlSettings, SchedulerConfig};
+use descrit_server::{ModelsOverride, RunningServer, Settings, start};
 use image::{ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -163,6 +163,14 @@ pub struct Options {
     pub cpu_slots: Option<usize>,
     /// 关闭时等待任务停下的最长时间（默认同 SchedulerConfig）
     pub shutdown_timeout: Option<Duration>,
+    /// 替换推理端口（假模型，不需要 ONNX Runtime）；None 时使用真实的 descrit-ml
+    pub models: Option<Arc<dyn descrit_runtime::Models>>,
+    /// 推理设置（模型目录、运行库路径等）
+    pub ml: MlSettings,
+    pub session_idle: Duration,
+    pub session_sweep: Duration,
+    /// 同一任务两次带 ID 列表的事件的最小间隔（默认 1 秒）
+    pub batch_interval: Option<Duration>,
 }
 
 impl Default for Options {
@@ -174,6 +182,11 @@ impl Default for Options {
             progress_interval: Duration::from_millis(50),
             cpu_slots: None,
             shutdown_timeout: None,
+            models: None,
+            ml: MlSettings::default(),
+            session_idle: Duration::from_secs(720 * 60),
+            session_sweep: Duration::from_secs(60),
+            batch_interval: None,
         }
     }
 }
@@ -196,12 +209,17 @@ impl TestServer {
             allowed_hosts: vec!["descrit.test".into()],
             web_dir: opts.web_dir,
             max_upload_batch_bytes: opts.max_upload_batch_bytes,
+            session_idle: opts.session_idle,
+            session_sweep: opts.session_sweep,
+            ml: opts.ml,
+            models: opts.models.map(ModelsOverride),
         };
         let defaults = SchedulerConfig::default();
         let jobs = SchedulerConfig {
             progress_interval: opts.progress_interval,
             cpu_slots: opts.cpu_slots.unwrap_or(defaults.cpu_slots),
             shutdown_timeout: opts.shutdown_timeout.unwrap_or(defaults.shutdown_timeout),
+            batch_interval: opts.batch_interval.unwrap_or(defaults.batch_interval),
             ..defaults
         };
         let outside = dir.path().join("outside");
@@ -473,6 +491,21 @@ impl Events {
         seen
     }
 
+    /// 服务端在 `within` 内关闭了连接（期间收到的事件忽略）。
+    pub async fn closed_within(&mut self, within: Duration) -> bool {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.0.next()).await {
+                Err(_) => return false,
+                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
     /// 没有更多事件（`within` 内）。
     pub async fn assert_quiet(&mut self, within: Duration) {
         if let Some(e) = self.next(within).await {
@@ -691,4 +724,66 @@ pub fn form(files: &[(&str, Vec<u8>)]) -> reqwest::multipart::Form {
                 reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_string()),
             )
         })
+}
+
+/// 由触发器维护的计数与逐行计算的结果一致（服务停止后直接读数据库）：统计表 `library_counts`、
+/// `baselines.pending_proposals`、`terms.usage_count`；每个资源恰好一行基准；没有不被引用的 blob。
+pub fn assert_counts_consistent(data_dir: &Path) {
+    let db = rusqlite::Connection::open(data_dir.join("descrit.sqlite")).unwrap();
+    let rows = |sql: &str| -> Vec<(String, String, bool, bool, i64)> {
+        let mut st = db.prepare(sql).unwrap();
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let counted = rows(
+        "SELECT status, review_state, protected, pending, n FROM library_counts WHERE n <> 0 ORDER BY 1, 2, 3, 4",
+    );
+    let scanned = rows(
+        "SELECT a.status, b.review_state, b.protected, b.pending_proposals > 0, COUNT(*)
+         FROM assets a JOIN baselines b ON b.rid = a.rid GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+    );
+    assert_eq!(counted, scanned, "library_counts");
+    let assets: i64 = db
+        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        counted.iter().map(|r| r.4).sum::<i64>(),
+        assets,
+        "每个资源恰好一行基准"
+    );
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM baselines b WHERE pending_proposals <>
+             (SELECT COUNT(*) FROM proposals p WHERE p.asset_id = b.asset_id AND p.status = 'pending')"
+        ),
+        0,
+        "baselines.pending_proposals"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM terms t WHERE usage_count <>
+             (SELECT COUNT(*) FROM baseline_terms bt WHERE bt.term_id = t.term_id)"
+        ),
+        0,
+        "terms.usage_count"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM proposals WHERE (status = 'pending') <> (open_entries > 0)"),
+        0,
+        "proposals.open_entries"
+    );
+    // revision 0 的空文档在第一次提交时回收，清空回收站时删除被清除资源的文档：没有孤立的 blob
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM blobs WHERE hash NOT IN (SELECT content_hash FROM baselines)
+               AND hash NOT IN (SELECT content_hash FROM baseline_revisions)"
+        ),
+        0,
+        "不被引用的 blob"
+    );
 }

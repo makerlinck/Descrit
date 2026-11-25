@@ -1,14 +1,19 @@
 //! 服务器形态宿主：runtime + api，监听配置的地址。
 
+use std::fmt;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use descrit_api::{ApiConfig, ApiState};
-use descrit_runtime::{FileConfig, Runtime, SchedulerConfig, SchedulerHandle, default_data_dir};
+use descrit_runtime::{
+    DEFAULT_SESSION_IDLE_MINUTES, FileConfig, MlSettings, Runtime, RuntimeOptions,
+    SESSION_IDLE_MINUTES, SchedulerConfig, SchedulerHandle, default_data_dir,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -43,6 +48,24 @@ pub struct Cli {
     /// 前端构建产物目录（托管单页应用）
     #[arg(long)]
     pub web_dir: Option<PathBuf>,
+    /// 会话空闲多久后失效（分钟，5..=43200，默认 720）
+    #[arg(long)]
+    pub session_idle_minutes: Option<u64>,
+    /// 模型目录（默认 <data>/models）
+    #[arg(long)]
+    pub models_dir: Option<PathBuf>,
+    /// ONNX Runtime 动态库的路径（默认按 ORT_DYLIB_PATH、<data>/runtime/、可执行文件所在目录查找）
+    #[arg(long)]
+    pub onnxruntime: Option<PathBuf>,
+    /// 执行提供方，按优先顺序（可重复；默认 cpu）
+    #[arg(long = "execution-provider")]
+    pub execution_providers: Vec<String>,
+    /// ONNX Runtime 的线程数（0 表示由 ONNX Runtime 决定）
+    #[arg(long)]
+    pub intra_threads: Option<usize>,
+    /// 模型会话空闲多久后卸载（分钟，默认 10）
+    #[arg(long)]
+    pub model_idle_unload_minutes: Option<u64>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -53,7 +76,20 @@ pub enum Command {
     DevSeed {
         #[arg(long)]
         count: u64,
+        /// 同时生成词表、基准与待审提议
+        #[arg(long)]
+        baselines: bool,
     },
+}
+
+/// 测试注入点：替换推理端口（不需要 ONNX Runtime）。
+#[derive(Clone)]
+pub struct ModelsOverride(pub Arc<dyn descrit_runtime::Models>);
+
+impl fmt::Debug for ModelsOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ModelsOverride")
+    }
 }
 
 /// 合并后的设置：命令行参数 > DESCRIT_TOKEN 环境变量 > 配置文件 > 默认值。
@@ -66,6 +102,12 @@ pub struct Settings {
     pub allowed_hosts: Vec<String>,
     pub web_dir: Option<PathBuf>,
     pub max_upload_batch_bytes: u64,
+    /// 会话空闲多久后失效
+    pub session_idle: Duration,
+    /// 多久检查一次 WebSocket 连接的会话是否已过期
+    pub session_sweep: Duration,
+    pub ml: MlSettings,
+    pub models: Option<ModelsOverride>,
 }
 
 impl Settings {
@@ -94,7 +136,38 @@ impl Settings {
                 "listening on a non-loopback address requires a configured token of at least {MIN_REMOTE_TOKEN_LEN} characters"
             );
         }
+        let idle = cli
+            .session_idle_minutes
+            .or(file.session_idle_minutes)
+            .unwrap_or(DEFAULT_SESSION_IDLE_MINUTES);
+        if !SESSION_IDLE_MINUTES.contains(&idle) {
+            bail!(
+                "session_idle_minutes must be in {}..={}",
+                SESSION_IDLE_MINUTES.start(),
+                SESSION_IDLE_MINUTES.end()
+            );
+        }
+        let mut ml = MlSettings::from_file(&file.ml);
+        if cli.models_dir.is_some() {
+            ml.models_dir = cli.models_dir.clone();
+        }
+        if cli.onnxruntime.is_some() {
+            ml.onnxruntime = cli.onnxruntime.clone();
+        }
+        if !cli.execution_providers.is_empty() {
+            ml.execution_providers = cli.execution_providers.clone();
+        }
+        if let Some(n) = cli.intra_threads {
+            ml.intra_threads = n;
+        }
+        if let Some(m) = cli.model_idle_unload_minutes {
+            ml.model_idle_unload = Duration::from_secs(m * 60);
+        }
         Ok(Self {
+            session_idle: Duration::from_secs(idle * 60),
+            session_sweep: descrit_api::DEFAULT_SESSION_SWEEP,
+            ml,
+            models: None,
             data_dir: cli
                 .data_dir
                 .clone()
@@ -179,10 +252,10 @@ pub async fn start(
     listener: TcpListener,
     jobs: SchedulerConfig,
 ) -> anyhow::Result<RunningServer> {
-    let (data_dir, roots) = (settings.data_dir.clone(), settings.import_roots.clone());
+    let options = runtime_options(&settings);
     // 打开数据目录并完成启动前的整理，之后才启动调度器与 HTTP 服务
     let runtime = tokio::task::spawn_blocking(move || -> anyhow::Result<Runtime> {
-        let runtime = Runtime::open(&data_dir, &roots)?;
+        let runtime = Runtime::open_with(options)?;
         let removed = runtime.prepare()?;
         if removed > 0 {
             tracing::info!(count = removed, "removed stale upload staging data");
@@ -198,6 +271,8 @@ pub async fn start(
         allowed_hosts: settings.allowed_hosts,
         web_dir: settings.web_dir,
         max_upload_batch_bytes: settings.max_upload_batch_bytes,
+        session_idle: settings.session_idle,
+        session_sweep: settings.session_sweep,
     };
     let state = ApiState::new(
         runtime.app.clone(),
@@ -222,12 +297,21 @@ pub async fn start(
     })
 }
 
-/// `dev-seed`：写入合成资源行。
-pub async fn dev_seed(settings: &Settings, count: u64) -> anyhow::Result<u64> {
-    let (data_dir, roots) = (settings.data_dir.clone(), settings.import_roots.clone());
+fn runtime_options(settings: &Settings) -> RuntimeOptions {
+    RuntimeOptions {
+        data_dir: settings.data_dir.clone(),
+        import_roots: settings.import_roots.clone(),
+        ml: settings.ml.clone(),
+        models: settings.models.as_ref().map(|m| m.0.clone()),
+    }
+}
+
+/// `dev-seed`：写入合成资源行（`baselines` 时另外生成词表、基准与提议）。
+pub async fn dev_seed(settings: &Settings, count: u64, baselines: bool) -> anyhow::Result<u64> {
+    let options = runtime_options(settings);
     let n = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-        let runtime = Runtime::open(&data_dir, &roots)?;
-        Ok(runtime.app.dev_seed(count)?)
+        let runtime = Runtime::open_with(options)?;
+        Ok(runtime.app.dev_seed(count, baselines)?)
     })
     .await??;
     Ok(n)

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use descrit_app::{App, Clock, Event, EventSink, IdGen, ImportRoot, Ports};
 use descrit_domain::Timestamp;
@@ -12,6 +12,7 @@ use descrit_store::{DB_FILE, FsCas, FsFiles, FsStaging, ImageThumbnailer, OpenEr
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
+pub use descrit_app::Models;
 pub use descrit_jobs::{SchedulerConfig, SchedulerHandle};
 
 /// 只读连接池大小。
@@ -45,6 +46,79 @@ pub enum RuntimeError {
     Database(#[from] OpenError),
     #[error("read connections: {0}")]
     Query(#[from] descrit_query::QueryError),
+    #[error("invalid setting {name}: {message}")]
+    Setting { name: &'static str, message: String },
+}
+
+/// `session_idle_minutes` 的取值范围与默认值（12 小时）。
+pub const SESSION_IDLE_MINUTES: std::ops::RangeInclusive<u64> = 5..=43_200;
+pub const DEFAULT_SESSION_IDLE_MINUTES: u64 = 720;
+/// 模型会话默认空闲多久后卸载。
+pub const DEFAULT_MODEL_IDLE_UNLOAD_MINUTES: u64 = 10;
+
+/// 配置文件的 `[ml]` 表。
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MlFileConfig {
+    pub models_dir: Option<PathBuf>,
+    pub onnxruntime: Option<PathBuf>,
+    pub execution_providers: Option<Vec<String>>,
+    pub intra_threads: Option<usize>,
+    pub model_idle_unload_minutes: Option<u64>,
+}
+
+/// 推理的设置（配置文件 `[ml]` 与命令行合并之后）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MlSettings {
+    /// 默认 `<data>/models`
+    pub models_dir: Option<PathBuf>,
+    /// ONNX Runtime 动态库；不提供时按 `ORT_DYLIB_PATH`、`<data>/runtime/`、可执行文件所在目录查找
+    pub onnxruntime: Option<PathBuf>,
+    /// 默认 ["cpu"]
+    pub execution_providers: Vec<String>,
+    /// 0 表示由 ONNX Runtime 决定
+    pub intra_threads: usize,
+    pub model_idle_unload: Duration,
+}
+
+impl Default for MlSettings {
+    fn default() -> Self {
+        Self {
+            models_dir: None,
+            onnxruntime: None,
+            execution_providers: vec!["cpu".into()],
+            intra_threads: 0,
+            model_idle_unload: Duration::from_secs(DEFAULT_MODEL_IDLE_UNLOAD_MINUTES * 60),
+        }
+    }
+}
+
+impl MlSettings {
+    pub fn from_file(file: &MlFileConfig) -> Self {
+        let d = Self::default();
+        Self {
+            models_dir: file.models_dir.clone(),
+            onnxruntime: file.onnxruntime.clone(),
+            execution_providers: file
+                .execution_providers
+                .clone()
+                .unwrap_or(d.execution_providers),
+            intra_threads: file.intra_threads.unwrap_or(0),
+            model_idle_unload: file
+                .model_idle_unload_minutes
+                .map_or(d.model_idle_unload, |m| Duration::from_secs(m * 60)),
+        }
+    }
+}
+
+/// 打开数据目录时的选项。
+#[derive(Clone)]
+pub struct RuntimeOptions {
+    pub data_dir: PathBuf,
+    pub import_roots: Vec<PathBuf>,
+    pub ml: MlSettings,
+    /// 测试注入点：替换推理端口（例如 `descrit_app::testing::FakeModels`），不需要 ONNX Runtime
+    pub models: Option<Arc<dyn Models>>,
 }
 
 /// 配置文件（TOML）。命令行参数优先于配置文件。
@@ -59,6 +133,10 @@ pub struct FileConfig {
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     pub web_dir: Option<PathBuf>,
+    /// 会话空闲过期（分钟），5..=43200，默认 720
+    pub session_idle_minutes: Option<u64>,
+    #[serde(default)]
+    pub ml: MlFileConfig,
 }
 
 impl FileConfig {
@@ -134,8 +212,20 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// 打开数据目录（不存在时创建）。数据库 schema 版本不一致时返回错误，不做迁移。
+    /// 打开数据目录（不存在时创建），推理使用默认设置。
     pub fn open(data_dir: &Path, import_roots: &[PathBuf]) -> Result<Self, RuntimeError> {
+        Self::open_with(RuntimeOptions {
+            data_dir: data_dir.to_path_buf(),
+            import_roots: import_roots.to_vec(),
+            ml: MlSettings::default(),
+            models: None,
+        })
+    }
+
+    /// 打开数据目录（不存在时创建）。数据库 schema 版本不一致时返回错误，不做迁移。
+    pub fn open_with(options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        let data_dir = options.data_dir.as_path();
+        let import_roots = options.import_roots.as_slice();
         let dir_err = |source| RuntimeError::DataDir {
             path: data_dir.to_path_buf(),
             source,
@@ -169,13 +259,20 @@ impl Runtime {
             .map_err(fs_err(data_dir.join("cache/thumbs")))?;
         let staging = FsStaging::new(data_dir.join("tmp/uploads"))
             .map_err(fs_err(data_dir.join("tmp/uploads")))?;
+        let thumbs = Arc::new(thumbs);
+        let models: Arc<dyn Models> = match options.models {
+            Some(models) => models,
+            None => open_models(&options.ml, &data_dir)?,
+        };
 
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let signal = JobSignal::new();
         let ports = Ports {
             store: Arc::new(store),
             cas: Arc::new(cas),
-            thumbs: Arc::new(thumbs),
+            thumbs: thumbs.clone(),
+            decoder: thumbs,
+            models,
             files: Arc::new(FsFiles),
             staging: Arc::new(staging),
             clock: Arc::new(SystemClock),
@@ -208,6 +305,33 @@ impl Runtime {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+/// 推理端口：模型目录默认为 `<data>/models`（不存在时创建）。
+fn open_models(ml: &MlSettings, data_dir: &Path) -> Result<Arc<dyn Models>, RuntimeError> {
+    let models_dir = ml
+        .models_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join("models"));
+    std::fs::create_dir_all(&models_dir).map_err(|source| RuntimeError::DataDir {
+        path: models_dir.clone(),
+        source,
+    })?;
+    let models_dir =
+        descrit_store::canonicalize(&models_dir).map_err(|source| RuntimeError::DataDir {
+            path: models_dir.clone(),
+            source,
+        })?;
+    Ok(Arc::new(descrit_ml::OrtModels::open(
+        descrit_ml::MlConfig {
+            models_dir,
+            data_dir: data_dir.to_path_buf(),
+            onnxruntime: ml.onnxruntime.clone(),
+            execution_providers: ml.execution_providers.clone(),
+            intra_threads: ml.intra_threads,
+            model_idle_unload: ml.model_idle_unload,
+        },
+    )))
 }
 
 #[cfg(test)]

@@ -889,8 +889,8 @@ async fn websocket_events() {
     };
     let mut seen = events.collect_until(|seen| seen.iter().any(is_done)).await;
     let elapsed = started.elapsed();
-    // 结束后的汇总事件
-    while let Some(e) = events.next(Duration::from_millis(300)).await {
+    // 结束后的汇总事件（M2a：任务中带 ID 列表的事件同一任务至多每秒一条，汇总可能在上一批之后 1 秒才推送）
+    while let Some(e) = events.next(Duration::from_millis(1500)).await {
         seen.push(e);
     }
 

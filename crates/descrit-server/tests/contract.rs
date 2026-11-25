@@ -1338,7 +1338,11 @@ async fn every_protected_operation_requires_auth() {
                 .replace("{asset_id}", MISSING_ASSET)
                 .replace("{collection_id}", MISSING_ULID)
                 .replace("{session_id}", MISSING_ULID)
-                .replace("{job_id}", MISSING_ULID);
+                .replace("{job_id}", MISSING_ULID)
+                .replace("{proposal_id}", MISSING_ULID)
+                .replace("{term_id}", "1")
+                .replace("{model_id}", "wd-test")
+                .replace("{revision}", "1");
             let mut rb = s.client.request(method.clone(), s.url(&path));
             if matches!(method, Method::POST | Method::PATCH) {
                 rb = rb.json(&json!({}));
@@ -1349,6 +1353,6 @@ async fn every_protected_operation_requires_auth() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 29, "受保护的接口数");
+    assert_eq!(checked, 48, "受保护的接口数");
     server.stop().await;
 }

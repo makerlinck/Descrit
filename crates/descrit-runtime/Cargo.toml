@@ -8,10 +8,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# GPU 执行提供方（CUDA / DirectML / CoreML），转发给 descrit-ml
+gpu = ["descrit-ml/gpu"]
+
 [dependencies]
 descrit-app.workspace = true
 descrit-domain.workspace = true
 descrit-jobs.workspace = true
+descrit-ml.workspace = true
 descrit-query.workspace = true
 descrit-store.workspace = true
 serde.workspace = true
