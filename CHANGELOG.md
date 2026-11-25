@@ -8,6 +8,7 @@ Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[wo
 
 ### 新增
 
+- 许可：Apache-2.0（`LICENSE`，沿用远程仓库初始提交）。
 - 品牌标志：采用「编译矩阵」方案（`design/brand/`）。
 - 第一版视觉稿与 Logo 候选已归档（`design/archive/`），不约束后续设计。
 - 设计稿底稿（`docs/`）：定位与不变量、领域模型、权威模型与审核、编译器、派生与版本控制、架构与技术栈、插件、界面与工作流、路线与 tagger-hub 数据导入。
