@@ -31,6 +31,7 @@
 | | `descrit-llm` | LLM HTTP 客户端（实现文本端口、视觉端口） | app、domain |
 | | `descrit-plugins` | QuickJS 宿主：把插件包装成导入、标注、规则、导出端口 | app、domain |
 | | `descrit-jobs` | 持久任务队列与调度器（实现任务端口，执行时调用用例） | app、domain |
+| | `descrit-export` | 导出端口 `ExportSink` 的两种实现：写服务器目录（先写临时名再重命名）与 zip 流（M3） | app、domain |
 | 传输 | `descrit-api` | axum：HTTP / WebSocket 路由、鉴权、请求与响应结构 | app、query |
 | 组合根 | `descrit-runtime` | 读取配置，创建适配器，装配用例；被两个宿主共用 | 以上全部 |
 | 宿主 | `descrit-server` | 二进制：runtime + api，监听配置的地址 | runtime、api |
@@ -39,7 +40,7 @@
 ```text
 descrit-server / descrit-desktop
         │
-        ├──▶ descrit-runtime ──▶ store · ml · llm · plugins · jobs ──┐
+        ├──▶ descrit-runtime ──▶ store · ml · llm · plugins · jobs · export ──┐
         │                                                         ▼
         └──▶ descrit-api ──────────────────────▶ descrit-app ──▶ descrit-domain
                     └──────────▶ descrit-query ────────────────────┘
@@ -65,7 +66,7 @@ descrit-server / descrit-desktop
 | --- | --- |
 | 存储 | 资源、基准（含 `BaselineCommitter`）、提议（`ProposalSink`）、词表与实体、集合与快照、数据集与构建、产物缓存、事务句柄 |
 | 内容 | `Cas`（读写原始字节）、`Thumbnailer` |
-| 外部能力 | `Annotator`、`Importer`、`Exporter`、`RuleEngine`、`LlmText`、`Embedder` |
+| 外部能力 | `Annotator`、`Importer`、`ExportSink`（导出布局是 domain 的纯函数，端口只负责把文件写到目录或 zip 流）、`RuleEngine`、`LlmText`、`Embedder` |
 | 运行 | `JobQueue`、`EventBus`（推送前端）、`Clock`、`IdGen` |
 
 ### 2.4 测试分层
@@ -106,15 +107,15 @@ descrit-server / descrit-desktop
   descrit.sqlite (+ -wal, -shm)
   cas/ab/cd/<sha256>              原始字节，只读
   cache/thumbs/<sha256>_<size>.jpg
-  exports/<export_id>/
+  exports/                        默认的导出根目录（另可在服务器配置 export_roots 中列出）
   models/<model_id>/model.onnx, selected_tags.csv[, manifest.json]
   runtime/                        ONNX Runtime 动态库（用户放置，见 §6）
   plugins/<plugin_id>@<version>/manifest.json, main.js
 ```
 
 - **导入**：v1 统一复制进 CAS，保证资源不可变。后续可以在同一文件系统上改用硬链接；
-- **导出**：优先使用硬链接，跨文件系统时退回复制；
-- **编译产物与基准文档**存在 `blobs` 表里，不单独落盘；
+- **导出**：图片一律**复制**，不用硬链接：编辑导出的文件不能改动 CAS（I5）。服务器目录导出只写到导出根目录之内（`<data>/exports/` 与配置的 `export_roots`），目标目录必须不存在或为空；也可以以 zip 流式下载，不在服务器上落盘；
+- **编译产物、修补与基准文档**存在 `blobs` 表里，不单独落盘；
 - **备份**：SQLite 在线备份 API + CAS 目录。CAS 只追加，适合用 rsync 做增量备份；
 - **数据交换**：只有一种格式，即基准包（JSONL 格式的基准与来源，可选附带资源文件），用于在实例之间搬运数据。1.0 前只保证同一版本之间可用。
 

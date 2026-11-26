@@ -115,7 +115,7 @@ export interface Exporter {
 }
 interface OutputDir {
   writeText(path: string, text: string): Promise<void>;
-  /** 核心负责链接或复制资源文件，字节不经过 JS */
+  /** 核心负责复制资源文件（不用硬链接，I5），字节不经过 JS */
   placeAsset(path: string, assetId: string): Promise<void>;
 }
 ```
@@ -152,4 +152,4 @@ v1 不允许插件注入界面组件。插件的配置界面由核心根据 `con
 | --- | --- |
 | Importer | 本地目录（支持递归和 sidecar 文本文件）、URL 列表 |
 | Annotator | WD14（原生 ort）、通用 OpenAI 兼容 VLM（可配置 prompt） |
-| Exporter | 文件夹（图片 + 同名 `.txt`）、JSONL、MOSS JSON（移植自 tagger-hub `moss_export.py`，默认排除 censor） |
+| Exporter | 文件夹（图片 + 同名 caption 文件，形式随产物格式）、JSONL（M3）。MOSS JSON 是输出格式（`json_shape: moss.v1`，M4），由文件夹导出器写成同名 `.json`，不是单独的导出器 |

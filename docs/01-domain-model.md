@@ -13,9 +13,9 @@ Asset ──1:1── Baseline ──1:N── BaselineRevision ──N:1── 
   └──N:M── Derivation    父子边（见 04）
 
 Collection ──N:M── Asset
-Dataset ──N:1── Collection（成员来源）
+Dataset ──N:M── Asset（dataset_members：数据集自己保存的成员，与集合无关）
 Dataset ──1:N── Target ──N:1── Profile ──1:N── ProfileVersion
-Dataset ──1:N── Build ──1:1── Snapshot ── (asset_id, revision)*
+Dataset ──1:N── Build ──1:1── Snapshot ── (asset_id, revision, content_hash, review_state)*
 CompileRun = Build × Target ──1:N── Output
 Target ──1:N── Patch（按 asset × target）
 ```
@@ -87,7 +87,7 @@ CREATE TABLE assets (
   width        INTEGER NOT NULL,            -- EXIF 方向校正后
   height       INTEGER NOT NULL,
   origin       TEXT NOT NULL CHECK (origin IN ('imported','derived')),
-  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','trashed','purged')),
+  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','trashed')),
   title        TEXT NOT NULL DEFAULT '',
   imported_at  TEXT NOT NULL,
   trashed_at   TEXT
@@ -289,10 +289,11 @@ CREATE TABLE baseline_revisions (
   PRIMARY KEY (asset_id, revision)
 );
 
-CREATE TABLE blobs (                        -- 内容寻址：基准文档、编译产物
+CREATE TABLE blobs (                        -- 内容寻址：基准文档、编译产物与修补的文本
   hash  TEXT PRIMARY KEY,                   -- sha256(规范化 JSON 或文本)
   body  TEXT NOT NULL
 );
+-- 回收：不再被 baselines、baseline_revisions、snapshot_entries、output_cache、outputs、patches 引用的 blob 删除
 
 CREATE VIRTUAL TABLE baseline_fts USING fts5(
   asset_id UNINDEXED, nl, items_text,
@@ -342,7 +343,9 @@ CREATE TABLE measurements (
 
 提议按**条目**处理（例如单个词条的加入或删除），每个条目的结果为 open / accepted / rejected / applied，规则见 02 §4。提议状态由条目推出：还有未处理的条目为 `pending`；全部处理完、至少接受一条为 `accepted`，否则为 `rejected`。`applied` 表示被自动填入了草稿；`superseded` 表示同一提供方、同一类型的新结果替代了它，或基准被回退、清空。
 
-### 3.5 集合与快照
+### 3.5 集合、数据集成员与快照
+
+集合是管理资源的工具。数据集（03 §1.1）自己保存成员：新建时从一个集合、当前筛选或当前选择取得资源 ID（复制一次），之后直接加入或移除，来源集合之后被修改或删除都不影响数据集。快照属于数据集的构建，冻结当时成员中 active 资源的基准修订。
 
 ```sql
 CREATE TABLE collections (
@@ -360,16 +363,26 @@ CREATE TABLE collection_members (
   PRIMARY KEY (collection_id, asset_id)
 );
 
+CREATE TABLE dataset_members (
+  dataset_id  TEXT NOT NULL REFERENCES datasets(dataset_id),
+  asset_id    TEXT NOT NULL REFERENCES assets(asset_id),  -- 资源被清除时删除成员行（与集合成员相同）
+  added_at    TEXT NOT NULL,
+  PRIMARY KEY (dataset_id, asset_id)
+);
+
 CREATE TABLE snapshots (
   snapshot_id    TEXT PRIMARY KEY,
-  collection_id  TEXT REFERENCES collections(collection_id),
-  query_json     TEXT,                      -- 冻结时的筛选条件，仅作记录
+  dataset_id     TEXT NOT NULL REFERENCES datasets(dataset_id),
+  member_count   INTEGER NOT NULL,
   created_at     TEXT NOT NULL
 );
 CREATE TABLE snapshot_entries (
-  snapshot_id  TEXT NOT NULL REFERENCES snapshots(snapshot_id),
-  asset_id     TEXT NOT NULL,
-  revision     INTEGER NOT NULL,            -- 冻结的基准修订
+  snapshot_id   TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+  asset_id      TEXT NOT NULL,              -- 资源被清除后条目保留，所以不加外键
+  revision      INTEGER NOT NULL,           -- 冻结的基准修订
+  content_hash  TEXT NOT NULL REFERENCES blobs(hash),  -- 该修订的文档
+  review_state  TEXT NOT NULL,              -- 冻结时的审核状态
+  purged        INTEGER NOT NULL DEFAULT 0 CHECK (purged IN (0,1)),  -- 资源已被清除（条目脱离资源）
   PRIMARY KEY (snapshot_id, asset_id)
 );
 ```
@@ -385,9 +398,10 @@ CREATE TABLE snapshot_entries (
 - NL 与条目文本全文检索（FTS5）；
 - 度量区间，例如美学分大于 0.7；
 - 是否有未处理的 issue、是否有待审提议；
-- 所属集合。
+- 所属集合、所属数据集（M3）；
+- 有无词条、NL、区域条目、分级（M3，数据集准入漏斗的跳转用）。
 
-筛选条件统一用 `query_json` 表示，既供智能集合保存，也供快照记录。
+筛选条件统一用 `query_json` 表示，供智能集合保存；从当前筛选新建数据集时，用同一种条件取得成员。
 
 ## 5. 删除
 
@@ -395,4 +409,4 @@ CREATE TABLE snapshot_entries (
 
 1. **移入回收站**：`status = 'trashed'`，基准和证据全部保留，随时可以恢复；
 2. **清空回收站**：删除 CAS 文件、缩略图和证据；
-3. 被已有快照引用的资源，在清空时只删文件，元数据行保留并标记为 `purged`。引用它的编译运行会显示"资源文件已清除"，但产物仍然可读。
+3. 被已有快照引用的资源，清空时资源行照常删除（也从数据集成员中移除）；它的快照条目标为已清除（`purged`），冻结修订的文档、编译产物与修补保留。引用它的编译运行会显示"资源文件已清除"，产物仍然可读，导出时跳过。同一个文件之后再导入得到的资源不接到旧的快照条目上（与抽检批次的成员相同）。
