@@ -2543,7 +2543,8 @@ paths:
       description: |
         修补是唯一允许人工写入任意文本的地方，按原样保存（不做词条规范化），单独计数。
         基于 run_id 这次运行中该资源的产物写入：base_fingerprint 取该产物的输入指纹，该运行中的产物改为 patched；
-        修补作用于这次运行与之后的运行，更早的运行不变。
+        写入时只改变 run_id 这次运行中的产物；之后编译的运行按指纹应用（指纹等于 base_fingerprint 时为 patched，否则修补过期）；
+        已经完成的其它运行不变。
         - run_id 不是该目标的运行：400；该运行中没有该资源的产物：404；该产物为 skipped：409 `conflict`；
         - text 至多 65 536 字节（UTF-8），可以为空串。
       requestBody:
@@ -6352,7 +6353,9 @@ components:
       type: object
       required: [target_id, target_name, run_id, against_run_id, added, removed, changed, unchanged, patch_stale]
       additionalProperties: false
-      description: 计数规则同 listOutputChanges
+      description: |
+        added、removed、changed 的规则同 listOutputChanges（比较最终文本，含修补）；unchanged 为两边都有文本且相同的资源数。
+        两边都没有文本的资源（都不在快照中或都被跳过）不计入任何一项
       properties:
         target_id: { $ref: "#/components/schemas/Ulid" }
         target_name: { type: string }
@@ -6745,12 +6748,14 @@ components:
       additionalProperties: false
       description: |
         这些数据集本身、成员、目标、构建（新建、修改、删除）、修补或导出记录变化；引用了某个 profile 的数据集在该 profile 变化时也会收到。
+        成员被移入或移出回收站、被清除时（member_count、trashed_member_count 与漏斗随之变化），也推送给这些资源所属的数据集。
         运行的进度与产物另有 builds.changed。
       properties:
         type: { type: string, const: datasets.changed }
         dataset_ids:
           type: array
-          minItems: 1
+          description: 超过 100 个时为空数组，表示整体刷新
+          minItems: 0
           maxItems: 100
           items: { $ref: "#/components/schemas/Ulid" }
     BuildsChangedEvent:
