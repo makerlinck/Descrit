@@ -1821,7 +1821,8 @@ paths:
             2. 反复去掉首尾的空白（Unicode White_Space 属性；U+FEFF 不算空白）与末尾的点，直到不再变化；
             3. 截断到 200 字节以内（不截断在 UTF-8 字符中间），截断后再做一次第 2 步；
             4. 结果为空时用 asset_id 的前 12 位；
-            5. 第一个点之前的部分不区分大小写等于 Windows 保留名（CON、PRN、AUX、NUL、COM1–COM9、LPT1–LPT9）时，在前面加 `_`；
+            5. 第一个点之前的部分去掉末尾空白后，不区分大小写等于 Windows 保留名（CON、PRN、AUX、NUL、COM0–COM9、LPT0–LPT9、
+               COM¹、COM²、COM³、LPT¹、LPT²、LPT³）时，在前面加 `_`；
             6. 加上按 mime 的扩展名 `.jpg` / `.png` / `.webp`；名称已以该扩展名结尾（不区分大小写；jpeg 另外接受 `.jpeg`）时不再添加。
             ASCII 回退名把名称中的非 ASCII 字符换成 `_`。其余（缓存头、Range）与不带参数时相同。
           schema: { type: boolean, default: false }
