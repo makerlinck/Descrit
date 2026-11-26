@@ -54,5 +54,9 @@ tokio-tungstenite = "0.30"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# 调试信息只保留行号表：回溯仍有文件与行号，target 目录小很多
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
