@@ -2545,6 +2545,8 @@ paths:
         基于 run_id 这次运行中该资源的产物写入：base_fingerprint 取该产物的输入指纹，该运行中的产物改为 patched；
         写入时只改变 run_id 这次运行中的产物；之后编译的运行按指纹应用（指纹等于 base_fingerprint 时为 patched，否则修补过期）；
         已经完成的其它运行不变。
+        - run_id 必须是该目标对该资源最近一次的运行（PatchStaleIssue.run 的定义：创建得最晚、产生了非 skipped 产物的运行），
+          否则 409 `conflict`（details.run_id 为最近一次的运行）：修补的基线总是写入时最新的产物，较早的构建只读；
         - run_id 不是该目标的运行：400；该运行中没有该资源的产物：404；该产物为 skipped：409 `conflict`；
         - text 至多 65 536 字节（UTF-8），可以为空串。
       requestBody:
@@ -2566,7 +2568,9 @@ paths:
       tags: [builds]
       operationId: deletePatch
       summary: 丢弃修补
-      description: 已经应用了它的产物不变（历史）；该资源在这个目标上的 patch_stale 问题随之自动解决。
+      description: |
+        已经应用了它的产物不变（历史）：仍为 patched、patch = applied，文本为当时的修补；修补在其中过期的产物改为 patch = none。
+        该资源在这个目标上的 patch_stale 问题随之自动解决。
       responses:
         "204": { description: 已删除 }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -2582,7 +2586,7 @@ paths:
       summary: 沿用修补（更新基线指纹）
       description: |
         base_fingerprint 改为 run_id 这次运行中该资源的输入指纹，修补不再过期，该运行中的产物改为 patched；
-        该资源在这个目标上的 patch_stale 问题随之自动解决。修补不存在：404；其余规则同 putPatch。
+        该资源在这个目标上的 patch_stale 问题随之自动解决。修补不存在：404；其余规则同 putPatch（run_id 必须是最近一次的运行）。
       requestBody:
         required: true
         content:
@@ -2658,7 +2662,8 @@ paths:
       description: |
         与 createExport 相同的布局（不含导出目录本身），逐个文件写进 zip 流（STORE，不压缩；超过 4 GiB 时使用 ZIP64），
         不在服务器上落盘，不产生导出记录；中断后需要重新下载。读不到文件（已被清除）的资源跳过。
-        查询参数缺省时取目标上的设置；exporter 与目标上的不同时，其余参数取该导出器的默认值。
+        不带任何导出参数时取目标上的设置；带 exporter 时导出参数全部由查询参数给出，未给出的取该导出器的默认值
+        （例如不给 subdir 即没有子目录，与目标上的设置无关）。只给其它参数而不给 exporter：400。
         响应带 `Content-Disposition: attachment`：文件名由「<数据集名> #<seq> <目标名>」按 getOriginal 下载文件名规则的第 1–3、5 步生成，
         再加 `.zip`。运行不是 done：409 `conflict`。
       parameters:
@@ -6748,7 +6753,9 @@ components:
       additionalProperties: false
       description: |
         这些数据集本身、成员、目标、构建（新建、修改、删除）、修补或导出记录变化；引用了某个 profile 的数据集在该 profile 变化时也会收到。
-        成员被移入或移出回收站、被清除时（member_count、trashed_member_count 与漏斗随之变化），也推送给这些资源所属的数据集。
+        成员被移入或移出回收站、被清除时（member_count、trashed_member_count 与漏斗随之变化），也推送给这些资源所属的数据集；
+        资源被清除时，快照中含有它的构建所属的数据集也会收到（Build.purged_count、产物的 purged 随之变化）。
+        客户端收到后刷新这些数据集下的全部数据，包括构建、运行与产物（构建的修改与删除只推送本事件）。
         运行的进度与产物另有 builds.changed。
       properties:
         type: { type: string, const: datasets.changed }
