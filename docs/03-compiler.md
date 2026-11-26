@@ -284,6 +284,8 @@ input_fingerprint = sha256(canonical_json({
   profile:   profile_version.config_hash,
   bindings:  规范化的参数绑定,
   run_facts: 规则中的词条名与绑定实体按当前词表解析的结果,
+  review:    审核状态在准入中的作用（excluded / unannotated / unreviewed / reviewed）,
+  asset:     tag_order = shuffle 时为 asset_id，否则为 null,
   content:   冻结修订的 content_hash,
   facts:     文档中每个名称 → 它的词条事实,
   seed:      resolved_seed,
@@ -292,7 +294,7 @@ input_fingerprint = sha256(canonical_json({
 }))
 ```
 
-**词条事实**：基准文档中只有名称。编译任务每次开始执行（首次与续跑）时读取一次词表，得到每个词条的分类、`verbatim` 特征、等价类、按等价类计算的蕴含闭包、作为哪个实体的身份词条、是哪些实体的固有属性、弃用的替代、命名基准下的输出名。每个资源的指纹只包含它用到的那部分事实：编译实际读到的词表信息变了，指纹就变；词表中与本资源无关的变化不影响缓存。
+**词条事实**：基准文档中只有名称。编译任务每次开始执行（首次与续跑）时读取一次词表，得到每个词条的分类、`verbatim` 特征、等价类、按等价类计算的蕴含闭包、作为哪个实体的身份词条、是哪些实体的固有属性、弃用的替代、命名基准下的输出名。每个资源的指纹只包含它用到的那部分事实：编译实际读到的词表信息变了，指纹就变；词表中与本资源无关的变化不影响缓存。审核状态不在基准文档中，但决定准入与警告，按它在准入中的作用进入指纹；shuffle 的排序键含 asset_id，所以只在这时 asset_id 进入指纹。
 
 ```sql
 CREATE TABLE compile_runs (
