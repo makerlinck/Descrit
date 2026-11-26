@@ -1153,7 +1153,8 @@ paths:
           开放批次成员的入批修订随之更新；
         - 重复时保留靠前的位置，条目的关联词条同样处理；
         - 被改写掉的词条仍留在词表与等价组中（usage 变为 0）；deprecate_others 为 true 时，同时把它们设为已弃用、替代为 representative，
-          这样以后的提供方输出也会落到 representative 上；组外以这些词条为替代的词条，替代改为 representative；
+          这样以后的提供方输出也会落到 representative 上；此时组外以这些词条为替代的词条，替代一并改为 representative
+          （deprecate_others 为 false 时不改动任何词条的替代）；
         - 处理时内容不合法的基准计入 progress.failed；已被清除的资源计入 skipped；
         - representative 不是组中的资源库词条：400；组中没有其它资源库词条、同一组已有进行中的统一任务，
           或 deprecate_others 为 true 而 representative 本身已弃用：409 `conflict`。
