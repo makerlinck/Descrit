@@ -36,4 +36,5 @@ rusqlite.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tempfile.workspace = true
+toml.workspace = true
 tokio-tungstenite.workspace = true
