@@ -42,13 +42,11 @@ export function AnnotateDialog({
   selection,
   count,
   onClose,
-  onStarted,
 }: {
   open: boolean;
   selection: Selection | null;
   count: number;
   onClose: () => void;
-  onStarted: () => void;
 }) {
   const formId = useId();
   const models = useModels(open);
@@ -112,8 +110,8 @@ export function AnnotateDialog({
       },
       {
         onSuccess: () => {
+          // 选择保持不变：标注之后常常还要对同一批资源继续操作（发起抽检、加入集合）
           showToast({ kind: "success", title: t.annotateDialog.started(count) });
-          onStarted();
           onClose();
         },
         onError: (e) => showToast({ kind: "error", title: annotateErrorText(e) }),

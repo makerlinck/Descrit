@@ -48,6 +48,8 @@ describe("运行标注", () => {
     const rec = recordRequests();
     await user.click(within(dialog).getByRole("button", { name: t.annotateDialog.submit }));
     await screen.findByText(t.annotateDialog.started(2));
+    // 开始标注后选择保持不变
+    expect(within(bar).getByText(t.selection.selected(2))).toBeInTheDocument();
     rec.stop();
     const req = rec.requests.find((r) => r.path === "/api/annotate");
     expect(req?.body as AnnotateRequest).toEqual({

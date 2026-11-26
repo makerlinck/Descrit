@@ -498,7 +498,6 @@ export function LibraryPage() {
         selection={annotateSel}
         count={count}
         onClose={() => setAnnotateSel(null)}
-        onStarted={() => setSelection(clearSelection())}
       />
       {batchSel ? (
         <Suspense fallback={null}>
