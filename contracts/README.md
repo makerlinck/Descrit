@@ -43,7 +43,7 @@
 | 实时事件 | `GET /api/events` 升级为 WebSocket，服务端推送 `Event`；断线重连后客户端重新拉取可见数据。带 ID 列表的事件（`assets.changed`、`baseline.changed`、`proposals.changed`）超过 1000 项时发送空数组，表示整体刷新；任务中产生的这类事件按批合并，同一任务至多每秒一条 |
 | 乐观锁 | 基准写入带 `expected_revision`（从未提交过的资源为 0）。与当前修订不一致时返回 409 `revision_conflict`，不做任何修改；客户端保留本地草稿，由用户选择重新载入或基于最新修订再次提交 |
 | 词条名 | 原样保存与比较：只去掉首尾空白，不转换空格与下划线、不改大小写（`TermName`）。「近似重复」（只差大小写或空格/下划线）由 `POST /api/terms/resolve` 报告数据，是否作为别名由界面询问用户；接口不替用户决定 |
-| 资源库词表与参考词库 | booru 标签是默认用法：模型的标签表（booru 标签）自动登记为参考词库，默认启用并预置 booru 分类映射，命名沿用 booru 的写法（下划线、verbatim）。Descrit 只是不硬绑定某一种标签体系：`/api/terms` 是资源库词表（用户建立的与基准中用到的词条）；标签集（模型标签表、图站导出、自定义列表）是参考词库（`/api/reference-vocabularies`、`/api/reference-terms`），可以同时启用多个，按用户排定的顺序决定同名时的分类。参考词库从不批量并入资源库词表：词条只在被使用（提交、自动填充）或由用户新建时进入资源库。分类以 Descrit 自己的 `TermCategory` 为准，参考词库的来源分类通过 `category_map` 映射过来 |
+| 资源库词表与参考词库 | booru 标签是默认用法：模型的标签表（booru 标签）自动登记为参考词库，默认启用并预置 booru 分类映射，命名沿用 booru 的写法（下划线、verbatim）。Descrit 只是不硬绑定某一种标签体系：`/api/terms` 是资源库词表（用户建立的与基准中用到的词条）；标签集（模型标签表、图站导出、自定义列表）是参考词库（`/api/reference-vocabularies`、`/api/reference-terms`），可以同时启用多个，按用户排定的顺序决定同名时的分类。参考词库从不批量并入资源库词表：词条只在被使用（提交、自动填充）或由用户新建时进入资源库。分类以 Descrit 自己的 `TermCategory` 为准，参考词库的来源分类通过 `category_map` 映射过来。**有效分类**：已启用参考词库中按 priority 取第一个既未映射为 exclude、也不是 unknown 的分类，没有时为 unknown；补全建议的去重、新词条的分类与 unknown 词条的补全都按这条规则 |
 | 等价关系 | 两个指同一个东西的词条（资源库或参考词条）记录为等价（`/api/equivalences`）：对称、可传递，每个参考词库在一组中至多一个成员；只是词表层面的记录，不改动基准、可以撤销。改写基准只在用户执行「统一资源库中的词条记录」时发生 |
 | 词条与参考词条的 ID | `term_id`、`reference_term_id` 为正整数；`reference_term_id` 在所属参考词库中按名称稳定（参考词库更新时，仍存在的名称保留 ID） |
 | 同步的推理 | `POST /api/models/{model_id}/test` 同步执行，首次加载模型可能需要数秒；客户端不设短于 120 秒的超时。批量推理一律走任务（`POST /api/annotate`） |
