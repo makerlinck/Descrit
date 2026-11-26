@@ -1491,7 +1491,9 @@ paths:
       description: |
         选择中满足入批条件的资源成为成员（docs/02 §5）：status=active、审核状态为 draft 或 derived、且不在其它 open 批次中；其余跳过。
         按 sample_seed 确定性抽样：成员按 sha256(sample_seed + asset_id) 排序，取前 ceil(成员数 × sample_rate) 个（至少 1 个）。
-        同步完成；成员上限 100 000，超过时 400。没有可以入批的资源：409 `conflict`。
+        ceil(n × rate) 与默认缺陷阈值按十进制计算，不受二进制浮点误差影响（如 100 × 0.07 = 7）。
+        跳过的资源只计入一类，按 inactive → in_open_batch → state 的顺序判断；不存在的 ID 计入 inactive。
+        同步完成；成员上限 100 000（按可以入批的资源数计），超过时 400。没有可以入批的资源：409 `conflict`。
       requestBody:
         required: true
         content:
@@ -1589,9 +1591,10 @@ paths:
       summary: 对批次做出决定
       description: |
         只有 ReviewBatch.decidable 为 true 时可以决定，否则 409 `conflict`（含批次不是 open）。
-        - 通过（passed）：创建 review_promote 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived 的 active 成员升为 sampled；
+        - 通过（passed）：创建 review_promote 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived、
+          不是其它 open 批次成员的 active 成员升为 sampled（任务处理到该成员时判断）；
         - 失败（failed）：未抽中的成员不变，开一个 batch_failed 问题。
-        决定之后成员不再占用「同一时间只能在一个 open 批次中」的名额。
+        决定之后成员不再占用「同一时间只能在一个 open 批次中」的名额。决定时冻结 verdicts、excluded 与 pass_rate，之后不再变化。
       responses:
         "200":
           description: OK
@@ -1628,7 +1631,7 @@ paths:
       operationId: revokeReviewBatch
       summary: 撤销已通过的批次
       description: |
-        批次不是 passed：409 `conflict`（升级任务仍在进行时同样 409）。
+        批次不是 passed：409 `conflict`（升级任务排队或执行中时同样 409）。
         创建 review_revoke 任务：当前仍因本批次处于 sampled 的成员回到 draft，protected 恢复为入批时的值；
         action 为 `batch_revoke`。本批次的 batch_defects 问题随之自动解决。
       responses:
@@ -3929,16 +3932,17 @@ components:
           required: [pending, pass, fixed]
           additionalProperties: false
           properties:
-            pending: { type: integer, minimum: 0 }
+            pending: { type: integer, minimum: 0, description: 含 excluded；pending + pass + fixed = sampled_count }
             pass: { type: integer, minimum: 0 }
             fixed: { type: integer, minimum: 0 }
+          description: 决定后冻结
         excluded:
           type: integer
           minimum: 0
-          description: 抽中、尚无结论、且已不是 active 的成员（移入回收站等），不计入合格率的分母
+          description: 抽中、尚无结论、且已不是 active 的成员（移入回收站等），不计入合格率的分母；决定后冻结
         pass_rate:
           type: [number, "null"]
-          description: pass / (抽中数 − excluded)；还没有任何结论时为 null
+          description: pass / (抽中数 − excluded)；还没有任何结论时为 null；决定后冻结
         decidable:
           type: boolean
           description: |
@@ -3954,8 +3958,8 @@ components:
           additionalProperties: false
           description: 未抽中成员的升级情况（批次通过后由 review_promote 任务处理）
           properties:
-            promoted: { type: integer, minimum: 0, description: 升为 sampled 的成员数 }
-            skipped: { type: integer, minimum: 0, description: 入批后被修改、状态变化或不再 active，而没有升级的成员数 }
+            promoted: { type: integer, minimum: 0, description: 升级任务升为 sampled 的成员数（含之后被撤销的；当前数量见 still_sampled） }
+            skipped: { type: integer, minimum: 0, description: 入批后被修改、状态变化、不再 active 或已在其它 open 批次中，而没有升级的成员数 }
             revoked: { type: integer, minimum: 0, description: 撤销时回到 draft 的成员数 }
             still_sampled: { type: integer, minimum: 0, description: 当前仍因本批次处于 sampled 的成员数 }
         defects: { type: integer, minimum: 0, description: 事后缺陷数：升级后的成员被人工修改内容的次数（每个资源至多计一次） }
@@ -4048,7 +4052,7 @@ components:
             - { $ref: "#/components/schemas/BatchVerdict" }
             - { type: "null" }
         verdict_revision:
-          description: 记录结论的那次提交产生的修订
+          description: 记录结论的那次提交产生的修订；提交没有产生新修订时为当时的修订
           oneOf:
             - { type: integer, minimum: 1 }
             - { type: "null" }
@@ -4073,7 +4077,7 @@ components:
       properties:
         kind: { type: string, enum: [review_promote, review_revoke] }
         changed: { type: integer, minimum: 0, description: 升为 sampled（review_promote）或回到 draft（review_revoke）的成员数 }
-        skipped: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0, description: 处理时不满足条件而跳过的成员数；任务被取消时没有处理的项不计入 }
     AssetBatchFilter:
       type: object
       required: [batch_id]
@@ -4401,7 +4405,7 @@ components:
       required: [type, batch_ids]
       additionalProperties: false
       description: |
-        这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷，以及成员移入或移出回收站引起的 excluded、decidable 变化）。
+        这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷，以及成员移入或移出回收站引起的 excluded、decidable 变化，清空回收站引起的 still_sampled 变化）。
         批次中资源的基准变化另有 baseline.changed。批次任务中按批合并，同一任务至多每秒一条。
       properties:
         type: { type: string, const: review_batches.changed }
