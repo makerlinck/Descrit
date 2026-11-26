@@ -14,9 +14,13 @@ import {
 } from "react";
 import { resolveTerms, useTermSuggestions } from "../../api/annotation";
 import type { TermCategory } from "../../api/types";
+import { useReferenceSuggestions } from "../../api/vocab";
 import { cx, Kbd } from "../../components/ui";
 import { t } from "../../i18n/zh";
+import { mergeSuggestions } from "../../lib/completion";
+import { useDisplayName } from "../../lib/displayName";
 import { cleanTagNames, TAGS_FILTER_MAX } from "../../lib/filterQuery";
+import { useCompletionScope } from "../../lib/reviewPrefs";
 import s from "./FilterBar.module.css";
 
 const DEBOUNCE_MS = 120;
@@ -71,11 +75,46 @@ export function TagFilterInput({
   }, [text]);
 
   const token = parseTagToken(debounced);
+  // 补全与标注模式相同（遵守补全范围）：资源库中使用的词条，放宽时其后列出参考建议
+  const withRefs = useCompletionScope() === "references";
+  const display = useDisplayName();
   const suggestions = useTermSuggestions(token?.name ?? "", {
     enabled: open && !!token,
     limit: 10,
+    inUse: true,
   });
-  const options = token && debounced === text ? (suggestions.data ?? []) : [];
+  const refSuggestions = useReferenceSuggestions(token?.name ?? "", {
+    enabled: withRefs && open && !!token,
+  });
+  const options = useMemo(
+    () =>
+      token && debounced === text
+        ? mergeSuggestions(suggestions.data ?? [], withRefs ? (refSuggestions.data ?? []) : []).map(
+            (o) =>
+              o.kind === "term"
+                ? {
+                    key: `t${o.term.term_id}`,
+                    name: o.term.name,
+                    category: o.term.category,
+                    traits: o.term.traits,
+                    alias: "matched_alias" in o.term ? o.term.matched_alias : null,
+                    meta:
+                      "usage" in o.term
+                        ? t.terms.usage(o.term.usage)
+                        : (o.via?.vocabulary_name ?? ""),
+                  }
+                : {
+                    key: `r${o.ref.reference_term_id}`,
+                    name: o.ref.name,
+                    category: o.ref.category,
+                    traits: [],
+                    alias: null,
+                    meta: o.ref.vocabulary_name,
+                  },
+          )
+        : [],
+    [token, debounced, text, suggestions.data, refSuggestions.data, withRefs],
+  );
   const names = useMemo(() => [...include, ...exclude], [include, exclude]);
   // chip 的分类色：解析当前筛选中的名称
   const looks = useQuery({
@@ -84,10 +123,11 @@ export function TagFilterInput({
     enabled: names.length > 0,
     staleTime: 60_000,
   });
-  const category = (name: string): TermCategory | null => {
+  const brief = (name: string) => {
     const hit = looks.data?.find((r) => r.name === name);
-    return (hit?.exact ?? hit?.alias_of)?.category ?? null;
+    return hit?.exact ?? hit?.alias_of ?? null;
   };
+  const category = (name: string): TermCategory | null => brief(name)?.category ?? null;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只在建议列表变化时重置
   useEffect(() => setActive(0), [suggestions.data, debounced]);
@@ -162,7 +202,7 @@ export function TagFilterInput({
         >
           {isExclude ? t.library.filters.exclude : t.library.filters.include}
         </button>
-        <span className={s.tagChipName}>{name}</span>
+        <span className={s.tagChipName}>{display({ name, traits: brief(name)?.traits })}</span>
         <button
           type="button"
           className={s.tagChipRemove}
@@ -216,7 +256,7 @@ export function TagFilterInput({
           >
             {options.map((o, i) => (
               <div
-                key={o.term_id}
+                key={o.key}
                 id={`${listId}-${i}`}
                 role="option"
                 tabIndex={-1}
@@ -228,9 +268,9 @@ export function TagFilterInput({
               >
                 <span className={s.catDot} data-category={o.category} />
                 <span className={s.tagOptionName}>
-                  {o.matched_alias ? t.terms.aliasOf(o.matched_alias, o.name) : o.name}
+                  {o.alias ? t.terms.aliasOf(o.alias, display(o)) : display(o)}
                 </span>
-                <span className={s.tagOptionMeta}>{t.terms.usage(o.usage)}</span>
+                <span className={s.tagOptionMeta}>{o.meta}</span>
               </div>
             ))}
           </div>

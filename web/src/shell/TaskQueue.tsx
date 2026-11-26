@@ -30,6 +30,7 @@ import {
 import { t } from "../i18n/zh";
 import { formatCount, formatPercent, formatTime } from "../lib/format";
 import {
+  canCancel,
   canRemove,
   canRetry,
   groupJobs,
@@ -111,7 +112,7 @@ function JobRow({
         </span>
       </div>
     );
-    actions = (
+    actions = canCancel(job) ? (
       <Button
         size="sm"
         variant="ghost"
@@ -120,7 +121,7 @@ function JobRow({
       >
         {t.jobs.cancel}
       </Button>
-    );
+    ) : null;
   } else if (group === "queued") {
     detail = (
       <span className={s.meta}>
@@ -129,7 +130,7 @@ function JobRow({
           : t.taskQueue.awaitingUpload}
       </span>
     );
-    actions = (
+    actions = canCancel(job) ? (
       <Button
         size="sm"
         variant="ghost"
@@ -138,7 +139,7 @@ function JobRow({
       >
         {t.jobs.cancel}
       </Button>
-    );
+    ) : null;
   } else if (group === "failed") {
     const err = job.error ?? job.first_item_error;
     detail = (

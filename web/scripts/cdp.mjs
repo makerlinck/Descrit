@@ -25,8 +25,14 @@ function connect(wsUrl) {
   const ws = new WebSocket(wsUrl);
   let id = 0;
   const pending = new Map();
+  /** 事件（没有 id 的消息）的监听：method → 回调 */
+  const listeners = new Map();
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
+    if (msg.id === undefined && msg.method) {
+      for (const cb of listeners.get(msg.method) ?? []) cb(msg.params);
+      return;
+    }
     const p = msg.id !== undefined ? pending.get(msg.id) : undefined;
     if (!p) return;
     pending.delete(msg.id);
@@ -40,7 +46,17 @@ function connect(wsUrl) {
       ws.send(JSON.stringify({ id, method, params }));
     });
   return new Promise((resolve, reject) => {
-    ws.onopen = () => resolve({ send, close: () => ws.close() });
+    const on = (method, cb) => {
+      const list = listeners.get(method) ?? [];
+      list.push(cb);
+      listeners.set(method, list);
+      return () =>
+        listeners.set(
+          method,
+          (listeners.get(method) ?? []).filter((x) => x !== cb),
+        );
+    };
+    ws.onopen = () => resolve({ send, on, close: () => ws.close() });
     ws.onerror = reject;
   });
 }
@@ -97,6 +113,7 @@ export async function launch({ width = 1600, height = 1000 } = {}) {
     };
     return {
       send: cdp.send,
+      on: cdp.on,
       evaluate,
       browser: version.Browser,
       close: async () => {

@@ -6,11 +6,14 @@ import {
   ASSET_MIMES,
   ASSET_ORIGINS,
   ASSET_SORTS,
+  type AssetBatchFilter,
   type AssetFilter,
   type AssetMime,
   type AssetOrigin,
   type AssetQuery,
   type AssetSort,
+  BATCH_VERDICTS,
+  type BatchVerdict,
   RATINGS,
   type Rating,
   REVIEW_STATES,
@@ -42,6 +45,10 @@ export interface LibraryFilter {
   protected: boolean | null;
   /** true 只看有待审提议的；false 只看没有的；null 不限 */
   hasPendingProposals: boolean | null;
+  /** true 只看有 open 问题的；false 只看没有的；null 不限（M2b） */
+  hasIssues: boolean | null;
+  /** 只看某个抽检批次的成员（抽检上下文的胶片条来源，M2b） */
+  reviewBatch: AssetBatchFilter | null;
 }
 
 export interface LibraryView {
@@ -70,6 +77,8 @@ export const emptyFilter: LibraryFilter = {
   ratings: [],
   protected: null,
   hasPendingProposals: null,
+  hasIssues: null,
+  reviewBatch: null,
 };
 
 /** 词条筛选中的名称：去掉首尾空白；空、过长、含逗号或控制字符的丢弃（契约 TermName） */
@@ -119,6 +128,8 @@ export function filterConditions(filter: LibraryFilter): AssetFilter {
   if (ratings.length > 0) out.ratings = ratings;
   if (filter.protected !== null) out.protected = filter.protected;
   if (filter.hasPendingProposals !== null) out.has_pending_proposals = filter.hasPendingProposals;
+  if (filter.hasIssues !== null) out.has_issues = filter.hasIssues;
+  if (filter.reviewBatch) out.review_batch = filter.reviewBatch;
   return out;
 }
 
@@ -183,6 +194,22 @@ function timestamp(params: URLSearchParams, key: string): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/** 抽检批次的筛选：batch（批次 ID）、batch_sampled（1 / 0）、verdict（逗号分隔） */
+function batchParam(params: URLSearchParams): AssetBatchFilter | null {
+  const id = params.get("batch");
+  if (!id || !ULID_RE.test(id)) return null;
+  const out: AssetBatchFilter = { batch_id: id };
+  const sampled = bool(params, "batch_sampled");
+  if (sampled !== null) out.sampled = sampled;
+  const verdicts = list(params, "verdict").filter((v): v is BatchVerdict =>
+    (BATCH_VERDICTS as readonly string[]).includes(v),
+  );
+  if (verdicts.length > 0) out.verdicts = ordered(verdicts, BATCH_VERDICTS);
+  return out;
+}
+
 export function parseFilterParams(params: URLSearchParams): {
   filter: LibraryFilter;
   sort: AssetSort;
@@ -219,6 +246,8 @@ export function parseFilterParams(params: URLSearchParams): {
       ratings: ordered(ratings, RATINGS),
       protected: bool(params, "protected"),
       hasPendingProposals: bool(params, "pending"),
+      hasIssues: bool(params, "issues"),
+      reviewBatch: batchParam(params),
     },
     sort,
   };
@@ -247,6 +276,10 @@ export function writeFilterParams(
     "rating",
     "protected",
     "pending",
+    "issues",
+    "batch",
+    "batch_sampled",
+    "verdict",
     "sort",
   ]) {
     params.delete(key);
@@ -266,6 +299,16 @@ export function writeFilterParams(
   if (c.protected !== undefined) params.set("protected", c.protected ? "1" : "0");
   if (c.has_pending_proposals !== undefined) {
     params.set("pending", c.has_pending_proposals ? "1" : "0");
+  }
+  if (c.has_issues !== undefined) params.set("issues", c.has_issues ? "1" : "0");
+  if (c.review_batch) {
+    params.set("batch", c.review_batch.batch_id);
+    if (c.review_batch.sampled !== undefined) {
+      params.set("batch_sampled", c.review_batch.sampled ? "1" : "0");
+    }
+    if (c.review_batch.verdicts && c.review_batch.verdicts.length > 0) {
+      params.set("verdict", c.review_batch.verdicts.join(","));
+    }
   }
   if (sort !== DEFAULT_SORT) params.set("sort", sort);
   return params;

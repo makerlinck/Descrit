@@ -68,6 +68,11 @@
   background: var(--accent-subtle);
 }
 
+/* 拖动资源时可以放置的目标 */
+.dropCandidate {
+  outline: 1px dashed var(--border-strong);
+}
+
 .rowButton {
   display: flex;
   align-items: center;

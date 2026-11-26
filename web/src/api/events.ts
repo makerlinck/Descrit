@@ -6,7 +6,9 @@ import { authStore } from "../auth/authStore";
 import { annotationKeys } from "./annotation";
 import { api, eventsUrl, unwrap } from "./client";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
+import { reviewKeys } from "./review";
 import type { ApiEvent, AssetQuery, Collection, Job } from "./types";
+import { vocabKeys } from "./vocab";
 
 /** 事件通道连上的次数，与最近一次连上后重新拉取的完成（测试等待用，不依赖时间） */
 const sync: { opens: number; done: Promise<unknown> } = { opens: 0, done: Promise.resolve() };
@@ -55,6 +57,10 @@ const KNOWN_EVENTS: ReadonlySet<string> = new Set([
   "proposals.changed",
   "terms.changed",
   "settings.changed",
+  "issues.changed",
+  "review_batches.changed",
+  "entities.changed",
+  "reference_vocabularies.changed",
 ]);
 
 /** 解析一条事件；未知的事件类型忽略（契约：客户端遇到未知的事件类型时应忽略） */
@@ -115,8 +121,11 @@ export function connectEvents(opts: EventsOptions): () => void {
         } else if (k.startsWith("proposals:")) {
           void qc.invalidateQueries({ queryKey: annotationKeys.proposals(k.slice(10)) });
         } else if (k === "terms") {
-          // 词表变化：自动补全，以及正在显示的基准与提议中的词条分类
+          // 词表变化：自动补全与浏览、等价组，正在显示的基准与提议中的词条分类，参考建议的 library_term
           void qc.invalidateQueries({ queryKey: annotationKeys.termsAll });
+          void qc.invalidateQueries({ queryKey: vocabKeys.referencesAll });
+          // 实体中的身份词条与固有属性是词条的摘要（名称、分类、弃用）
+          void qc.invalidateQueries({ queryKey: vocabKeys.entitiesAll });
           void qc.invalidateQueries({
             queryKey: annotationKeys.baselineAll,
             refetchType: "active",
@@ -125,6 +134,25 @@ export function connectEvents(opts: EventsOptions): () => void {
             queryKey: annotationKeys.proposalsAll,
             refetchType: "active",
           });
+        } else if (k === "issues") {
+          void qc.invalidateQueries({ queryKey: reviewKeys.issuesAll });
+        } else if (k === "batch-baselines") {
+          // 批次变化：成员的 Baseline.review_batch 随之变化
+          void qc.invalidateQueries({
+            queryKey: annotationKeys.baselineAll,
+            refetchType: "active",
+          });
+        } else if (k === "batches") {
+          void qc.invalidateQueries({ queryKey: reviewKeys.batchesAll });
+        } else if (k.startsWith("batch:")) {
+          const id = k.slice(6);
+          void qc.invalidateQueries({ queryKey: reviewKeys.batch(id) });
+          void qc.invalidateQueries({ queryKey: ["review-batches", "members", id] });
+          void qc.invalidateQueries({ queryKey: ["review-batches", "list"] });
+        } else if (k === "entities") {
+          void qc.invalidateQueries({ queryKey: vocabKeys.entitiesAll });
+        } else if (k === "references") {
+          void qc.invalidateQueries({ queryKey: vocabKeys.referencesAll });
         } else if (k === "settings") {
           void qc.invalidateQueries({ queryKey: annotationKeys.settings });
           void qc.invalidateQueries({ queryKey: annotationKeys.models });
@@ -263,6 +291,21 @@ export function connectEvents(opts: EventsOptions): () => void {
         break;
       case "settings.changed":
         schedule("settings");
+        break;
+      // M2b：问题计数与列表、批次、实体、参考词库（按 400 ms 合并）
+      case "issues.changed":
+        schedule("issues");
+        break;
+      case "review_batches.changed":
+        schedule("batch-baselines");
+        if (event.batch_ids.length > 20) schedule("batches");
+        else for (const id of event.batch_ids) schedule(`batch:${id}`);
+        break;
+      case "entities.changed":
+        schedule("entities");
+        break;
+      case "reference_vocabularies.changed":
+        schedule("references");
         break;
     }
   };

@@ -31,6 +31,28 @@
   height: 18px;
 }
 
+.icon {
+  position: relative;
+  display: inline-flex;
+}
+
+/* 问题的 open 计数（S1 帧：图标右上角的红色角标） */
+.badge {
+  position: absolute;
+  top: -6px;
+  left: 10px;
+  min-width: 16px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 7px;
+  background: var(--issue-default);
+  color: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+}
+
 .item:hover {
   background: var(--bg-hover);
   color: var(--text-primary);

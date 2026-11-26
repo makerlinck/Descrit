@@ -1,5 +1,6 @@
 // 资源库（S1）：侧栏 · 筛选栏 + 虚拟网格 + 批量操作条 · 检查器；单图视图叠加在上面，
 // 关闭后网格的滚动位置与选择保持不变（plan §4.3）。
+
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { errorText } from "../../api/errorText";
@@ -13,10 +14,18 @@ import {
   useRestoreAssets,
   useTrashAssets,
 } from "../../api/hooks";
+import { usePaging } from "../../api/paging";
 import type { Selection } from "../../api/types";
 import { ConfirmDialog } from "../../components/Dialog";
+import { LoadMoreError } from "../../components/LoadMoreError";
 import { showToast } from "../../components/toast";
 import { t } from "../../i18n/zh";
+import {
+  type AssetDropTarget,
+  dragSelection,
+  getCurrentDrag,
+  setCurrentDrag,
+} from "../../lib/dragDrop";
 import { toAssetQuery } from "../../lib/filterQuery";
 import { formatCount } from "../../lib/format";
 import { isModalOpen, isTypingTarget } from "../../lib/keys";
@@ -44,6 +53,11 @@ import { useLibraryView } from "./useLibraryView";
 // 单图视图（含标注模式）按需加载（plan §4.4「代码分割」）；资源库显示后空闲时预先加载，
 // 第一次打开时不必等待下载
 const loadViewer = () => import("../viewer/Viewer");
+// 发起抽检的对话框按需加载（与抽检页共用）
+const CreateBatchDialog = lazy(() =>
+  import("../review/CreateBatchDialog").then((m) => ({ default: m.CreateBatchDialog })),
+);
+
 const Viewer = lazy(() => loadViewer().then((m) => ({ default: m.Viewer })));
 
 function useIdlePreload(load: () => Promise<unknown>) {
@@ -94,7 +108,7 @@ export function LibraryPage() {
   const assetFilter = query.filter;
   const queryKey = JSON.stringify(query);
   const pages = useAssetPages(query);
-  const { items, total, hasNextPage, isFetchingNextPage, fetchNextPage } = pages;
+  const { items, total, hasNextPage, isFetchingNextPage } = pages;
   const ids = useMemo(() => items.map((a) => a.asset_id), [items]);
 
   // 刷新不能接上时按视口深度重拉，并按第一个可见资源恢复滚动位置（plan §4.4）
@@ -157,9 +171,9 @@ export function LibraryPage() {
         ? (currentCollection?.name ?? "")
         : t.library.allAssets;
 
-  const fetchMore = useCallback(() => {
-    if (hasNextPage && !isFetchingNextPage) void fetchNextPage();
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+  // 翻页与 M2b 的列表相同（usePaging）：请求进行中或上一次翻页失败时不请求，失败后由「重试」恢复
+  const paging = usePaging(pages);
+  const fetchMore = paging.loadMore;
 
   // ---------- 批量操作 ----------
 
@@ -180,6 +194,37 @@ export function LibraryPage() {
     runBatch((sel) => restoreMut.mutateAsync(sel), t.selection.countResult.restored);
   const doAdd = (id: string) =>
     runBatch((sel) => addMut.mutateAsync({ id, selection: sel }), t.selection.countResult.added);
+  // ---------- 拖放（docs/07 S1）：放置后的提示与批量操作条相同 ----------
+
+  const dragPayload = useCallback(
+    (id: string) => dragSelection(selection, id, assetFilter, total),
+    [selection, assetFilter, total],
+  );
+
+  const dropAssets = (target: AssetDropTarget) => {
+    const drag = getCurrentDrag();
+    setCurrentDrag(null);
+    if (!drag || target.kind === "all") return;
+    const run =
+      target.kind === "trash"
+        ? trashMut.mutateAsync(drag.selection).then(t.selection.countResult.trashed)
+        : addMut
+            .mutateAsync({ id: target.collectionId, selection: drag.selection })
+            .then(t.selection.countResult.added);
+    run
+      .then((title) => {
+        showToast({ kind: "success", title });
+        if (drag.fromSelection) setSelection(clearSelection());
+      })
+      .catch((e) => showToast({ kind: "error", title: errorText(e) }));
+  };
+
+  const [batchSel, setBatchSel] = useState<{ selection: Selection; count: number } | null>(null);
+  const doReviewBatch = () => {
+    const sel = toSelection(selection, assetFilter);
+    if (sel) setBatchSel({ selection: sel, count });
+  };
+
   const doAnnotate = () => {
     const sel = toSelection(selection, assetFilter);
     if (sel) setAnnotateSel(sel);
@@ -345,7 +390,13 @@ export function LibraryPage() {
   return (
     <div className={s.page}>
       {/* 单图视图盖在资源库上时，被遮住的部分不可交互（Tab、读屏都不进入） */}
-      <Sidebar scope={scope} filter={view.filter} onScope={goScope} inert={!!openAssetId} />
+      <Sidebar
+        scope={scope}
+        filter={view.filter}
+        onScope={goScope}
+        inert={!!openAssetId}
+        onDropAssets={dropAssets}
+      />
       <div className={s.center} inert={!!openAssetId}>
         <FilterBar
           filter={view.filter}
@@ -383,11 +434,19 @@ export function LibraryPage() {
               cols.current = n;
             }}
             label={t.library.gridLabel}
+            dragPayload={dragPayload}
           />
           {!pages.isPending && total === 0 ? (
             <div className={s.empty}>{t.library.empty}</div>
           ) : null}
-          {pages.isError ? <div className={s.empty}>{errorText(pages.error)}</div> : null}
+          {pages.isError && !pages.isFetchNextPageError ? (
+            <div className={s.empty}>{errorText(pages.error)}</div>
+          ) : null}
+          {paging.failed ? (
+            <div className={s.loadMore}>
+              <LoadMoreError onRetry={paging.retry} />
+            </div>
+          ) : null}
           <BatchBar
             count={count}
             total={total}
@@ -400,6 +459,7 @@ export function LibraryPage() {
             onRestore={doRestore}
             onClear={() => setSelection(clearSelection())}
             onAnnotate={doAnnotate}
+            onReviewBatch={doReviewBatch}
           />
         </div>
       </div>
@@ -440,6 +500,16 @@ export function LibraryPage() {
         onClose={() => setAnnotateSel(null)}
         onStarted={() => setSelection(clearSelection())}
       />
+      {batchSel ? (
+        <Suspense fallback={null}>
+          <CreateBatchDialog
+            open
+            selection={batchSel.selection}
+            count={batchSel.count}
+            onClose={() => setBatchSel(null)}
+          />
+        </Suspense>
+      ) : null}
       <ConfirmDialog
         open={confirmEmpty}
         title={t.library.emptyTrashConfirmTitle}

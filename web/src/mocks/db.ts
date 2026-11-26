@@ -21,13 +21,31 @@ import type {
   BaselineCommit,
   BaselineCommitResult,
   BaselineContent,
+  BaselineReviewBatch,
+  BatchVerdict,
   Collection,
   CollectionCreate,
   CollectionPatch,
   CollectionRef,
+  CountResult,
+  Entity,
+  EntityCreate,
+  EntityKind,
+  EntityPage,
+  EntityPatch,
+  EquivalenceCreate,
+  EquivalenceGroup,
+  EquivalenceRemove,
+  EquivalenceRemoveResult,
   ErrorCode,
   ImportRoot,
   InferenceRuntime,
+  Issue,
+  IssueActionRequest,
+  IssueKind,
+  IssuePage,
+  IssueStats,
+  IssueStatus,
   Job,
   JobError,
   JobItem,
@@ -47,6 +65,19 @@ import type {
   ProposalStatus,
   Rating,
   RatingScores,
+  ReferenceTermPage,
+  ReferenceVocabulary,
+  ReferenceVocabularyImport,
+  ReferenceVocabularyList,
+  ReferenceVocabularyOrder,
+  ReferenceVocabularyPatch,
+  ReviewBatch,
+  ReviewBatchCreate,
+  ReviewBatchMemberPage,
+  ReviewBatchPage,
+  ReviewBatchPreview,
+  ReviewBatchPreviewRequest,
+  ReviewBatchStatus,
   ReviewState,
   RevisionAction,
   RevisionDetail,
@@ -57,6 +88,8 @@ import type {
   SettingsPatch,
   Source,
   TermCategory,
+  TermUnifyPreview,
+  TermUnifyRequest,
   UploadSession,
 } from "../api/types";
 import {
@@ -73,8 +106,10 @@ import {
 } from "./annotation";
 import { MockHttpError } from "./errors";
 import { sniffImage } from "./images";
+import { type IssueRow, IssueStore } from "./issues";
 import { fakeSha256, hash32, isoSeconds, rng, sha256Hex, ulid } from "./prng";
-import { checkTermName, TermStore, VOCAB_SEEDS } from "./vocab";
+import type { RefEntry, RefTermRow } from "./reference";
+import { checkTermName, syntheticReferenceNames, TermStore, VOCAB_SEEDS } from "./vocab";
 
 export { MockHttpError };
 
@@ -100,6 +135,14 @@ export interface MockDbOptions {
   seedBaselines?: boolean;
   /** 推理运行库的状态 */
   modelRuntime?: "available" | "runtime_missing";
+  /** 导入的 booru 参考词库（图站导出的 CSV）的词条数；性能测量时调大 */
+  referenceTermCount?: number;
+  /** 另外合成的资源库词条数（词表浏览的性能测量用） */
+  extraTermCount?: number;
+  /** 预置抽检批次（一个 open、一个已通过） */
+  seedBatches?: boolean;
+  /** 另外合成的已解决的历史问题数（问题列表分页的性能测量用） */
+  historicalIssues?: number;
 }
 
 /** 一个修订（完整内容随修订保存） */
@@ -124,6 +167,10 @@ interface BaselineRow {
   updatedAt: number | null;
   /** 修订历史；合成的基准在第一次读取时生成（null） */
   history: RevisionRec[] | null;
+  /** 所在的 open 批次（同一时间至多一个） */
+  openBatch?: string | null;
+  /** 使它升为 sampled 的批次（只在 sampled 时） */
+  sampledBy?: string | null;
 }
 
 interface EntryRow {
@@ -170,6 +217,11 @@ interface AnnotateState {
 }
 
 const EMPTY_KEY = canonical(emptyContent());
+
+/** 抽样的排序键：确定性哈希（mock 中代替 sha256(seed ‖ asset_id)），同一种子与成员必然得到同一组 */
+function sampleKey(seed: string, assetId: string): string {
+  return hash32(`${seed}${assetId}`).toString(16).padStart(8, "0") + assetId;
+}
 
 function newBaseline(): BaselineRow {
   return {
@@ -253,7 +305,71 @@ type WorkItem =
       path: string;
     }
   | { kind: "purge"; key: string; assetId: string }
-  | { kind: "annotate"; key: string; assetId: string };
+  | { kind: "annotate"; key: string; assetId: string }
+  | { kind: "unify"; key: string; assetId: string }
+  | { kind: "batch"; key: string; assetId: string };
+
+/** 抽检批次的成员（plan §3.4.1） */
+interface BatchMember {
+  assetId: string;
+  sampled: boolean;
+  rank: number;
+  entryRevision: number;
+  /** 入批修订的内容（canonical），判断「与入批时相同」 */
+  entryKey: string;
+  entryProtected: boolean;
+  verdict: BatchVerdict | null;
+  verdictRevision: number | null;
+  promotion: "promoted" | "skipped" | "revoked" | null;
+  defect: boolean;
+  /**
+   * 资源已从回收站清除（19ec86a）：成员行只保留历史，不再算成员关系、不记结论与缺陷、不会被升级；
+   * 同一文件之后再导入得到的资源（asset_id 相同）不是本批次的成员。计数按清除时的状态（抽中且 pending 的计入 excluded）
+   */
+  purged: boolean;
+}
+
+interface BatchRow {
+  id: string;
+  title: string;
+  status: ReviewBatchStatus;
+  sampleRate: number;
+  seed: string;
+  passThreshold: number;
+  defectThreshold: number;
+  members: BatchMember[];
+  byAsset: Map<string, BatchMember>;
+  createdAt: number;
+  decidedAt: number | null;
+  /** 决定时冻结的 verdicts、excluded 与 pass_rate（cfe5ae7；BatchFailedIssue.pass_rate 同样取它） */
+  frozen: {
+    pending: number;
+    pass: number;
+    fixed: number;
+    excluded: number;
+    passRate: number | null;
+  } | null;
+  closedAt: number | null;
+  jobId: string | null;
+  defects: number;
+}
+
+/** review_promote / review_revoke 任务的计数 */
+interface BatchJobState {
+  batchId: string;
+  op: "promote" | "revoke";
+  changed: number;
+  skipped: number;
+}
+
+/** term_unify 任务的参数与计数 */
+interface UnifyState {
+  groupId: string;
+  representative: string;
+  others: Set<string>;
+  rewritten: number;
+  skipped: number;
+}
 
 interface JobRow {
   job: Job;
@@ -271,6 +387,12 @@ interface JobRow {
   added: number;
   /** annotate 任务的参数与计数 */
   annotate: AnnotateState | null;
+  /** term_unify 任务的参数与计数 */
+  unify?: UnifyState;
+  /** 抽检升级与撤销任务的计数 */
+  batch?: BatchJobState;
+  /** 抽检与统一任务中待推送的事件：按批合并，同一任务至多每秒一条（同标注任务） */
+  pending?: { baseline: Map<string, number>; batches: Set<string> };
 }
 
 interface UploadSessionRow {
@@ -325,6 +447,45 @@ const SORT_DEFAULT: AssetSort = "imported_desc";
 /** 像素数上限：超过时导入项失败，错误码 media_too_large（契约「媒体过大」） */
 const MAX_PIXELS = 268_402_689;
 
+/** 十进制下的 (整数, 小数位数)：0.07 → [7, 2]（不受二进制浮点误差影响） */
+function decimalParts(x: number): [number, number] {
+  for (let d = 0; d <= 12; d++) {
+    const scale = 10 ** d;
+    const s = Math.round(x * scale);
+    if (Math.abs(s / scale - x) <= Number.EPSILON * Math.max(1, Math.abs(x))) return [s, d];
+  }
+  return [Math.round(x * 1e12), 12];
+}
+
+/** 抽中数：max(1, ceil(n × rate))，按十进制计算（100 × 0.07 = 7） */
+function sampleCount(n: number, rate: number): number {
+  const [s, d] = decimalParts(rate);
+  const num = n * s;
+  const den = 10 ** d;
+  return Math.max(1, Math.floor(num / den) + (num % den === 0 ? 0 : 1));
+}
+
+/** 1 − x，按十进制计算（1 − 0.7 = 0.3） */
+function decimalComplement(x: number): number {
+  const [s, d] = decimalParts(x);
+  const den = 10 ** d;
+  return (den - s) / den;
+}
+
+/** 不透明的游标：排序键的 JSON，base64 编码 */
+function encodeKey(key: readonly unknown[]): string {
+  return btoa(encodeURIComponent(JSON.stringify(key)));
+}
+
+function decodeKey(cursor: string): unknown[] | null {
+  try {
+    const v: unknown = JSON.parse(decodeURIComponent(atob(cursor)));
+    return Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 function cmpStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -352,6 +513,10 @@ export class MockDb {
   private timers = new Set<ReturnType<typeof setTimeout>>();
 
   readonly terms = new TermStore();
+  private batches = new Map<string, BatchRow>();
+  private issues = new IssueStore((t) => this.newUlid(t));
+  /** 有尚未推送的问题变化（同一写操作或同一批任务只推送一条 issues.changed） */
+  private issuesDirty = false;
   private proposalsById = new Map<string, ProposalRow>();
   private autofill: AutofillSettings = { tags: WD14, rating: WD14, nl: null, items: null };
   private runtime: InferenceRuntime;
@@ -385,8 +550,26 @@ export class MockDb {
     const now = opts.now ?? Date.now();
     this.runtime = this.initialRuntime(opts.modelRuntime ?? "available");
     this.models = this.initialModels();
+    this.terms.now = () => Date.now();
+    this.terms.countAssets = (names) => this.countAssetsWithAny(names);
+    this.registerModelVocabularies(now);
+    this.seedReferenceVocabularies(now, opts.referenceTermCount ?? 3000);
+    if (opts.extraTermCount) this.seedExtraTerms(opts.extraTermCount);
     this.generateAssets(opts.assetCount, opts.trashedCount ?? Math.min(58, opts.assetCount), now);
     if (opts.seedBaselines ?? true) this.seedBaselines(now);
+    this.seedVocabularyFixtures();
+    // 与导入、模型登记之后相同：unknown 的词条在已启用的参考词库中有具体分类时改为该分类
+    this.terms.completeUnknown();
+    if (opts.seedBatches) this.seedBatches(now);
+    this.syncAllIssues(now);
+    if (opts.historicalIssues) {
+      this.issues.seedHistory(
+        opts.historicalIssues,
+        this.rows.slice(0, 500).map((r) => r.id),
+        now - 3600_000,
+      );
+    }
+    this.issuesDirty = false;
     if (opts.seedCollections ?? true) this.seedCollections(now);
     if (opts.seedJobs ?? true) this.seedJobs(now);
     if (opts.seedRunningJob) this.seedRunningJob();
@@ -738,7 +921,7 @@ export class MockDb {
       tag_count: row.baseline.content.tags.length,
       tags_preview: row.baseline.content.tags.slice(0, 8),
       pending_proposals: this.pendingCount(row),
-      issue_count: 0,
+      issue_count: this.issueCount(row),
     };
   }
 
@@ -826,6 +1009,24 @@ export class MockDb {
     if (filter.has_pending_proposals !== undefined) {
       const want = filter.has_pending_proposals;
       checks.push((row) => this.pendingCount(row) > 0 === want);
+    }
+    if (filter.has_issues !== undefined) {
+      const want = filter.has_issues;
+      checks.push((row) => this.issueCount(row) > 0 === want);
+    }
+    if (filter.review_batch !== undefined) {
+      const rb = filter.review_batch;
+      const batch = this.batches.get(rb.batch_id);
+      if (!batch) return () => false;
+      const verdicts = rb.verdicts && rb.verdicts.length > 0 ? new Set(rb.verdicts) : null;
+      checks.push((row) => {
+        const m = batch.byAsset.get(row.id);
+        // 已清除的成员不算，清除后再导入的同一文件也不算
+        if (!m || m.purged) return false;
+        if (rb.sampled !== undefined && m.sampled !== rb.sampled) return false;
+        if (verdicts && !(m.sampled && m.verdict !== null && verdicts.has(m.verdict))) return false;
+        return true;
+      });
     }
     for (const name of filter.tags_include ?? []) {
       const names = this.terms.expand(name);
@@ -936,6 +1137,7 @@ export class MockDb {
     let trashed = 0;
     let draftProtected = 0;
     let pending = 0;
+    let withIssues = 0;
     const by: LibraryStats["by_review_state"] = {
       empty: 0,
       draft: 0,
@@ -953,13 +1155,14 @@ export class MockDb {
       by[r.baseline.state] += 1;
       if (r.baseline.state === "draft" && r.baseline.protected) draftProtected += 1;
       if (this.pendingCount(r) > 0) pending += 1;
+      if (this.issueCount(r) > 0) withIssues += 1;
     }
     const stats: LibraryStats = {
       active,
       trashed,
       by_review_state: by,
       draft_protected: draftProtected,
-      with_issues: 0,
+      with_issues: withIssues,
       with_pending_proposals: pending,
     };
     this.statsCache = { version: this.version, stats };
@@ -998,6 +1201,9 @@ export class MockDb {
     if (changed.length > 0) {
       this.changed(changed);
       this.emit({ type: "collections.changed" });
+      this.emitMemberStatusChanged(changed);
+      this.syncAssetIssues(changed.map((id) => this.byId.get(id) as AssetRow));
+      this.flushIssues();
     }
     return changed.length;
   }
@@ -1013,6 +1219,9 @@ export class MockDb {
     if (changed.length > 0) {
       this.changed(changed);
       this.emit({ type: "collections.changed" });
+      this.emitMemberStatusChanged(changed);
+      this.syncAssetIssues(changed.map((id) => this.byId.get(id) as AssetRow));
+      this.flushIssues();
     }
     return changed.length;
   }
@@ -1286,10 +1495,22 @@ export class MockDb {
         unchanged: a?.unchanged ?? 0,
         failed: j.job.progress.failed,
         new_terms: a?.newTerms ?? 0,
-        imported_terms: a?.importedTerms ?? 0,
       };
-    } else {
+    } else if (j.job.kind === "term_unify") {
+      this.syncTermIssues();
+      this.flushIssues();
+      j.job.result = {
+        kind: "term_unify",
+        rewritten: j.unify?.rewritten ?? 0,
+        skipped: j.unify?.skipped ?? 0,
+      };
+    } else if (j.job.kind === "trash_purge") {
+      // 清空回收站减少了词条的 usage：unknown_terms 随之解决，推 issues.changed
+      this.syncTermIssues();
+      this.flushIssues();
       j.job.result = { kind: "trash_purge", purged: j.job.progress.done };
+    } else {
+      this.finishBatchJob(j);
     }
     this.emitJob(j, true);
     this.renumberQueue();
@@ -1297,6 +1518,10 @@ export class MockDb {
 
   cancelJob(id: string): Job {
     const j = this.requireJob(id);
+    // 抽检任务执行批次已经做出的决定，不能取消（63e3fe3）
+    if (j.job.kind === "review_promote" || j.job.kind === "review_revoke") {
+      throw new MockHttpError(409, "conflict", "review jobs cannot be cancelled");
+    }
     if (j.job.status !== "queued" && j.job.status !== "running") {
       throw new MockHttpError(409, "conflict", "job already finished");
     }
@@ -1433,12 +1658,14 @@ export class MockDb {
         this.emitJob(j, false);
         if (changedIds.length > 0 && Date.now() - lastFlush > 1000) {
           this.flushAnnotate(j);
+          this.flushJobEvents(j);
           this.changed(changedIds.splice(0));
           lastFlush = Date.now();
         }
       }
       if (j.job.kind === "trash_purge") this.rows = this.rows.filter((r) => !r.deleted);
       this.flushAnnotate(j);
+      this.flushJobEvents(j);
       if (changedIds.length > 0 || j.job.kind === "trash_purge") {
         this.changed(j.job.kind === "trash_purge" ? null : changedIds);
         if (j.collectionId || j.job.kind === "trash_purge")
@@ -1491,9 +1718,31 @@ export class MockDb {
       this.annotateItem(j, item, work.assetId, changed);
       return;
     }
+    if (work.kind === "unify") {
+      this.unifyItem(j, item, work.assetId, changed);
+      return;
+    }
+    if (work.kind === "batch") {
+      this.batchItem(j, item, work.assetId, changed);
+      return;
+    }
     if (work.kind === "purge") {
       const row = this.byId.get(work.assetId);
       if (row && row.status === "trashed") {
+        // sampled 的资源被清除：使它升级的批次的 still_sampled 变化（cfe5ae7）
+        if (row.baseline.state === "sampled" && row.baseline.sampledBy) {
+          j.pending ??= { baseline: new Map(), batches: new Set() };
+          j.pending.batches.add(row.baseline.sampledBy);
+        }
+        // 它在各批次中的成员行标为已清除（19ec86a）：同一文件再导入时不继承成员关系
+        for (const batch of this.batches.values()) {
+          const m = batch.byAsset.get(row.id);
+          if (m && !m.purged) {
+            m.purged = true;
+            j.pending ??= { baseline: new Map(), batches: new Set() };
+            j.pending.batches.add(batch.id);
+          }
+        }
         row.deleted = true;
         this.byId.delete(row.id);
         for (const c of this.collections.values()) c.members.delete(row.id);
@@ -1501,6 +1750,8 @@ export class MockDb {
         this.terms.adjustUsage(row.baseline.content.tags, []);
         for (const p of row.proposals ?? []) this.proposalsById.delete(p.id);
         row.proposals = null;
+        this.issues.deleteSubject("pending_proposals", row.id);
+        this.issuesDirty = true;
       }
       item.status = "done";
       j.job.progress.done += 1;
@@ -1804,7 +2055,7 @@ export class MockDb {
       input_size: null,
       tag_count: tagCount,
       thresholds: { general: 0.35, character: 0.85 },
-      vocabulary_imported: false,
+      reference_vocabulary_id: null,
       loaded: false,
       license: manifest === "file" ? "apache-2.0" : null,
       source_url:
@@ -1862,7 +2113,11 @@ export class MockDb {
       }
       if (r() < 0.25) add(metas[Math.floor(r() * metas.length)]);
       if (r() < 0.04) add(kaomoji[Math.floor(r() * kaomoji.length)]);
-      if (r() < 0.03) add("rain_veil");
+      if (r() < 0.03) {
+        add("rain_veil");
+        // 不在任何已启用参考词库中的词条（my-tags 未启用）：保持 unknown，作为 unknown_terms 问题的 fixture
+        if (tags.length % 2 === 0) add("lamp_halo");
+      }
       const pr = r();
       const rating: Rating =
         pr < 0.6 ? "general" : pr < 0.85 ? "sensitive" : pr < 0.95 ? "questionable" : "explicit";
@@ -1963,6 +2218,171 @@ export class MockDb {
     this.removeFixtureAssetId = row.id;
   }
 
+  // ---------- M2b · 参考词库的 fixture 与模型登记 ----------
+
+  /** 模型的标签表登记为参考词库（plan §3.4.4）：默认启用、booru 预设，rating 行不登记 */
+  private registerModelVocabularies(now: number) {
+    for (const m of this.models) {
+      if (m.tag_count === null || m.reference_vocabulary_id) continue;
+      const entries: RefEntry[] = TAG_TABLE.map((t) => ({
+        name: t.name,
+        source: t.category === "character" ? "4" : "0",
+        count: null,
+      }));
+      const v = this.terms.refs.add({
+        id: this.newUlid(now - 30 * 86400_000),
+        name: m.name,
+        origin: { kind: "model", model_id: m.model_id, file_name: null, format: null },
+        preset: "booru",
+        entries,
+        verbatim: TAG_TABLE.filter((t) => t.verbatim).map((t) => t.name),
+        at: now - 30 * 86400_000,
+      });
+      m.reference_vocabulary_id = v.id;
+    }
+  }
+
+  /** 两个导入的参考词库：图站导出的 CSV（数字来源分类与次数）与每行一个名称的列表（plan §4.5） */
+  private seedReferenceVocabularies(now: number, count: number) {
+    const SOURCE: Partial<Record<TermCategory, string>> = {
+      general: "0",
+      artist: "1",
+      copyright: "3",
+      character: "4",
+      meta: "5",
+    };
+    const entries: RefEntry[] = [];
+    const taken = new Set<string>();
+    let rank = 0;
+    const push = (name: string, source: string) => {
+      if (taken.has(name)) return;
+      taken.add(name);
+      entries.push({ name, source, count: Math.max(1, Math.round(2_000_000 / (rank + 8) ** 1.1)) });
+      rank += 1;
+    };
+    for (const sd of VOCAB_SEEDS) {
+      const source = SOURCE[sd.category];
+      if (source && !sd.traits?.includes("verbatim") && sd.name !== "school uniform") {
+        push(sd.name, source);
+      }
+    }
+    for (const r of ["general", "sensitive", "questionable", "explicit"]) push(r, "9");
+    for (const n of TAG_TABLE) push(n.name, n.category === "character" ? "4" : "0");
+    for (const n of syntheticReferenceNames(Math.max(0, count - entries.length), taken))
+      push(n, "0");
+    this.terms.refs.add({
+      id: this.newUlid(now - 20 * 86400_000),
+      name: "danbooru-2024",
+      origin: { kind: "file", model_id: null, file_name: "danbooru_2024.csv", format: "csv" },
+      preset: "booru",
+      entries,
+      note: null,
+      at: now - 20 * 86400_000,
+    });
+    const lines = [
+      "lamp_halo",
+      "rain_veil",
+      "neon_reflection",
+      "wet_asphalt",
+      "light_trail",
+      "bokeh",
+      "film_grain",
+      "lens_flare",
+    ];
+    this.terms.refs.add({
+      id: this.newUlid(now - 10 * 86400_000),
+      name: "my-tags",
+      origin: { kind: "file", model_id: null, file_name: "my-tags.txt", format: "lines" },
+      enabled: false,
+      preset: "booru",
+      entries: lines.map((name) => ({ name, source: "", count: null })),
+      note: null,
+      at: now - 10 * 86400_000,
+    });
+  }
+
+  /** 词表浏览的性能测量：另外合成资源库词条（不出现在基准中） */
+  private seedExtraTerms(n: number) {
+    const taken = new Set([...this.terms.all()].map((r) => r.name));
+    for (const name of syntheticReferenceNames(n, taken)) {
+      this.terms.seed(`x_${name}`, "general");
+    }
+  }
+
+  /**
+   * 等价、弃用与实体的 fixture（plan §4.5）：school_uniform 与 school uniform 及 danbooru 的 school_uniform 等价
+   * （可以统一）；long_hair 与 danbooru 的 long_hair 等价；Hair_Ornament 已弃用并替代为 hair_ornament，
+   * close-up 已弃用没有替代；角色、作品与物件实体各一个
+   */
+  private seedVocabularyFixtures() {
+    const t = this.terms;
+    const danbooru = [...t.refs.vocabs.values()].find((v) => v.name === "danbooru-2024");
+    const lib = (name: string) => t.byNameRow(name);
+    const ref = (name: string) => danbooru?.byName.get(name);
+    const a = lib("school_uniform");
+    const b = lib("school uniform");
+    const ra = ref("school_uniform");
+    if (a && b && ra) {
+      t.seedEquivalence([
+        { kind: "library", termId: a.id },
+        { kind: "library", termId: b.id },
+        { kind: "reference", refId: ra.id },
+      ]);
+    }
+    const lh = lib("long_hair");
+    const rlh = ref("long_hair");
+    if (lh && rlh) {
+      t.seedEquivalence([
+        { kind: "library", termId: lh.id },
+        { kind: "reference", refId: rlh.id },
+      ]);
+    }
+    const ho = lib("Hair_Ornament");
+    const hor = lib("hair_ornament");
+    if (ho && hor) t.patch(ho.id, { deprecated: true, replaced_by: hor.id });
+    const cu = lib("close-up");
+    if (cu) t.patch(cu.id, { deprecated: true });
+    const chara = lib("chara_8_(vale)");
+    const series = lib("series_15");
+    const umbrella = lib("umbrella");
+    const intrinsic = ["silver_hair", "red_eyes", "long_hair"]
+      .map((n) => lib(n)?.id)
+      .filter((x): x is number => x !== undefined);
+    if (chara) {
+      t.createEntity({
+        kind: "character",
+        name: "Chara 8",
+        terms: [chara.id],
+        intrinsics: intrinsic,
+      });
+    }
+    if (series) t.createEntity({ kind: "copyright", name: "Series 15", terms: [series.id] });
+    if (umbrella) {
+      t.createEntity({ kind: "object", name: "Umbrella", terms: [umbrella.id], note: null });
+    }
+  }
+
+  /** 含有任一词条的 active 资源数（实体的 asset_count） */
+  private countAssetsWithAny(names: readonly string[]): number {
+    if (names.length === 0) return 0;
+    const set = new Set(names);
+    let n = 0;
+    for (const r of this.rows) {
+      if (r.status === "active" && r.baseline.content.tags.some((x) => set.has(x))) n += 1;
+    }
+    return n;
+  }
+
+  /** 模型登记成的参考词库 */
+  private modelVocab(modelId: string): string | null {
+    return this.models.find((m) => m.model_id === modelId)?.reference_vocabulary_id ?? null;
+  }
+
+  /** 提议所属提供方的参考词库（provider_version 为 `<model_id>@<sha>`） */
+  private proposalVocab(p: ProposalRow): string | null {
+    return this.modelVocab(p.providerVersion.split("@")[0] ?? "");
+  }
+
   private providerVersion(modelId: string): string {
     return `${modelId}@${(MODEL_SHA[modelId] ?? fakeSha256(hash32(modelId))).slice(0, 12)}`;
   }
@@ -2060,6 +2480,7 @@ export class MockDb {
       }),
       nl_language: b.content.nl === null ? null : nlVerdict(b.content.nl),
       updated_at: b.updatedAt === null ? null : isoSeconds(b.updatedAt),
+      review_batch: this.baselineBatch(row),
     };
   }
 
@@ -2190,11 +2611,29 @@ export class MockDb {
       }
       this.emit({ type: "assets.changed", asset_ids: [id] });
       this.emit({ type: "library.changed" });
-      return { changed: false, baseline: this.baselineOf(row) };
+      // 抽检结论按动作记录：没有产生新修订时 verdict_revision 为当时的修订（cfe5ae7）
+      const verdict = this.recordBatchVerdict(row, body.action, {
+        state: b.state,
+        key: b.key,
+        sampledBy: b.sampledBy ?? null,
+      });
+      this.syncAssetIssues([row]);
+      this.flushIssues();
+      return { changed: false, baseline: this.baselineOf(row), batch_verdict: verdict };
     }
     let newTerms = 0;
     for (const t of content.tags) {
-      if (this.terms.ensureUnknown(t).created) newTerms += 1;
+      // 新词条的分类先看本次接受的提议条目所属提供方的参考词库（plan §3.4.5）
+      const prefer = (row.proposals ?? [])
+        .filter(
+          (p) =>
+            p.kind === "tags" &&
+            p.status === "pending" &&
+            p.entries.some((e) => e.op === "add" && e.tag === t),
+        )
+        .map((p) => this.proposalVocab(p))
+        .filter((v): v is string => v !== null);
+      if (this.terms.ensureForCommit(t, prefer).created) newTerms += 1;
     }
     this.terms.adjustUsage(b.content.tags, content.tags);
     const accepted = new Set<string>();
@@ -2216,6 +2655,7 @@ export class MockDb {
     }
     const now = Date.now();
     const revision = b.revision + 1;
+    const before = { state: b.state, key: b.key, sampledBy: b.sampledBy ?? null };
     history.push({
       revision,
       action: recAction,
@@ -2227,7 +2667,10 @@ export class MockDb {
       createdAt: now,
     });
     Object.assign(b, { revision, state, protected: prot, content, key, updatedAt: now });
+    const verdict = this.recordBatchVerdict(row, body.action, before);
     this.version += 1;
+    this.syncAssetIssues([row]);
+    this.syncTermIssues();
     this.emit({ type: "baseline.changed", items: [{ asset_id: id, revision }] });
     this.emit({ type: "assets.changed", asset_ids: [id] });
     this.emit({ type: "library.changed" });
@@ -2236,7 +2679,8 @@ export class MockDb {
     if ([...this.collections.values()].some((c) => c.kind === "smart")) {
       this.emit({ type: "collections.changed" });
     }
-    return { changed: true, baseline: this.baselineOf(row) };
+    this.flushIssues();
+    return { changed: true, baseline: this.baselineOf(row), batch_verdict: verdict };
   }
 
   private revisionSummary(rec: RevisionRec): RevisionSummary {
@@ -2336,7 +2780,8 @@ export class MockDb {
         key: e.key,
         op: e.op === "remove" ? "remove" : "add",
         tag: e.tag ?? "",
-        category: this.terms.categoryOf(e.tag ?? ""),
+        category: this.terms.proposalCategory(e.tag ?? "", this.proposalVocab(p)),
+        in_library: this.terms.resolveRow(e.tag ?? "") !== undefined,
         confidence: e.confidence,
         resolution: e.resolution,
       })),
@@ -2378,6 +2823,9 @@ export class MockDb {
     this.emit({ type: "proposals.changed", asset_ids: [p.assetId] });
     this.emit({ type: "assets.changed", asset_ids: [p.assetId] });
     this.emit({ type: "library.changed" });
+    const owner = this.byId.get(p.assetId);
+    if (owner) this.syncAssetIssues([owner]);
+    this.flushIssues();
     return this.toProposal(p);
   }
 
@@ -2400,7 +2848,9 @@ export class MockDb {
       const seen = new Set<string>();
       for (const t of [...out.tags].sort((x, y) => y.score - x.score)) {
         if (t.score < (t.category === "character" ? th.character : th.general)) continue;
-        const name = this.terms.resolveRow(t.name)?.name ?? t.name;
+        const name =
+          this.terms.resolveForProvider(t.name, this.modelVocab(pv.split("@")[0] ?? ""))?.name ??
+          t.name;
         if (seen.has(name) || b.content.tags.includes(name)) continue;
         seen.add(name);
         entries.push({
@@ -2470,10 +2920,1163 @@ export class MockDb {
 
   patchTerm(id: number, body: Parameters<TermStore["patch"]>[1]) {
     const term = this.terms.patch(id, body);
-    // 别名与蕴含关系影响按词条筛选的结果
+    // 别名、蕴含、弃用与镜像影响筛选与补全
+    this.afterTermsChanged();
+    return term;
+  }
+
+  // ---------- M2b · 词表、参考词库、等价与实体 ----------
+
+  /** 资源库词表变化：筛选结果与问题条件随之变化 */
+  private afterTermsChanged() {
     this.version += 1;
     this.emit({ type: "terms.changed" });
-    return term;
+    this.onTermsChanged();
+  }
+
+  /** 词表变化后重新判断 unknown_terms 问题 */
+  private onTermsChanged() {
+    this.syncTermIssues();
+    this.flushIssues();
+  }
+
+  /** 参考词库变化后：unknown 词条按参考词库补全分类，推送事件 */
+  private afterReferencesChanged() {
+    const changed = this.terms.completeUnknown();
+    this.emit({ type: "reference_vocabularies.changed" });
+    if (changed.length > 0) this.afterTermsChanged();
+  }
+
+  referenceVocabularies(): ReferenceVocabularyList {
+    return { items: this.terms.refs.ordered().map((v) => this.terms.refs.vocabulary(v)) };
+  }
+
+  referenceVocabulary(id: string): ReferenceVocabulary {
+    return this.terms.refs.vocabulary(this.terms.refs.vocab(id));
+  }
+
+  importReferenceVocabulary(file: Uint8Array, fileName: string, raw: unknown): ReferenceVocabulary {
+    if (file.byteLength > 64 * 1024 * 1024) {
+      throw new MockHttpError(413, "payload_too_large", "file too large");
+    }
+    const o = raw as Partial<ReferenceVocabularyImport> | null;
+    const name = typeof o?.name === "string" ? o.name.trim() : "";
+    if (!o || !name || name.length > 120) throw new MockHttpError(400, "invalid_request", "name");
+    if (o.format !== "csv" && o.format !== "json" && o.format !== "lines") {
+      throw new MockHttpError(400, "invalid_request", "format");
+    }
+    if (
+      o.category_preset !== undefined &&
+      o.category_preset !== "booru" &&
+      o.category_preset !== "none"
+    ) {
+      throw new MockHttpError(400, "invalid_request", "category_preset");
+    }
+    if ([...this.terms.refs.vocabs.values()].some((v) => v.name === name)) {
+      throw new MockHttpError(409, "conflict", "name exists");
+    }
+    const options = { ...o, name, format: o.format } as ReferenceVocabularyImport;
+    const entries = this.terms.refs.parse(new TextDecoder().decode(file), options);
+    const now = Date.now();
+    const v = this.terms.refs.add({
+      id: this.newUlid(now),
+      name,
+      origin: { kind: "file", model_id: null, file_name: fileName || null, format: o.format },
+      enabled: o.enabled ?? true,
+      preset: o.category_preset ?? "booru",
+      entries,
+      note: o.note ?? null,
+      at: now,
+    });
+    this.afterReferencesChanged();
+    return this.terms.refs.vocabulary(v);
+  }
+
+  patchReferenceVocabulary(id: string, body: ReferenceVocabularyPatch): ReferenceVocabulary {
+    const v = this.terms.refs.patch(id, body, Date.now());
+    this.afterReferencesChanged();
+    return this.terms.refs.vocabulary(v);
+  }
+
+  orderReferenceVocabularies(body: ReferenceVocabularyOrder): ReferenceVocabularyList {
+    this.terms.refs.order(body?.vocabulary_ids);
+    this.afterReferencesChanged();
+    return this.referenceVocabularies();
+  }
+
+  deleteReferenceVocabulary(id: string) {
+    const removed = this.terms.refs.remove(id);
+    this.terms.dropReferences(removed);
+    this.emit({ type: "reference_vocabularies.changed" });
+    this.afterTermsChanged();
+  }
+
+  referenceTerms(p: {
+    q: string | null;
+    vocabIds: string[] | null;
+    categories: TermCategory[] | null;
+    limit: number;
+    cursor: string | null;
+  }): ReferenceTermPage {
+    const refs = this.terms.refs;
+    // 任一 vocabulary_id 不存在时 404
+    for (const id of p.vocabIds ?? []) refs.vocab(id);
+    let rows: RefTermRow[];
+    let next: string | null = null;
+    if (p.q !== null) {
+      if (p.limit > 50) throw new MockHttpError(400, "invalid_request", "limit > 50 with q");
+      rows = refs.suggest(p.q, p.vocabIds, p.categories, p.limit);
+    } else {
+      if (p.vocabIds?.length !== 1) {
+        throw new MockHttpError(400, "invalid_request", "vocabulary_id");
+      }
+      const page = refs.browse(p.vocabIds[0] ?? "", p.categories, p.limit, p.cursor);
+      rows = page.rows;
+      next = page.next;
+    }
+    return {
+      items: rows.map((r) => ({
+        reference_term_id: r.id,
+        vocabulary_id: r.vocabId,
+        vocabulary_name: refs.vocabs.get(r.vocabId)?.name ?? "",
+        name: r.name,
+        category: refs.termCategory(r),
+        count: r.count,
+        library_term: this.terms.libraryTermForRef(r),
+      })),
+      next_cursor: next,
+    };
+  }
+
+  addEquivalence(body: EquivalenceCreate): EquivalenceGroup {
+    if (!body || typeof body !== "object") throw new MockHttpError(400, "invalid_request", "body");
+    const g = this.terms.addEquivalence(body.a, body.b);
+    this.afterTermsChanged();
+    return g;
+  }
+
+  removeEquivalence(body: EquivalenceRemove): EquivalenceRemoveResult {
+    if (!body || typeof body !== "object") throw new MockHttpError(400, "invalid_request", "body");
+    const group = this.terms.removeEquivalence(body.member);
+    this.afterTermsChanged();
+    return { group };
+  }
+
+  equivalenceGroup(id: string): EquivalenceGroup {
+    return this.terms.groupView(id);
+  }
+
+  /** 统一的代表词条与其它资源库成员；representative 不是组中的资源库词条时 400 */
+  private unifyMembers(groupId: string, body: TermUnifyRequest) {
+    const members = this.terms.groupLibraryTerms(groupId);
+    // 不存在或不在组中都是 400（1cc23da）
+    const rep = members.find((m) => m.id === body?.representative);
+    if (!rep) {
+      throw new MockHttpError(400, "invalid_request", "representative", { path: "representative" });
+    }
+    return { rep, others: members.filter((m) => m.id !== rep.id) };
+  }
+
+  unifyPreview(groupId: string, body: TermUnifyRequest): TermUnifyPreview {
+    const { rep, others } = this.unifyMembers(groupId, body);
+    const names = new Set(others.map((o) => o.name));
+    const touched = new Set<string>();
+    let openBatch = 0;
+    const rewrites = others.map((o) => {
+      const c = { total: 0, trashed: 0, draft: 0, derived: 0, sampled: 0, verified: 0 };
+      for (const r of this.rows) {
+        if (r.deleted || !r.baseline.content.tags.includes(o.name)) continue;
+        c.total += 1;
+        if (r.status === "trashed") c.trashed += 1;
+        else if (r.baseline.state !== "empty") c[r.baseline.state] += 1;
+      }
+      return { term: this.terms.brief(o), ...c };
+    });
+    for (const r of this.rows) {
+      if (r.deleted || !r.baseline.content.tags.some((t) => names.has(t))) continue;
+      touched.add(r.id);
+      if (this.openBatchOf(r) !== null) openBatch += 1;
+    }
+    return {
+      group: this.terms.groupView(groupId),
+      representative: this.terms.brief(rep),
+      rewrites,
+      total: touched.size,
+      open_batch_members: openBatch,
+    };
+  }
+
+  unifyTerms(groupId: string, body: TermUnifyRequest): Job {
+    const { rep, others } = this.unifyMembers(groupId, body);
+    if (others.length === 0) throw new MockHttpError(409, "conflict", "nothing to unify");
+    for (const j of this.jobs.values()) {
+      if (
+        j.unify?.groupId === groupId &&
+        (j.job.status === "queued" || j.job.status === "running")
+      ) {
+        throw new MockHttpError(409, "conflict", "unify running");
+      }
+    }
+    if (body.deprecate_others && rep.deprecated) {
+      throw new MockHttpError(409, "conflict", "representative is deprecated");
+    }
+    if (body.deprecate_others) {
+      // 只在 deprecate_others 为 true 时（a1a8729）：组外以这些词条为替代的词条，替代改为 representative。
+      // 先改替代，下面的弃用才不会因「仍是其它词条的替代」而冲突；为 false 时它们不弃用、仍是有效的替代，不动词表
+      const otherIds = new Set(others.map((o) => o.id));
+      for (const t of [...this.terms.all()]) {
+        if (t.replacedBy !== null && otherIds.has(t.replacedBy) && !otherIds.has(t.id)) {
+          this.terms.patch(t.id, { replaced_by: rep.id });
+        }
+      }
+      for (const o of others) {
+        this.terms.patch(o.id, { deprecated: true, replaced_by: rep.id });
+      }
+      this.afterTermsChanged();
+    }
+    const names = new Set(others.map((o) => o.name));
+    const rows = this.rows.filter(
+      (r) => !r.deleted && r.baseline.content.tags.some((t) => names.has(t)),
+    );
+    const job = this.baseJob("term_unify", rep.name, Date.now());
+    const items: JobItem[] = rows.map((r) => ({
+      item_key: r.id,
+      label: r.title,
+      status: "pending",
+      error: null,
+      asset_id: r.id,
+    }));
+    const work: WorkItem[] = rows.map((r) => ({ kind: "unify", key: r.id, assetId: r.id }));
+    job.progress.total = items.length;
+    const jr = this.putJob(job, items, work, null);
+    jr.unify = { groupId, representative: rep.name, others: names, rewritten: 0, skipped: 0 };
+    if (items.length === 0) {
+      this.finishJob(jr, "done");
+      return this.snap(jr);
+    }
+    this.enqueue(jr);
+    return this.snap(jr);
+  }
+
+  /** 统一一个资源：其它成员换成代表词条，重复时保留靠前的位置；状态与 protected 不变（plan §3.4.4） */
+  private unifyItem(j: JobRow, item: JobItem, id: string, changed: string[]) {
+    const u = j.unify;
+    const row = this.byId.get(id);
+    if (!u || !row || row.deleted) {
+      if (u) u.skipped += 1;
+      item.status = "skipped";
+      j.job.progress.skipped += 1;
+      return;
+    }
+    const b = row.baseline;
+    const swap = (names: readonly string[]) => {
+      const out: string[] = [];
+      for (const n of names) {
+        const v = u.others.has(n) ? u.representative : n;
+        if (!out.includes(v)) out.push(v);
+      }
+      return out;
+    };
+    if (!b.content.tags.some((t) => u.others.has(t))) {
+      u.skipped += 1;
+      item.status = "done";
+      j.job.progress.done += 1;
+      return;
+    }
+    const rewritten: BaselineContent = {
+      ...structuredClone(b.content),
+      tags: swap(b.content.tags),
+      items: b.content.items.map((it) => ({ ...it, terms: swap(it.terms) })),
+    };
+    // 改写后的内容按提交的规则校验；不合法时计入 progress.failed（1cc23da）
+    let content: BaselineContent;
+    try {
+      content = normalizeContent(rewritten, this.terms, { width: row.width, height: row.height });
+    } catch (e) {
+      item.status = "failed";
+      item.error = {
+        code: "invalid_request",
+        message: e instanceof Error ? e.message : "invalid content",
+      };
+      j.job.progress.failed += 1;
+      return;
+    }
+    this.terms.adjustUsage(b.content.tags, content.tags);
+    const history = this.historyOf(row);
+    const now = Date.now();
+    const revision = b.revision + 1;
+    history.push({
+      revision,
+      action: "term_unify",
+      actor: "human",
+      state: b.state,
+      protected: b.protected,
+      proposalIds: [],
+      content,
+      createdAt: now,
+    });
+    Object.assign(b, { revision, content, key: canonical(content), updatedAt: now });
+    this.onUnifyRewrite(row);
+    u.rewritten += 1;
+    item.status = "done";
+    j.job.progress.done += 1;
+    changed.push(id);
+    this.queueJobEvents(j, id, revision, null);
+  }
+
+  /** 统一改写开放批次成员时更新入批修订：拼写统一不影响资格与结论 */
+  private onUnifyRewrite(row: AssetRow) {
+    const b = this.openBatchOf(row);
+    const m = b ? this.batches.get(b)?.byAsset.get(row.id) : undefined;
+    if (m) {
+      m.entryRevision = row.baseline.revision;
+      m.entryKey = row.baseline.key;
+    }
+  }
+
+  /** 资源所在的 open 批次 */
+  private openBatchOf(row: AssetRow): string | null {
+    return row.baseline.openBatch ?? null;
+  }
+
+  entities(
+    kinds: EntityKind[] | null,
+    contains: string | null,
+    limit: number,
+    cursor: string | null,
+  ): EntityPage {
+    return this.terms.listEntities(kinds, contains, limit, cursor);
+  }
+
+  entity(id: string): Entity {
+    return this.terms.getEntity(id);
+  }
+
+  private afterEntitiesChanged() {
+    this.emit({ type: "entities.changed" });
+    this.afterTermsChanged();
+  }
+
+  createEntity(body: EntityCreate): Entity {
+    const e = this.terms.createEntity(body);
+    this.afterEntitiesChanged();
+    return e;
+  }
+
+  patchEntity(id: string, body: EntityPatch): Entity {
+    const e = this.terms.patchEntity(id, body);
+    this.afterEntitiesChanged();
+    return e;
+  }
+
+  deleteEntity(id: string) {
+    this.terms.deleteEntity(id);
+    this.afterEntitiesChanged();
+  }
+
+  // ---------- M2b · 问题队列 ----------
+
+  /** 资源的 open 问题数（M2b 中即 pending_proposals 问题） */
+  private issueCount(row: AssetRow): number {
+    return this.issues.isOpen("pending_proposals", row.id) ? 1 : 0;
+  }
+
+  /** pending_proposals 的条件：active ∧ verified / sampled ∧ 有 pending 提议（plan §3.4.2） */
+  private syncAssetIssues(rows: readonly AssetRow[]) {
+    const now = Date.now();
+    const changed: string[] = [];
+    for (const row of rows) {
+      if (!row || row.deleted) continue;
+      const cond =
+        row.status === "active" &&
+        (row.baseline.state === "verified" || row.baseline.state === "sampled") &&
+        this.pendingCount(row) > 0;
+      const before = this.issues.currentOf("pending_proposals", row.id);
+      const beforeStatus = before?.status;
+      this.issues.sync("pending_proposals", row.id, cond, now);
+      if (this.issues.currentOf("pending_proposals", row.id)?.status !== beforeStatus) {
+        changed.push(row.id);
+      }
+    }
+    if (changed.length > 0) {
+      this.issuesDirty = true;
+      this.changed(changed);
+    }
+  }
+
+  /** unknown_terms 的条件：分类为 unknown ∧ usage > 0 */
+  private syncTermIssues() {
+    const now = Date.now();
+    let changed = false;
+    for (const t of this.terms.all()) {
+      const cond = t.category === "unknown" && t.usage > 0;
+      const before = this.issues.currentOf("unknown_terms", String(t.id));
+      if (!cond && !before) continue;
+      const beforeStatus = before?.status;
+      this.issues.sync("unknown_terms", String(t.id), cond, now);
+      if (this.issues.currentOf("unknown_terms", String(t.id))?.status !== beforeStatus) {
+        changed = true;
+      }
+    }
+    if (changed) this.issuesDirty = true;
+  }
+
+  /** batch_defects 的条件：passed ∧ defects ≥ 3 ∧ 缺陷率 > defect_threshold */
+  private syncBatchDefects(b: BatchRow) {
+    const promoted = b.members.filter((m) => m.promotion === "promoted").length;
+    const cond =
+      b.status === "passed" &&
+      b.defects >= 3 &&
+      promoted > 0 &&
+      b.defects / promoted > b.defectThreshold;
+    if (this.issues.sync("batch_defects", b.id, cond, Date.now())) this.issuesDirty = true;
+  }
+
+  private syncAllIssues(now: number) {
+    for (const row of this.rows) {
+      const cond =
+        row.status === "active" &&
+        (row.baseline.state === "verified" || row.baseline.state === "sampled") &&
+        this.pendingCount(row) > 0;
+      if (cond) this.issues.sync("pending_proposals", row.id, true, now);
+    }
+    this.syncTermIssues();
+  }
+
+  private flushIssues() {
+    if (!this.issuesDirty) return;
+    this.issuesDirty = false;
+    this.version += 1;
+    this.emit({ type: "issues.changed" });
+    this.emit({ type: "library.changed" });
+  }
+
+  private issueView(r: IssueRow): Issue | null {
+    const common = {
+      issue_id: r.id,
+      status: r.status,
+      resolved_by: r.resolvedBy,
+      created_at: isoSeconds(r.createdAt),
+      updated_at: isoSeconds(r.updatedAt),
+      closed_at: r.closedAt === null ? null : isoSeconds(r.closedAt),
+    };
+    switch (r.kind) {
+      case "pending_proposals": {
+        const row = this.byId.get(r.subject);
+        if (!row || row.deleted) return null;
+        return {
+          ...common,
+          kind: "pending_proposals",
+          asset: {
+            asset_id: row.id,
+            title: row.title,
+            review_state: row.baseline.state,
+            revision: row.baseline.revision,
+            pending_proposals: this.pendingCount(row),
+          },
+        };
+      }
+      case "unknown_terms": {
+        const t = this.terms.get(Number(r.subject));
+        if (!t) return null;
+        return { ...common, kind: "unknown_terms", term: this.terms.brief(t), usage: t.usage };
+      }
+      case "batch_failed": {
+        const b = this.batches.get(r.subject);
+        if (!b) return null;
+        const v = this.batchView(b);
+        return {
+          ...common,
+          kind: "batch_failed",
+          batch: { batch_id: b.id, title: b.title, status: b.status },
+          // 决定时的快照（7a00ee5）
+          pass_rate: v.pass_rate ?? 0,
+          pass_threshold: b.passThreshold,
+        };
+      }
+      case "batch_defects": {
+        const b = this.batches.get(r.subject);
+        if (!b) return null;
+        const v = this.batchView(b);
+        return {
+          ...common,
+          kind: "batch_defects",
+          batch: { batch_id: b.id, title: b.title, status: b.status },
+          defects: v.defects,
+          promoted: v.promotion.promoted,
+          defect_rate: v.defect_rate ?? 0,
+          defect_threshold: b.defectThreshold,
+        };
+      }
+    }
+  }
+
+  listIssues(
+    kinds: IssueKind[] | null,
+    statuses: IssueStatus[] | null,
+    limit: number,
+    cursor: string | null,
+  ): IssuePage {
+    const page = this.issues.list(
+      kinds,
+      statuses ?? ["open"],
+      limit,
+      cursor,
+      (r) => this.issueView(r) !== null,
+    );
+    return {
+      items: page.rows.map((r) => this.issueView(r)).filter((x): x is Issue => x !== null),
+      next_cursor: page.next,
+    };
+  }
+
+  issueStats(): IssueStats {
+    return this.issues.stats();
+  }
+
+  private issueAction(body: IssueActionRequest, op: "dismiss" | "resolve" | "reopen"): CountResult {
+    const rows = this.issues.select(body?.selection);
+    const now = Date.now();
+    const changed =
+      op === "dismiss"
+        ? this.issues.dismiss(rows, now)
+        : op === "resolve"
+          ? this.issues.resolve(rows, now)
+          : this.issues.reopen(rows, now);
+    if (changed.length > 0) {
+      const assets = changed.filter((r) => r.kind === "pending_proposals").map((r) => r.subject);
+      this.issuesDirty = true;
+      if (assets.length > 0) this.changed(assets);
+      this.flushIssues();
+    }
+    return { count: changed.length };
+  }
+
+  dismissIssues(body: IssueActionRequest): CountResult {
+    return this.issueAction(body, "dismiss");
+  }
+
+  resolveIssues(body: IssueActionRequest): CountResult {
+    return this.issueAction(body, "resolve");
+  }
+
+  reopenIssues(body: IssueActionRequest): CountResult {
+    return this.issueAction(body, "reopen");
+  }
+
+  // ---------- M2b · 抽检批次 ----------
+
+  private requireBatch(id: string): BatchRow {
+    const b = this.batches.get(id);
+    if (!b) throw new MockHttpError(404, "not_found", "batch not found");
+    return b;
+  }
+
+  /** 抽中、尚无结论、已不是 active 的成员 */
+  /**
+   * 成员移入或移出回收站：抽中且尚无结论的成员改变 open 批次的 excluded 与 decidable（748c4a8），
+   * 推 review_batches.changed
+   */
+  private emitMemberStatusChanged(ids: readonly string[]) {
+    const batchIds = new Set<string>();
+    for (const id of ids) {
+      const open = this.byId.get(id)?.baseline.openBatch;
+      const m = open ? this.batches.get(open)?.byAsset.get(id) : undefined;
+      if (open && m?.sampled && m.verdict === "pending") batchIds.add(open);
+    }
+    if (batchIds.size > 0) this.emit({ type: "review_batches.changed", batch_ids: [...batchIds] });
+  }
+
+  /** 决定时冻结 verdicts、excluded 与 pass_rate */
+  private freeze(b: BatchRow, view: ReviewBatch) {
+    b.frozen = {
+      pending: view.verdicts.pending,
+      pass: view.verdicts.pass,
+      fixed: view.verdicts.fixed,
+      excluded: view.excluded,
+      passRate: view.pass_rate,
+    };
+  }
+
+  private isExcluded(m: BatchMember): boolean {
+    if (!m.sampled || m.verdict !== "pending") return false;
+    if (m.purged) return true;
+    const row = this.byId.get(m.assetId);
+    return !row || row.deleted || row.status !== "active";
+  }
+
+  batchView(b: BatchRow): ReviewBatch {
+    let pass = 0;
+    let fixed = 0;
+    let pending = 0;
+    let excluded = 0;
+    let promoted = 0;
+    let skipped = 0;
+    let revoked = 0;
+    let stillSampled = 0;
+    for (const m of b.members) {
+      if (m.sampled) {
+        if (m.verdict === "pass") pass += 1;
+        else if (m.verdict === "fixed") fixed += 1;
+        else {
+          // pending 含 excluded：pending + pass + fixed = sampled_count（cfe5ae7）
+          pending += 1;
+          if (this.isExcluded(m)) excluded += 1;
+        }
+      }
+      if (m.promotion === "promoted") promoted += 1;
+      else if (m.promotion === "skipped") skipped += 1;
+      else if (m.promotion === "revoked") revoked += 1;
+      const row = this.byId.get(m.assetId);
+      if (
+        row &&
+        !row.deleted &&
+        row.baseline.state === "sampled" &&
+        row.baseline.sampledBy === b.id
+      ) {
+        stillSampled += 1;
+      }
+    }
+    // revoked 的成员也曾升级
+    promoted += revoked;
+    const sampled = b.members.filter((m) => m.sampled).length;
+    // 决定之后冻结（cfe5ae7）：之后成员进出回收站不再改变 verdicts、excluded 与 pass_rate
+    if (b.frozen) {
+      ({ pending, pass, fixed, excluded } = b.frozen);
+    }
+    const S = sampled - excluded;
+    const waiting = pending - excluded;
+    const decidable =
+      b.status === "open" && S >= 1 && (waiting === 0 || (pass + waiting) / S < b.passThreshold);
+    const outcome = decidable
+      ? waiting === 0 && pass / S >= b.passThreshold
+        ? "passed"
+        : "failed"
+      : null;
+    const passRate = b.frozen ? b.frozen.passRate : pass + fixed > 0 && S > 0 ? pass / S : null;
+    const issue =
+      (this.issues.isOpen("batch_failed", b.id) && this.issues.currentOf("batch_failed", b.id)) ||
+      (this.issues.isOpen("batch_defects", b.id) && this.issues.currentOf("batch_defects", b.id)) ||
+      null;
+    return {
+      batch_id: b.id,
+      title: b.title,
+      status: b.status,
+      sample_rate: b.sampleRate,
+      sample_seed: b.seed,
+      pass_threshold: b.passThreshold,
+      defect_threshold: b.defectThreshold,
+      member_count: b.members.length,
+      sampled_count: sampled,
+      verdicts: { pending, pass, fixed },
+      excluded,
+      pass_rate: passRate,
+      decidable,
+      outcome_if_decided: outcome,
+      promotion: { promoted, skipped, revoked, still_sampled: stillSampled },
+      defects: b.defects,
+      defect_rate: promoted > 0 ? b.defects / promoted : null,
+      job_id: b.jobId,
+      issue_id: issue ? issue.id : null,
+      created_at: isoSeconds(b.createdAt),
+      decided_at: b.decidedAt === null ? null : isoSeconds(b.decidedAt),
+      closed_at: b.closedAt === null ? null : isoSeconds(b.closedAt),
+    };
+  }
+
+  private checkRate(v: unknown, path: string): number {
+    if (typeof v !== "number" || !(v > 0) || v > 1) {
+      throw new MockHttpError(400, "invalid_request", path, { path });
+    }
+    return v;
+  }
+
+  /** 选择中可以入批的资源与三类跳过（plan §3.4.1） */
+  private batchEligibility(selection: Selection) {
+    const rows = this.expand(selection);
+    const skipped = { state: 0, in_open_batch: 0, inactive: 0 };
+    // 不存在的 ID 计入 inactive（cfe5ae7）
+    if (selection.kind === "ids") skipped.inactive += new Set(selection.ids).size - rows.length;
+    const eligible: AssetRow[] = [];
+    // 每个资源只计入一类，按 inactive → in_open_batch → state 的顺序判断
+    for (const r of rows) {
+      if (r.status !== "active") skipped.inactive += 1;
+      else if (r.baseline.openBatch) skipped.in_open_batch += 1;
+      else if (r.baseline.state !== "draft" && r.baseline.state !== "derived") skipped.state += 1;
+      else eligible.push(r);
+    }
+    return { eligible, skipped };
+  }
+
+  previewBatch(body: ReviewBatchPreviewRequest): ReviewBatchPreview {
+    const rate = this.checkRate(body?.sample_rate, "sample_rate");
+    if (!body.selection) throw new MockHttpError(400, "invalid_request", "selection");
+    const { eligible, skipped } = this.batchEligibility(body.selection);
+    const n = eligible.length;
+    return {
+      eligible: n,
+      skipped,
+      sample_count: n === 0 ? 0 : sampleCount(n, rate),
+    };
+  }
+
+  createBatch(body: ReviewBatchCreate, at = Date.now()): ReviewBatch {
+    const title = typeof body?.title === "string" ? body.title.trim() : "";
+    if (!title || title.length > 120) throw new MockHttpError(400, "invalid_request", "title");
+    const rate = this.checkRate(body.sample_rate, "sample_rate");
+    const pass = this.checkRate(body.pass_threshold, "pass_threshold");
+    const defect =
+      body.defect_threshold === undefined
+        ? Math.max(decimalComplement(pass), 0.01)
+        : this.checkRate(body.defect_threshold, "defect_threshold");
+    let seed = body.sample_seed;
+    if (seed !== undefined && (typeof seed !== "string" || seed.length < 1 || seed.length > 64)) {
+      throw new MockHttpError(400, "invalid_request", "sample_seed");
+    }
+    seed ??= Array.from({ length: 16 }, () => Math.floor(this.random() * 16).toString(16)).join("");
+    if (!body.selection) throw new MockHttpError(400, "invalid_request", "selection");
+    const { eligible } = this.batchEligibility(body.selection);
+    if (eligible.length === 0) throw new MockHttpError(409, "conflict", "no eligible assets");
+    if (eligible.length > 100_000) throw new MockHttpError(400, "invalid_request", "too many");
+    const id = this.newUlid(at);
+    const s0 = seed;
+    const order = [...eligible].sort((a, b) => cmpStr(sampleKey(s0, a.id), sampleKey(s0, b.id)));
+    const k = sampleCount(order.length, rate);
+    const members: BatchMember[] = order.map((r, i) => ({
+      assetId: r.id,
+      sampled: i < k,
+      rank: i,
+      entryRevision: r.baseline.revision,
+      entryKey: r.baseline.key,
+      entryProtected: r.baseline.protected,
+      verdict: i < k ? "pending" : null,
+      verdictRevision: null,
+      promotion: null,
+      defect: false,
+      purged: false,
+    }));
+    const b: BatchRow = {
+      id,
+      title,
+      status: "open",
+      sampleRate: rate,
+      seed,
+      passThreshold: pass,
+      defectThreshold: defect,
+      members,
+      byAsset: new Map(members.map((m) => [m.assetId, m])),
+      createdAt: at,
+      decidedAt: null,
+      frozen: null,
+      closedAt: null,
+      jobId: null,
+      defects: 0,
+    };
+    this.batches.set(id, b);
+    for (const r of eligible) r.baseline.openBatch = id;
+    this.version += 1;
+    this.emit({ type: "review_batches.changed", batch_ids: [id] });
+    this.changed(eligible.length <= 1000 ? eligible.map((r) => r.id) : null);
+    return this.batchView(b);
+  }
+
+  getBatch(id: string): ReviewBatch {
+    return this.batchView(this.requireBatch(id));
+  }
+
+  listBatches(
+    statuses: ReviewBatchStatus[] | null,
+    limit: number,
+    cursor: string | null,
+  ): ReviewBatchPage {
+    const rows = [...this.batches.values()]
+      .filter((b) => !statuses || statuses.includes(b.status))
+      .sort((a, b) => b.createdAt - a.createdAt || cmpStr(b.id, a.id));
+    // 游标为排序键（创建时间、batch_id）：上一页的最后一项不再符合筛选时仍能接着翻
+    let start = 0;
+    if (cursor !== null) {
+      const key = decodeKey(cursor);
+      if (!key || typeof key[0] !== "number" || typeof key[1] !== "string") {
+        throw new MockHttpError(400, "invalid_request", "cursor");
+      }
+      const [at, id] = key as [number, string];
+      start = rows.findIndex(
+        (b) => b.createdAt < at || (b.createdAt === at && cmpStr(b.id, id) < 0),
+      );
+      if (start < 0) start = rows.length;
+    }
+    const slice = rows.slice(start, start + limit);
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map((b) => this.batchView(b)),
+      next_cursor:
+        start + limit < rows.length && last ? encodeKey([last.createdAt, last.id]) : null,
+    };
+  }
+
+  batchMembers(
+    id: string,
+    sampled: boolean | null,
+    verdicts: BatchVerdict[] | null,
+    limit: number,
+    cursor: string | null,
+  ): ReviewBatchMemberPage {
+    const b = this.requireBatch(id);
+    const rows = b.members
+      .filter(
+        (m) =>
+          (sampled === null || m.sampled === sampled) &&
+          (!verdicts || !m.sampled || (m.verdict !== null && verdicts.includes(m.verdict))),
+      )
+      .sort((x, y) => Number(y.sampled) - Number(x.sampled) || cmpStr(x.assetId, y.assetId));
+    // 游标为排序键（抽中在前、asset_id）：上一页的最后一项不再符合筛选（例如有了结论）时仍能接着翻
+    let start = 0;
+    if (cursor !== null) {
+      const m = /^([01]):([^:]+)$/.exec(cursor);
+      if (!m) throw new MockHttpError(400, "invalid_request", "cursor");
+      const rank = Number(m[1]);
+      const asset = m[2] ?? "";
+      start = rows.findIndex((x) => {
+        const r = x.sampled ? 0 : 1;
+        return r > rank || (r === rank && cmpStr(x.assetId, asset) > 0);
+      });
+      if (start < 0) start = rows.length;
+    }
+    const slice = rows.slice(start, start + limit);
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map((m) => ({
+        asset_id: m.assetId,
+        // 已清除的成员：标题为空串（19ec86a）
+        title: m.purged ? "" : (this.byId.get(m.assetId)?.title ?? ""),
+        purged: m.purged,
+        sampled: m.sampled,
+        entry_revision: m.entryRevision,
+        entry_protected: m.entryProtected,
+        verdict: m.sampled ? m.verdict : null,
+        verdict_revision: m.verdictRevision,
+        promotion: m.promotion,
+      })),
+      next_cursor:
+        start + limit < rows.length && last ? `${last.sampled ? 0 : 1}:${last.assetId}` : null,
+    };
+  }
+
+  /** 决定、取消之后成员不再占用 open 批次的名额 */
+  private releaseMembers(b: BatchRow) {
+    for (const m of b.members) {
+      const row = this.byId.get(m.assetId);
+      if (row && row.baseline.openBatch === b.id) row.baseline.openBatch = null;
+    }
+  }
+
+  decideBatch(id: string): ReviewBatch {
+    const b = this.requireBatch(id);
+    const view = this.batchView(b);
+    if (!view.decidable || !view.outcome_if_decided) {
+      throw new MockHttpError(409, "conflict", "batch is not decidable");
+    }
+    b.status = view.outcome_if_decided;
+    b.decidedAt = Date.now();
+    this.freeze(b, view);
+    this.releaseMembers(b);
+    if (b.status === "passed") {
+      const members = b.members.filter((m) => !m.sampled);
+      b.jobId = this.startBatchJob(
+        b,
+        "promote",
+        members.map((m) => m.assetId),
+      );
+    } else {
+      this.issues.openManual("batch_failed", b.id, Date.now());
+      this.issuesDirty = true;
+    }
+    this.version += 1;
+    this.emit({ type: "review_batches.changed", batch_ids: [b.id] });
+    this.flushIssues();
+    return this.batchView(b);
+  }
+
+  cancelBatch(id: string): ReviewBatch {
+    const b = this.requireBatch(id);
+    if (b.status !== "open") throw new MockHttpError(409, "conflict", "batch is not open");
+    b.status = "cancelled";
+    b.closedAt = Date.now();
+    this.releaseMembers(b);
+    this.version += 1;
+    this.emit({ type: "review_batches.changed", batch_ids: [b.id] });
+    return this.batchView(b);
+  }
+
+  revokeBatch(id: string): ReviewBatch {
+    const b = this.requireBatch(id);
+    if (b.status !== "passed") throw new MockHttpError(409, "conflict", "batch is not passed");
+    const job = b.jobId ? this.jobs.get(b.jobId) : undefined;
+    if (job && (job.job.status === "queued" || job.job.status === "running")) {
+      throw new MockHttpError(409, "conflict", "promotion in progress");
+    }
+    b.status = "revoked";
+    b.closedAt = Date.now();
+    const targets = b.members
+      .filter((m) => {
+        const row = this.byId.get(m.assetId);
+        return (
+          row && !row.deleted && row.baseline.state === "sampled" && row.baseline.sampledBy === b.id
+        );
+      })
+      .map((m) => m.assetId);
+    b.jobId = this.startBatchJob(b, "revoke", targets);
+    // 撤销时本批次的 batch_defects 问题自动解决
+    if (this.issues.sync("batch_defects", b.id, false, Date.now())) this.issuesDirty = true;
+    this.version += 1;
+    this.emit({ type: "review_batches.changed", batch_ids: [b.id] });
+    this.flushIssues();
+    return this.batchView(b);
+  }
+
+  private startBatchJob(b: BatchRow, op: "promote" | "revoke", assetIds: string[]): string {
+    const job = this.baseJob(
+      op === "promote" ? "review_promote" : "review_revoke",
+      b.title,
+      Date.now(),
+    );
+    const items: JobItem[] = assetIds.map((id) => ({
+      item_key: id,
+      label: this.byId.get(id)?.title ?? id,
+      status: "pending",
+      error: null,
+      asset_id: id,
+    }));
+    const work: WorkItem[] = assetIds.map((id) => ({ kind: "batch", key: id, assetId: id }));
+    job.progress.total = items.length;
+    const jr = this.putJob(job, items, work, null);
+    jr.batch = { batchId: b.id, op, changed: 0, skipped: 0 };
+    if (items.length === 0) this.finishJob(jr, "done");
+    else this.enqueue(jr);
+    return job.job_id;
+  }
+
+  /** 升级或撤销一个成员（plan §3.4.1） */
+  private batchItem(j: JobRow, item: JobItem, id: string, changed: string[]) {
+    const st = j.batch;
+    const b = st ? this.batches.get(st.batchId) : undefined;
+    const m = b?.byAsset.get(id);
+    const row = this.byId.get(id);
+    const skip = () => {
+      if (st) st.skipped += 1;
+      if (m && st?.op === "promote") m.promotion = "skipped";
+      item.status = "done";
+      j.job.progress.done += 1;
+    };
+    // 已清除的成员不会被升级（同一 asset_id 再导入的资源也不是成员）
+    if (!st || !b || !m || m.purged || !row || row.deleted) return skip();
+    const rb = row.baseline;
+    if (st.op === "promote") {
+      // 处理到该成员时判断：不是其它 open 批次的成员（cfe5ae7）
+      const eligible =
+        row.status === "active" &&
+        rb.revision === m.entryRevision &&
+        (rb.state === "draft" || rb.state === "derived") &&
+        (rb.openBatch === null || rb.openBatch === undefined);
+      if (!eligible) return skip();
+      this.writeSystemRevision(row, "batch_pass", `batch:${b.id}`, "sampled", false);
+      rb.sampledBy = b.id;
+      m.promotion = "promoted";
+    } else {
+      if (rb.state !== "sampled" || rb.sampledBy !== b.id) return skip();
+      this.writeSystemRevision(row, "batch_revoke", `batch:${b.id}`, "draft", m.entryProtected);
+      rb.sampledBy = null;
+      m.promotion = "revoked";
+    }
+    st.changed += 1;
+    item.status = "done";
+    j.job.progress.done += 1;
+    changed.push(id);
+    this.syncAssetIssues([row]);
+    this.queueJobEvents(j, id, rb.revision, b.id);
+  }
+
+  /** 抽检与统一任务的事件先记下，随任务的节奏合并推送（flushJobEvents） */
+  private queueJobEvents(j: JobRow, assetId: string, revision: number, batchId: string | null) {
+    j.pending ??= { baseline: new Map(), batches: new Set() };
+    j.pending.baseline.set(assetId, revision);
+    if (batchId) j.pending.batches.add(batchId);
+  }
+
+  private flushJobEvents(j: JobRow) {
+    const p = j.pending;
+    if (!p) return;
+    if (p.baseline.size > 0) {
+      this.emit({
+        type: "baseline.changed",
+        items:
+          p.baseline.size > 1000
+            ? []
+            : [...p.baseline].map(([asset_id, revision]) => ({ asset_id, revision })),
+      });
+      p.baseline.clear();
+    }
+    if (p.batches.size > 0) {
+      this.emit({ type: "review_batches.changed", batch_ids: [...p.batches] });
+      p.batches.clear();
+    }
+  }
+
+  /** 内容不变、状态改变的系统修订（批次升级与撤销） */
+  private writeSystemRevision(
+    row: AssetRow,
+    action: RevisionAction,
+    actor: string,
+    state: ReviewState,
+    prot: boolean,
+  ) {
+    const b = row.baseline;
+    const history = this.historyOf(row);
+    const now = Date.now();
+    const revision = b.revision + 1;
+    history.push({
+      revision,
+      action,
+      actor,
+      state,
+      protected: prot,
+      proposalIds: [],
+      content: structuredClone(b.content),
+      createdAt: now,
+    });
+    Object.assign(b, { revision, state, protected: prot, updatedAt: now });
+    this.version += 1;
+  }
+
+  /** 抽检任务的结果 */
+  private finishBatchJob(j: JobRow) {
+    const st = j.batch;
+    if (j.job.kind === "review_promote" || j.job.kind === "review_revoke") {
+      j.job.result = { kind: j.job.kind, changed: st?.changed ?? 0, skipped: st?.skipped ?? 0 };
+    }
+    if (st) {
+      const b = this.batches.get(st.batchId);
+      if (b) this.syncBatchDefects(b);
+      this.emit({ type: "review_batches.changed", batch_ids: [st.batchId] });
+    }
+    this.flushIssues();
+  }
+
+  /**
+   * 人工提交的批次结论与事后缺陷（plan §3.4.1），在写入新修订之后调用：
+   * 抽中、pending 的成员：结果为 verified 时按内容与入批时比较记 pass / fixed，clear 记 fixed，存草稿不记；
+   * sampled 资源的内容被人工改变：记一次事后缺陷
+   */
+  private recordBatchVerdict(
+    row: AssetRow,
+    action: BaselineCommit["action"],
+    before: { state: ReviewState; key: string; sampledBy: string | null },
+  ): "pass" | "fixed" | null {
+    const b = row.baseline;
+    let verdict: "pass" | "fixed" | null = null;
+    const open = b.openBatch ? this.batches.get(b.openBatch) : undefined;
+    const m = open?.byAsset.get(row.id);
+    if (open && m?.sampled && m.verdict === "pending") {
+      // 按动作记录（748c4a8）：verify、revert 与 clear 都记录，结果因内容为空而是 empty 时同样记录
+      if (action === "verify" || action === "revert" || action === "clear") {
+        verdict = b.key === m.entryKey ? "pass" : "fixed";
+      }
+      if (verdict) {
+        m.verdict = verdict;
+        m.verdictRevision = b.revision;
+        this.emit({ type: "review_batches.changed", batch_ids: [open.id] });
+      }
+    }
+    if (before.state === "sampled" && before.sampledBy) {
+      const batch = this.batches.get(before.sampledBy);
+      const bm = batch?.byAsset.get(row.id);
+      if (batch && bm && before.key !== b.key && !bm.defect) {
+        bm.defect = true;
+        batch.defects += 1;
+        this.syncBatchDefects(batch);
+        this.emit({ type: "review_batches.changed", batch_ids: [batch.id] });
+      }
+      if (b.state !== "sampled") b.sampledBy = null;
+    }
+    return verdict;
+  }
+
+  /** Baseline.review_batch：所在的 open 批次，否则使它升为 sampled 的批次 */
+  private baselineBatch(row: AssetRow): BaselineReviewBatch | null {
+    const b = row.baseline;
+    const id = b.openBatch ?? (b.state === "sampled" ? b.sampledBy : null);
+    const batch = id ? this.batches.get(id) : undefined;
+    const m = batch?.byAsset.get(row.id);
+    if (!batch || !m || m.purged) return null;
+    return {
+      batch_id: batch.id,
+      title: batch.title,
+      status: batch.status,
+      sampled: m.sampled,
+      verdict: m.sampled ? m.verdict : null,
+      entry_revision: m.entryRevision,
+    };
+  }
+
+  /** 预置批次：一个已通过（未抽中的成员升为 sampled）与一个 open（部分结论） */
+  private seedBatches(now: number) {
+    // 取最早导入的草稿：资源库默认按导入时间倒序，最前面的草稿留给交互（走查从那里发起批次）
+    const drafts = this.rows
+      .filter((r) => r.status === "active" && r.baseline.state === "draft" && !r.baseline.openBatch)
+      .reverse();
+    if (drafts.length < 260) return;
+    const passed = this.createBatch(
+      {
+        title: "雨夜街景 · 第一批",
+        selection: { kind: "ids", ids: drafts.slice(0, 40).map((r) => r.id) },
+        sample_rate: 0.1,
+        pass_threshold: 0.9,
+        sample_seed: "seed-passed",
+      },
+      now - 5 * 86400_000,
+    );
+    const pb = this.batches.get(passed.batch_id);
+    if (pb) {
+      for (const m of pb.members) {
+        if (!m.sampled) continue;
+        const row = this.byId.get(m.assetId);
+        if (!row) continue;
+        this.writeSystemRevision(row, "verify", "human", "verified", false);
+        m.verdict = "pass";
+        m.verdictRevision = row.baseline.revision;
+      }
+      this.freeze(pb, this.batchView(pb));
+      pb.status = "passed";
+      pb.decidedAt = now - 4 * 86400_000;
+      this.releaseMembers(pb);
+      for (const m of pb.members) {
+        if (m.sampled) continue;
+        const row = this.byId.get(m.assetId);
+        if (!row) continue;
+        this.writeSystemRevision(row, "batch_pass", `batch:${pb.id}`, "sampled", false);
+        row.baseline.sampledBy = pb.id;
+        m.promotion = "promoted";
+      }
+    }
+    const open = this.createBatch(
+      {
+        title: "WD14 草稿抽检",
+        selection: { kind: "ids", ids: drafts.slice(40, 240).map((r) => r.id) },
+        sample_rate: 0.05,
+        pass_threshold: 0.95,
+        sample_seed: "seed-open",
+      },
+      now - 86400_000,
+    );
+    const ob = this.batches.get(open.batch_id);
+    const first = ob?.members.find((m) => m.sampled);
+    const row = first ? this.byId.get(first.assetId) : undefined;
+    if (ob && first && row) {
+      this.writeSystemRevision(row, "verify", "human", "verified", false);
+      first.verdict = "pass";
+      first.verdictRevision = row.baseline.revision;
+    }
+    this.version += 1;
   }
 
   // ---------- M2a · 标注 ----------
@@ -2581,14 +4184,6 @@ export class MockDb {
         this.loadModel(m);
         settingsChanged = true;
       }
-      if (!m.vocabulary_imported) {
-        a.importedTerms += this.terms.importTable(TAG_TABLE);
-        for (const other of this.models)
-          if (other.tag_count !== null) other.vocabulary_imported = true;
-        this.version += 1;
-        this.emit({ type: "terms.changed" });
-        settingsChanged = true;
-      }
     }
     if (settingsChanged) this.emit({ type: "settings.changed" });
     return null;
@@ -2638,16 +4233,16 @@ export class MockDb {
                     : 1
                   : y.score - x.score,
               );
-            const names = [
-              ...new Set(sel.map((t) => this.terms.resolveRow(t.name)?.name ?? t.name)),
-            ];
+            const vocab = this.modelVocab(run.modelId);
+            const resolveName = (n: string) => this.terms.resolveForProvider(n, vocab)?.name ?? n;
+            const names = [...new Set(sel.map((t) => resolveName(t.name)))];
             const before = next.tags;
             if (canonical(names) === canonical(before)) {
               a.unchanged += 1;
               continue;
             }
             const entries: EntryRow[] = sel
-              .map((t) => this.terms.resolveRow(t.name)?.name ?? t.name)
+              .map((t) => resolveName(t.name))
               .filter((n, i, arr) => arr.indexOf(n) === i && !b.content.tags.includes(n))
               .map((n) => ({
                 key: `add:${n}`,
@@ -2712,8 +4307,11 @@ export class MockDb {
     }
     if (applied.length > 0) {
       this.historyOf(row);
+      // 只有自动填充写进基准的名称才新建词条（分类取自模型的参考词库，plan §3.4.5）
+      const vocab = this.modelVocab(a.runs[0]?.modelId ?? "");
       for (const t of next.tags) {
-        if (this.terms.ensureUnknown(t).created) {
+        if (!this.terms.resolveRow(t)) {
+          this.terms.createForProvider(t, vocab);
           a.newTerms += 1;
           a.termsChanged = true;
         }
@@ -2746,6 +4344,7 @@ export class MockDb {
       a.proposalAssets.add(row.id);
       changed.push(row.id);
       this.version += 1;
+      this.syncAssetIssues([row]);
     }
     item.status = "done";
     j.job.progress.done += 1;
@@ -2797,7 +4396,9 @@ export class MockDb {
     if (a.termsChanged) {
       this.emit({ type: "terms.changed" });
       a.termsChanged = false;
+      this.syncTermIssues();
     }
+    this.flushIssues();
   }
 
   // ---------- M2a · 模型与设置 ----------

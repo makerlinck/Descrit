@@ -3,6 +3,7 @@
 // 这里显示为可移除的标记。
 import { ArrowUpDown, Check, ChevronDown, ImageIcon, Trash2, X } from "lucide-react";
 import { type ReactNode, type Ref, useRef, useState } from "react";
+import { useReviewBatch } from "../../api/review";
 import {
   ASSET_MIMES,
   ASSET_ORIGINS,
@@ -16,7 +17,7 @@ import {
   type ReviewState,
 } from "../../api/types";
 import { Popover } from "../../components/Popover";
-import { Button, cx, StateDot, uiStyles as u } from "../../components/ui";
+import { Button, cx, IssueDot, StateDot, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
 import {
   emptyFilter,
@@ -135,7 +136,9 @@ export function FilterBar({
   const stateExtras = [
     filter.protected === true ? f.protectedDraft : null,
     filter.hasPendingProposals === true ? f.pendingProposals : null,
+    filter.hasIssues === true ? t.library.hasIssues : null,
   ].filter((x): x is string => x !== null);
+  const batch = useReviewBatch(filter.reviewBatch?.batch_id ?? null);
   const stateValue = summary(
     [...filter.reviewStates.map((v) => t.library.reviewState[v]), ...stateExtras],
     (v) => v,
@@ -199,6 +202,18 @@ export function FilterBar({
                   />
                   <span className={s.pendingIcon} aria-hidden="true" />
                   <span>{f.pendingProposals}</span>
+                </label>
+                <label className={s.option}>
+                  <input
+                    type="checkbox"
+                    className={u.checkbox}
+                    checked={filter.hasIssues === true}
+                    onChange={() =>
+                      set((cur) => ({ hasIssues: cur.hasIssues === true ? null : true }))
+                    }
+                  />
+                  <IssueDot count={1} />
+                  <span>{t.library.hasIssues}</span>
                 </label>
               </>
             )}
@@ -369,6 +384,24 @@ export function FilterBar({
               </>
             )}
           </Dropdown>
+          {filter.reviewBatch ? (
+            <span className={cx(s.chip, s.chipActive, s.textChip)}>
+              <span className={s.chipValue}>
+                {t.batch.filterChip(batch.data?.title ?? t.batch.unknownBatch)}
+                {filter.reviewBatch.verdicts?.includes("pending")
+                  ? ` · ${t.batch.pendingOnly}`
+                  : ""}
+              </span>
+              <button
+                type="button"
+                className={s.chipRemove}
+                aria-label={f.clear}
+                onClick={() => set({ reviewBatch: null })}
+              >
+                <X />
+              </button>
+            </span>
+          ) : null}
           {filter.text.trim() ? (
             <span className={cx(s.chip, s.chipActive, s.textChip)}>
               <span className={s.chipLabel}>{f.text}</span>

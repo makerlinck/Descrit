@@ -511,25 +511,19 @@ describe("mock 后端 M2a 符合契约", () => {
     expect(done.status).toBe("done");
     expect(done.result?.kind).toBe("annotate");
     if (done.result?.kind !== "annotate") throw new Error("result");
-    expect(done.result.imported_terms).toBeGreaterThan(0);
     expect(done.result.auto_filled).toBeGreaterThan(0);
     expect(done.result.proposed).toBeGreaterThan(0);
     // 自动填充只写 empty 与未保护的 draft：empty 全部变为 draft
     expect(db.stats().by_review_state.empty).toBe(0);
     expect(db.stats().by_review_state.verified).toBe(before.by_review_state.verified);
-    const models2 = await call("GET", "/api/models", "/api/models", { status: 200 });
-    expect(
-      models2.items.find((m: { model_id: string }) => m.model_id === "wd-vit-tagger-v3")
-        .vocabulary_imported,
-    ).toBe(true);
-    // 同样参数再跑一次：没有新提议，标签表不再导入
+    // 同样参数再跑一次：没有新提议，也没有新词条
     const job2 = (await call("POST", A, A, {
       body: { selection, runs: [{ provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }] },
       status: 202,
     })) as Job;
     const done2 = await waitForJob(db, job2.job_id);
     if (done2.result?.kind !== "annotate") throw new Error("result");
-    expect(done2.result).toMatchObject({ proposed: 0, auto_filled: 0, imported_terms: 0 });
+    expect(done2.result).toMatchObject({ proposed: 0, auto_filled: 0, new_terms: 0 });
     // 没有资源时任务立即 done
     const none = (await call("POST", A, A, {
       body: {

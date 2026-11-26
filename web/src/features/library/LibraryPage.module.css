@@ -30,3 +30,21 @@
   font-family: var(--font-mono);
   pointer-events: none;
 }
+
+/* 翻页失败：网格底部的「重试」 */
+.loadMore {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: var(--space-6);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.loadMore > * {
+  pointer-events: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}

@@ -1,5 +1,6 @@
-// 走查（M1 F6、M2a F9）：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列，
-// 以及运行标注、标注模式逐张审核、按词条与状态筛选、修订历史回退、设置中的模型与审核偏好。
+// 走查（M1 F6、M2a F9、M2b F7）：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列，
+// 以及运行标注、标注模式逐张审核、按词条与状态筛选、修订历史回退、设置中的模型与审核偏好；
+// M2b：发起抽检与审核抽中项、决定、问题队列、参考词库导入与映射、补全范围、等价与统一、弃用、实体、拖放。
 // 用真实的鼠标与键盘事件（Input.dispatch*），上传用 DOM.setFileInputFiles 选择真实文件，
 // 因此会经过浏览器的 XHR 与 MSW 的 Service Worker。每一步记录结果并截图。
 //
@@ -59,6 +60,9 @@ const files = {
   "walk_notes.txt": Buffer.from("not an image\n"),
 };
 for (const [name, data] of Object.entries(files)) writeFileSync(join(fixtures, name), data);
+// M2b：导入参考词库用的 CSV（名称、booru 数字分类、次数；没有表头）
+const walkCsv = join(fixtures, "walk_tags.csv");
+writeFileSync(walkCsv, "walk_bokeh,0,120\nwalk_series,3,40\nwalk_hero,4,12\n");
 
 // ---------- 页面内的查找工具 ----------
 
@@ -554,7 +558,9 @@ try {
   let jobsBefore = 0;
   await step("导入面板：上传文件（分批、去重、不支持的格式）", async () => {
     await clickSidebar("全部资源");
-    jobsBefore = await waitFor(`__w.total() > 2000 && __w.total()`, "all assets total");
+    // 以 mock 的数量为准：从回收站切回时列表先显示缓存中较早的总数，随后才刷新
+    jobsBefore = await evaluate("window.__descritMock.stats().active");
+    await waitFor(`__w.total() === ${jobsBefore}`, "all assets total");
     await click("button", "Descrit 菜单");
     await click("menuitem", "~导入");
     await locate("dialog", "导入");
@@ -729,11 +735,11 @@ try {
     await clickCard(0);
     await clickCard(19, { modifiers: SHIFT });
     await waitFor(`__w.all("toolbar", "批量操作")[0]?.textContent.includes("已选 20 项")`, "20");
-    await click("button", "运行标注", ["toolbar", "批量操作"]);
+    await click("button", "运行标注", { within: ["toolbar", "批量操作"] });
     await locate("dialog", "运行标注");
     await waitFor(`!!__w.all("dialog", "运行标注")[0]?.querySelector("select")`, "model select");
     await shot("annotate-dialog");
-    await click("button", "运行", ["dialog", "运行标注"]);
+    await click("button", "运行", { within: ["dialog", "运行标注"] });
     await toastWith("标注 · 20 项");
     await waitFor(
       `window.__descritMock.stats().by_review_state.empty === ${before.empty - 20}`,
@@ -774,7 +780,7 @@ try {
       await key("j");
       await locate("dialog", "未保存的修改");
       await shot("leave-dialog");
-      await click("button", "确认", ["dialog", "未保存的修改"]);
+      await click("button", "确认", { within: ["dialog", "未保存的修改"] });
       await waitFor(`!location.search.includes("asset=${id}")`, "next");
       const b = await baselineOf(id);
       if (b.review_state !== "verified" || !b.content.tags.includes(acceptedTag)) {
@@ -976,6 +982,449 @@ try {
     await shot("revision-revert");
     const after = await baselineOf(id);
     return `r${before.revision} → r${after.revision}（${after.review_state}）`;
+  });
+
+  // ----- M2b：抽检、问题队列、词表、拖放 -----
+
+  const mock = (expr) => evaluate(`(() => { const db = window.__descritMock; return ${expr}; })()`);
+  const navTo = async (label, path) => {
+    await click("a", `~${label}`);
+    await waitFor(`location.pathname.startsWith(${J(path)})`, `route ${path}`);
+  };
+  /** 模态弹窗中第 n 个输入框获得焦点并全选（label 包住的输入框没有可访问名称可供定位） */
+  const focusModalInput = (n) =>
+    evaluate(`(() => { const el = document.querySelectorAll('[role=dialog][aria-modal=true] input:not([type=checkbox]):not([type=file])')[${n}];
+      el?.focus(); el?.select?.(); return !!el; })()`);
+  let batchId = "";
+
+  await step("发起抽检：draft 中选 20 张 → 发起抽检（预览可入批与抽中数）→ 批次详情", async () => {
+    await key("Escape");
+    await click("a", "~资源库");
+    await waitFor(`location.pathname.startsWith("/library")`, "library");
+    await clickSidebar("draft");
+    await waitFor(`location.search.includes("state=draft")`, "draft filter");
+    await sleep(400);
+    await clickCard(0);
+    await clickCard(19, { modifiers: SHIFT });
+    await waitFor(`__w.all("toolbar", "批量操作")[0]?.textContent.includes("已选 20 项")`, "20");
+    await click("button", "发起抽检", { within: ["toolbar", "批量操作"] });
+    await locate("dialog", "发起抽检");
+    await focusModalInput(0);
+    await typeKeys("walk batch");
+    // 抽样率 0.1（抽中 2 张）；合格率阈值 0.5：一张通过、一张修正后通过时可以通过
+    await focusModalInput(1);
+    await typeKeys("0.1");
+    await focusModalInput(2);
+    await typeKeys("0.5");
+    await waitFor(
+      `document.querySelector("[data-batch-preview]")?.textContent.includes("可入批 20 · 抽中 2")`,
+      "preview",
+    );
+    const preview = await evaluate(`document.querySelector("[data-batch-preview]").textContent`);
+    await shot("batch-create");
+    await click("button", "发起抽检", { within: ["dialog", "发起抽检"] });
+    await waitFor(`/^\\/review\\/[0-9A-Z]{26}$/.test(location.pathname)`, "batch page");
+    batchId = await evaluate(`location.pathname.split("/").pop()`);
+    await waitFor(`document.body.textContent.includes("开始审核")`, "start button");
+    await shot("batch-detail-open");
+    return preview;
+  });
+
+  await step(
+    "抽检审核：开始审核 → 通过（不修改）与修正后通过 → 决定通过 → 资源库中出现 sampled",
+    async () => {
+      await click("button", "开始审核");
+      await waitFor(
+        `location.search.includes("batch=") && location.search.includes("asset=")`,
+        "viewer",
+      );
+      const first = await currentAsset();
+      await annotateReady(first);
+      await waitFor(
+        `[...document.querySelectorAll("[data-annotate-asset] button")].some((b) => b.textContent.startsWith("通过"))`,
+        "pass label",
+      );
+      await shot("batch-review-pass");
+      await focusViewer();
+      await key("Enter");
+      await waitFor(
+        `window.__descritMock.getBatch(${J(batchId)}).verdicts.pass === 1`,
+        "verdict pass",
+      );
+      // 下一张抽中项：修改 NL 后「修正后通过」
+      await focusViewer();
+      await key("j");
+      await waitFor(`new URLSearchParams(location.search).get("asset") !== ${J(first)}`, "next");
+      const second = await currentAsset();
+      await annotateReady(second);
+      await click("textbox", "NL");
+      await key("a", CTRL);
+      await typeKeys("A walkthrough fix.");
+      await waitFor(
+        `[...document.querySelectorAll("[data-annotate-asset] button")].some((b) => b.textContent.startsWith("修正后通过"))`,
+        "fixed label",
+      );
+      await shot("batch-review-fixed");
+      await key("Enter", CTRL);
+      await waitFor(
+        `window.__descritMock.getBatch(${J(batchId)}).verdicts.fixed === 1`,
+        "verdict fixed",
+      );
+      // 批次 chip → 批次详情 → 决定
+      await clickExact(`document.querySelector('a[href="/review/${batchId}"]')`, "batch chip");
+      await waitFor(`location.pathname === "/review/${batchId}"`, "batch page");
+      await click("button", "决定 · 通过");
+      await waitFor(`window.__descritMock.getBatch(${J(batchId)}).status === "passed"`, "passed");
+      await waitFor(
+        `window.__descritMock.getBatch(${J(batchId)}).promotion.promoted === 18`,
+        "promoted",
+        20000,
+      );
+      await waitFor(`document.body.textContent.includes("仍为 sampled")`, "summary");
+      await shot("batch-detail-passed");
+      const sampledTotal = await mock(`db.stats().by_review_state.sampled`);
+      await click("a", "~资源库");
+      await clickSidebar("sampled");
+      await waitFor(`location.search.includes("state=sampled")`, "sampled filter");
+      await waitFor(`__w.total() === ${sampledTotal}`, "sampled list");
+      return `pass 1 · fixed 1 → 通过 · 升级 18 · sampled ${sampledTotal}`;
+    },
+  );
+
+  await step("问题队列：打开、忽略、重新打开、标为已解决", async () => {
+    // 一个失败的批次：开 batch_failed 问题
+    await mock(`(() => {
+      const ids = db.queryAssets({ filter: { status: "active", review_states: ["draft"] }, limit: 30 }).items.map((a) => a.asset_id);
+      const b = db.createBatch({ title: "walk failed", selection: { kind: "ids", ids }, sample_rate: 0.1, pass_threshold: 0.99 });
+      const m = db.batchMembers(b.batch_id, true, null, 10, null).items[0];
+      const base = db.getBaseline(m.asset_id);
+      db.commitBaseline(m.asset_id, { action: "verify", expected_revision: base.revision, content: { ...base.content, nl: "x" } });
+      db.decideBatch(b.batch_id);
+      return true;
+    })()`);
+    await navTo("问题", "/issues");
+    await waitFor(`document.querySelectorAll('ul[aria-label="问题列表"] li').length > 0`, "issues");
+    await shot("issues-open");
+    await clickExact(
+      `[...document.querySelectorAll("nav button")].find((b) => b.textContent.startsWith("待审提议"))`,
+      "kind pending",
+    );
+    await waitFor(`location.search.includes("kind=pending_proposals")`, "kind param");
+    await waitFor(
+      `[...document.querySelectorAll('ul[aria-label="问题列表"] li')].every((li) => li.textContent.startsWith("待审提议"))`,
+      "pending rows",
+    );
+    await clickExact(
+      `document.querySelector('ul[aria-label="问题列表"] li input[type=checkbox]')`,
+      "check",
+    );
+    await click("button", "忽略");
+    await toastWith("已忽略 1 项");
+    await click("button", "已忽略");
+    await waitFor(
+      `document.querySelectorAll('ul[aria-label="问题列表"] li').length === 1`,
+      "dismissed",
+    );
+    await clickExact(
+      `document.querySelector('ul[aria-label="问题列表"] li input[type=checkbox]')`,
+      "check2",
+    );
+    await click("button", "重新打开");
+    await toastWith("已重新打开 1 项");
+    await click("button", "待处理");
+    await clickExact(
+      `[...document.querySelectorAll("nav button")].find((b) => b.textContent.startsWith("批次失败"))`,
+      "kind failed",
+    );
+    await waitFor(
+      `[...document.querySelectorAll('ul[aria-label="问题列表"] li')].some((li) => li.textContent.startsWith("批次失败"))`,
+      "failed rows",
+    );
+    await clickExact(
+      `[...document.querySelectorAll('ul[aria-label="问题列表"] li button')].find((b) => b.textContent === "标为已解决")`,
+      "resolve",
+    );
+    await toastWith("已解决 1 项");
+    // 「打开」：待审提议 → 单图视图的标注模式
+    await clickExact(
+      `[...document.querySelectorAll("nav button")].find((b) => b.textContent.startsWith("待审提议"))`,
+      "kind pending 2",
+    );
+    await waitFor(
+      `[...document.querySelectorAll('ul[aria-label="问题列表"] li')].every((li) => li.textContent.startsWith("待审提议"))`,
+      "pending rows 2",
+    );
+    await clickExact(
+      `[...document.querySelectorAll('ul[aria-label="问题列表"] li button')].find((b) => b.textContent === "打开")`,
+      "open",
+    );
+    await waitFor(
+      `location.pathname === "/library" && location.search.includes("issues=1")`,
+      "viewer",
+    );
+    await waitFor(`!!document.querySelector("[data-annotate-asset]")`, "annotate");
+    const stats = await mock(`db.issueStats()`);
+    await key("Escape");
+    return `open ${stats.open} · 忽略 / 重新打开 / 解决 / 打开`;
+  });
+
+  await step(
+    "参考词库：导入 CSV 并映射分类、调整顺序；开启参考建议后补全出现参考词条且资源库在前",
+    async () => {
+      await navTo("词表", "/vocab");
+      await click("button", "参考词库");
+      await click("button", "导入…");
+      await locate("dialog", "导入参考词库");
+      const { result } = await send("Runtime.evaluate", {
+        expression: `document.querySelector('[role=dialog][aria-modal=true] input[type=file]')`,
+      });
+      await send("DOM.setFileInputFiles", { objectId: result.objectId, files: [walkCsv] });
+      await waitFor(
+        `[...document.querySelectorAll('[role=dialog][aria-modal=true] input')].some((i) => i.value === "walk_tags")`,
+        "name",
+      );
+      await click("button", "导入", { within: ["dialog", "导入参考词库"] });
+      await waitFor(`!!document.querySelector('aside[aria-label="walk_tags"]')`, "detail");
+      // 映射：来源分类 3 → meta，保存
+      await evaluate(`(() => { const s = [...document.querySelectorAll("aside select")].find((x) => x.getAttribute("aria-label") === "映射到 3");
+      s.value = "meta"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await click("button", "保存映射");
+      await waitFor(
+        `[...window.__descritMock.terms.refs.vocabs.values()].find((v) => v.name === "walk_tags")?.map.get("3") === "meta"`,
+        "mapping saved",
+      );
+      // 调整顺序：上移到第一
+      for (let i = 0; i < 4; i++) {
+        const p = await evaluate(
+          `[...window.__descritMock.terms.refs.ordered()].findIndex((v) => v.name === "walk_tags")`,
+        );
+        if (p === 0) break;
+        await click("button", "上移 walk_tags");
+        await waitFor(
+          `[...window.__descritMock.terms.refs.ordered()].findIndex((v) => v.name === "walk_tags") === ${p - 1}`,
+          "moved",
+        );
+      }
+      await shot("vocab-references");
+      // 设置 · 审核：补全范围放宽
+      await click("button", "Descrit 菜单");
+      await click("menuitem", "设置");
+      await click("button", "审核");
+      await evaluate(`(() => { const s = document.getElementById("settings-completion");
+      s.value = "references"; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await waitFor(`localStorage.getItem("descrit.completionScope") === "references"`, "scope");
+      await key("Escape");
+      await click("a", "~资源库");
+      await click("textbox", "词条筛选");
+      await typeKeys("walk_");
+      await waitFor(
+        `[...document.querySelectorAll('[role=listbox][aria-label="词条筛选"] [role=option]')].some((o) => o.textContent.includes("walk_tags"))`,
+        "reference suggestion",
+      );
+      await shot("autocomplete-references");
+      const texts = await evaluate(
+        `[...document.querySelectorAll('[role=listbox][aria-label="词条筛选"] [role=option]')].map((o) => o.textContent)`,
+      );
+      await key("Escape");
+      await key("Escape");
+      return `${texts.length} 项建议，参考词条 ${texts.filter((x) => x.includes("walk_tags")).length}`;
+    },
+  );
+
+  await step(
+    "等价与统一：记录 rain ≡ night，按词条筛选包含等价词条；统一 school uniform",
+    async () => {
+      const before = await mock(
+        `db.queryAssets({ filter: { status: "active", tags_include: ["rain"] }, limit: 1 }).total`,
+      );
+      await navTo("词表", "/vocab");
+      await click("textbox", "包含");
+      await typeKeys("rain");
+      await clickExact(
+        `[...document.querySelectorAll('ul[aria-label="词条列表"] li button')].find((b) => b.querySelector("[class*=name]")?.textContent === "rain")`,
+        "rain row",
+      );
+      await waitFor(`!!document.querySelector('aside[aria-label="rain"]')`, "detail");
+      await click("textbox", "添加等价…");
+      await typeKeys("night");
+      await clickExact(
+        `[...document.querySelectorAll('[role=listbox][aria-label="添加等价…"] [role=option]')].find((o) => o.textContent.startsWith("night") && o.textContent.includes("资源库"))`,
+        "night option",
+      );
+      await waitFor(
+        `window.__descritMock.terms.groupIdOfTerm(window.__descritMock.terms.byNameRow("rain").id) !== undefined`,
+        "group",
+      );
+      const after = await mock(
+        `db.queryAssets({ filter: { status: "active", tags_include: ["rain"] }, limit: 1 }).total`,
+      );
+      await click("a", "~资源库");
+      await click("textbox", "词条筛选");
+      await typeKeys("rain");
+      await key("Enter");
+      await waitFor(`location.search.includes("tag=rain")`, "tag param");
+      await waitFor(`__w.total() === ${after}`, "filtered with equivalents");
+      // 统一：school_uniform 与 school uniform
+      await navTo("词表", "/vocab");
+      await click("textbox", "包含");
+      await typeKeys("school");
+      await clickExact(
+        `[...document.querySelectorAll('ul[aria-label="词条列表"] li button')].find((b) => b.querySelector("[class*=name]")?.textContent === "school_uniform")`,
+        "school row",
+      );
+      await waitFor(`!!document.querySelector('aside[aria-label="school_uniform"]')`, "detail");
+      await click("button", "统一资源库中的词条记录…");
+      await locate("dialog", "统一资源库中的词条记录");
+      await waitFor(`!!document.querySelector("[data-unify-total]")`, "preview");
+      const total = await evaluate(`document.querySelector("[data-unify-total]").textContent`);
+      await shot("vocab-unify");
+      await evaluate(
+        `[...document.querySelectorAll('[role=dialog][aria-modal=true] input[type=checkbox]')][0].click()`,
+      );
+      await click("button", "开始统一");
+      await waitFor(
+        `window.__descritMock.terms.byNameRow("school uniform").usage === 0 && window.__descritMock.terms.byNameRow("school uniform").deprecated`,
+        "unified",
+        20000,
+      );
+      return `rain ${before} → ${after}（含 night）· ${total}`;
+    },
+  );
+
+  await step("弃用：facing_left 弃用并替代为 from_side；实体：新建角色并关联身份词条", async () => {
+    await click("textbox", "包含");
+    await key("a", CTRL);
+    await typeKeys("facing_left");
+    await clickExact(
+      `[...document.querySelectorAll('ul[aria-label="词条列表"] li button')].find((b) => b.querySelector("[class*=name]")?.textContent === "facing_left")`,
+      "row",
+    );
+    await waitFor(`!!document.querySelector('aside[aria-label="facing_left"]')`, "detail");
+    await click("button", "弃用…");
+    await locate("dialog", "弃用…");
+    await click("textbox", "替代");
+    await typeKeys("from_side");
+    await clickExact(
+      `[...document.querySelectorAll('[role=listbox][aria-label="替代"] [role=option]')].find((o) => o.textContent.startsWith("from_side"))`,
+      "replacement",
+    );
+    await click("button", "弃用", { within: ["dialog", "弃用…"] });
+    await waitFor(
+      `window.__descritMock.terms.byNameRow("facing_left").deprecated && window.__descritMock.terms.byNameRow("facing_left").replacedBy === window.__descritMock.terms.byNameRow("from_side").id`,
+      "deprecated",
+    );
+    // 实体
+    await click("button", "实体");
+    await click("button", "新建实体");
+    await waitFor(`!!document.querySelector('aside[aria-label="新建实体"]')`, "editor");
+    await evaluate(
+      `(() => { const el = [...document.querySelectorAll("aside input")].find((i) => i.maxLength === 120); el.focus(); })()`,
+    );
+    await typeKeys("Walk Chara");
+    await click("textbox", "身份词条");
+    await typeKeys("chara_5_");
+    await clickExact(
+      `[...document.querySelectorAll('[role=listbox][aria-label="身份词条"] [role=option]')].find((o) => o.textContent.startsWith("chara_5_(vale)"))`,
+      "identity",
+    );
+    await clickExact(
+      `[...document.querySelectorAll('aside[aria-label="新建实体"] button')].find((b) => b.textContent === "新建")`,
+      "create entity",
+    );
+    await waitFor(
+      `window.__descritMock.terms.listEntities(null, "Walk", 10, null).items.length === 1`,
+      "entity",
+    );
+    await shot("vocab-entities");
+    return "facing_left → from_side · 实体 Walk Chara";
+  });
+
+  await step("拖放：把选中的 3 张拖进手动集合，再拖一张到回收站", async () => {
+    await click("a", "~资源库");
+    await clickSidebar("全部资源");
+    await sleep(400);
+    await clickCard(0);
+    await clickCard(2, { modifiers: SHIFT });
+    await waitFor(`__w.all("toolbar", "批量操作")[0]?.textContent.includes("已选 3 项")`, "3");
+    const coll = await evaluate(
+      `window.__descritMock.listCollections().find((c) => c.kind === "manual" && c.name === "待清洗")`,
+    );
+    const ids = await evaluate(
+      `__w.cards().slice(0, 3).map((c) => c.getAttribute("data-asset-id"))`,
+    );
+    const center = (expr) =>
+      waitFor(
+        `(() => { const el = ${expr}; if (!el) return null; el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+        "target",
+      );
+    const dragTo = async (from, to) => {
+      await send("Input.setInterceptDrags", { enabled: true });
+      const intercepted = new Promise((resolve) => {
+        const off = page.on("Input.dragIntercepted", (p) => {
+          off();
+          resolve(p.data);
+        });
+      });
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...from });
+      await send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        ...from,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+      });
+      for (let i = 1; i <= 5; i++) {
+        await send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: from.x + i * 8,
+          y: from.y + i * 4,
+          button: "left",
+          buttons: 1,
+        });
+      }
+      const data = await Promise.race([intercepted, sleep(3000).then(() => null)]);
+      if (!data) throw new Error("drag not started");
+      for (const type of ["dragEnter", "dragOver", "drop"]) {
+        await send("Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
+      }
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        ...to,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+      });
+      await send("Input.setInterceptDrags", { enabled: false });
+      return data;
+    };
+    const card1 = await center(`__w.grid()?.querySelector('[data-asset-index="1"]')`);
+    const target = await center(
+      `__w.sidebarButton("待清洗")?.closest("li")?.firstElementChild ?? [...document.querySelectorAll("aside li")].find((li) => li.textContent.startsWith("待清洗"))?.firstElementChild`,
+    );
+    const before = coll?.asset_count ?? 0;
+    const data = await dragTo(card1, target);
+    await toastWith("已加入");
+    const added = await evaluate(
+      `window.__descritMock.listCollections().find((c) => c.name === "待清洗").asset_count`,
+    );
+    if (added !== before + 3) throw new Error(`collection ${before} → ${added}`);
+    const types = data.items.map((i) => i.mimeType);
+    // 只拖一张（不在选择中的卡片）到回收站
+    const card5 = await center(`__w.grid()?.querySelector('[data-asset-index="5"]')`);
+    const dragged = await evaluate(
+      `__w.grid()?.querySelector('[data-asset-index="5"]').getAttribute("data-asset-id")`,
+    );
+    const trash = await center(`__w.sidebarButton("回收站")`);
+    const one = await dragTo(card5, trash);
+    await toastWith("移入回收站");
+    await waitFor(`window.__descritMock.getAsset(${J(dragged)}).status === "trashed"`, "trashed");
+    const oneTypes = one.items.map((i) => i.mimeType);
+    if (!oneTypes.includes("DownloadURL") && !oneTypes.includes("downloadurl")) {
+      throw new Error(`single drag types: ${oneTypes.join(",")}`);
+    }
+    void ids;
+    return `3 张 → 待清洗（${before} → ${added}）· 1 张 → 回收站 · 拖动数据 ${types.join(" / ")} | ${oneTypes.join(" / ")}`;
   });
 
   await step("设置 · 模型：测试推理、重新扫描；自动填充来源", async () => {

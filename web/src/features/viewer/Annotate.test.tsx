@@ -163,6 +163,10 @@ describe("标注模式 · 离开与快捷键", () => {
     await user.click(within(dialog).getByRole("button", { name: new RegExp(t.review.saveDraft) }));
     const next = items[index + 1]?.asset_id ?? "";
     await waitFor(() => expect(router.state.location.search).toContain(`asset=${next}`));
+    // 单图视图已经显示下一张（路由更新以 transition 渲染，地址先变）
+    await waitFor(() =>
+      expect(document.querySelector(`[data-annotate-asset="${next}"]`)).not.toBeNull(),
+    );
     expect(db.getBaseline(asset.asset_id)).toMatchObject({
       review_state: "draft",
       protected: true,
@@ -173,6 +177,9 @@ describe("标注模式 · 离开与快捷键", () => {
     focusViewer();
     await user.keyboard("k");
     await waitFor(() => expect(router.state.location.search).toContain(`asset=${asset.asset_id}`));
+    await waitFor(() =>
+      expect(document.querySelector(`[data-annotate-asset="${asset.asset_id}"]`)).not.toBeNull(),
+    );
     await user.click(await screen.findByRole("button", { name: `${t.review.reject} ${b.tag}` }));
     focusViewer();
     await user.keyboard("j");

@@ -2,7 +2,8 @@
 import { ChevronRight, Search, TriangleAlert } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useAsset, useCollections, useLibraryStats } from "../api/hooks";
+import { useAsset, useCollections } from "../api/hooks";
+import { useIssueStats, useReviewBatch } from "../api/review";
 import type { Collection } from "../api/types";
 import { cx, Kbd } from "../components/ui";
 import { t } from "../i18n/zh";
@@ -37,8 +38,17 @@ function useBreadcrumbs(): Crumb[] {
   const collections = useCollections();
   const assetId = params.get("asset");
   const asset = useAsset(pathname.startsWith("/library") ? assetId : null);
+  const batchId = /^\/review\/([^/]+)/.exec(pathname)?.[1] ?? null;
+  const batch = useReviewBatch(batchId);
   return useMemo(() => {
     if (pathname.startsWith("/jobs")) return [{ label: t.jobs.centerTitle, to: null }];
+    if (pathname.startsWith("/review")) {
+      const crumbs: Crumb[] = [{ label: t.shell.nav.review, to: batchId ? "/review" : null }];
+      if (batchId && batch.data) crumbs.push({ label: batch.data.title, to: null });
+      return crumbs;
+    }
+    if (pathname.startsWith("/issues")) return [{ label: t.shell.nav.issues, to: null }];
+    if (pathname.startsWith("/vocab")) return [{ label: t.shell.nav.vocab, to: null }];
     const crumbs: Crumb[] = [{ label: t.library.title, to: "/library" }];
     if (pathname === "/library/trash")
       crumbs.push({ label: t.library.trash, to: "/library/trash" });
@@ -50,7 +60,7 @@ function useBreadcrumbs(): Crumb[] {
     }
     if (assetId && asset.data) crumbs.push({ label: asset.data.title, to: null });
     return crumbs;
-  }, [pathname, collections.data, assetId, asset.data]);
+  }, [pathname, collections.data, assetId, asset.data, batchId, batch.data]);
 }
 
 function Breadcrumbs() {
@@ -165,15 +175,16 @@ function GlobalSearch() {
   );
 }
 
+/** 顶栏的问题计数：open 问题数，为 0 时不显示；点击进入问题队列（S8） */
 function IssueCount() {
-  const stats = useLibraryStats();
-  const count = stats.data?.with_issues ?? 0;
+  const stats = useIssueStats();
+  const count = stats.data?.open ?? 0;
   if (count === 0) return null;
   return (
-    <span className={s.issues}>
+    <Link className={s.issues} to="/issues">
       <TriangleAlert aria-hidden="true" />
       {t.shell.issues(count)}
-    </span>
+    </Link>
   );
 }
 

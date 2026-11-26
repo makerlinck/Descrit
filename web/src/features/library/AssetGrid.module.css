@@ -203,3 +203,41 @@
   pointer-events: none;
   z-index: 2;
 }
+
+/* 拖动图像（docs/07 S1）：缩略图叠放加张数角标；放在视口之外，浏览器截取后移除 */
+.dragImage {
+  position: fixed;
+  top: -1000px;
+  left: -1000px;
+  width: 84px;
+  height: 84px;
+  pointer-events: none;
+}
+
+.dragThumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+}
+
+.dragCount {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent-default);
+  color: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 20px;
+  text-align: center;
+}

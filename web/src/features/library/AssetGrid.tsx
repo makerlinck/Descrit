@@ -17,7 +17,13 @@ import { thumbUrl } from "../../api/client";
 import type { AssetSummary } from "../../api/types";
 import { cx, IssueDot, StateDot } from "../../components/ui";
 import { t } from "../../i18n/zh";
-import { formatDimensions, formatMime } from "../../lib/format";
+import {
+  type AssetDrag,
+  dragTransferData,
+  setCurrentDrag,
+  supportsDownloadUrl,
+} from "../../lib/dragDrop";
+import { formatCount, formatDimensions, formatMime } from "../../lib/format";
 import { boxSelect, clickSelect, isSelected, type SelectionModel } from "../../lib/selection";
 import s from "./AssetGrid.module.css";
 
@@ -56,6 +62,26 @@ export interface AssetGridProps {
   onColumnsChange?: (cols: number) => void;
   handle?: Ref<GridHandle>;
   label: string;
+  /** 在卡片上按住拖动：解析为 Selection（docs/07 S1）；不提供时卡片不能拖动 */
+  dragPayload?: (assetId: string) => AssetDrag;
+}
+
+/** 拖动图像：最多三张缩略图叠放，右上角为张数（放在视口之外，截取后移除） */
+function dragImage(imgs: readonly HTMLImageElement[], count: number): HTMLElement {
+  const box = document.createElement("div");
+  box.className = s.dragImage ?? "";
+  imgs.slice(0, 3).forEach((img, i) => {
+    const c = img.cloneNode() as HTMLImageElement;
+    c.className = s.dragThumb ?? "";
+    c.style.transform = `translate(${i * 6}px, ${i * 6}px)`;
+    box.append(c);
+  });
+  const badge = document.createElement("span");
+  badge.className = s.dragCount ?? "";
+  badge.textContent = formatCount(count);
+  box.append(badge);
+  document.body.append(box);
+  return box;
 }
 
 export function gridColumns(width: number, size: number): number {
@@ -92,6 +118,7 @@ const Card = memo(function Card({
       role="option"
       aria-selected={selected}
       tabIndex={-1}
+      draggable
       data-asset-index={index}
       data-asset-id={asset.asset_id}
       style={{ width: size }}
@@ -155,6 +182,7 @@ export function AssetGrid({
   onColumnsChange,
   handle,
   label,
+  dragPayload,
 }: AssetGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(FALLBACK_RECT.width);
@@ -336,6 +364,47 @@ export function AssetGrid({
     );
   };
 
+  // ---------- 拖放（docs/07 S1） ----------
+
+  const onDragStart = (e: React.DragEvent<HTMLDivElement>) => {
+    const card = (e.target as HTMLElement).closest<HTMLElement>("[data-asset-index]");
+    const id = card?.dataset.assetId;
+    if (!card || !id || !dragPayload) {
+      e.preventDefault();
+      return;
+    }
+    marquee.current = null;
+    setMarqueeRect(null);
+    const drag = dragPayload(id);
+    const asset = items.find((a) => a.asset_id === id) ?? null;
+    const dt = e.dataTransfer;
+    for (const [type, value] of Object.entries(
+      dragTransferData(drag, asset, globalThis.location?.origin ?? "", supportsDownloadUrl()),
+    )) {
+      dt.setData(type, value);
+    }
+    dt.effectAllowed = "copyMove";
+    // 拖动图像：缩略图叠放加张数角标
+    const imgs: HTMLImageElement[] = [];
+    const own = card.querySelector("img");
+    if (own) imgs.push(own);
+    if (drag.fromSelection) {
+      for (const el of scrollRef.current?.querySelectorAll<HTMLElement>(
+        "[aria-selected=true] img",
+      ) ?? []) {
+        if (imgs.length >= 3) break;
+        if (el !== own) imgs.push(el as HTMLImageElement);
+      }
+    }
+    const image = dragImage(imgs, drag.count);
+    dt.setDragImage?.(image, 28, 28);
+    // 浏览器在 dragstart 结束时截取拖动图像，之后即可移除
+    requestAnimationFrame(() => image.remove());
+    setCurrentDrag(drag);
+  };
+
+  const onDragEnd = () => setCurrentDrag(null);
+
   const onDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const card = (e.target as HTMLElement).closest<HTMLElement>("[data-asset-index]");
     const id = card?.dataset.assetId;
@@ -356,6 +425,8 @@ export function AssetGrid({
       onPointerCancel={onPointerUp}
       onClick={onClick}
       onDoubleClick={onDoubleClick}
+      onDragStart={onDragStart}
+      onDragEnd={onDragEnd}
     >
       <div className={s.inner} style={{ height: virtualizer.getTotalSize() }}>
         {virtualRows.map((row) => {

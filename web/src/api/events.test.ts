@@ -4,9 +4,12 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authStore } from "../auth/authStore";
 import { installMockDb } from "../mocks/node";
-import { BACKOFF_MS, connectEvents } from "./events";
+import { annotationKeys } from "./annotation";
+import { BACKOFF_MS, connectEvents, parseEvent } from "./events";
 import { queryKeys } from "./hooks";
+import { reviewKeys } from "./review";
 import type { Job, JobStatus } from "./types";
+import { vocabKeys } from "./vocab";
 
 class FakeSocket {
   static instances: FakeSocket[] = [];
@@ -165,6 +168,71 @@ describe("连接与会话", () => {
     await new Promise((r) => setTimeout(r, BACKOFF_MS[0] * 1.5));
     expect(authStore.get()).toBe("ok");
     expect(FakeSocket.instances).toHaveLength(2);
+    stop();
+  });
+});
+
+describe("M2b 的事件", () => {
+  it("issues.changed、review_batches.changed、entities.changed、reference_vocabularies.changed 被识别", () => {
+    for (const e of [
+      { type: "issues.changed" },
+      { type: "review_batches.changed", batch_ids: ["01ARZ3NDEKTSV4RRFFQ69G5FAV"] },
+      { type: "entities.changed" },
+      { type: "reference_vocabularies.changed" },
+    ]) {
+      expect(parseEvent(JSON.stringify(e))).toEqual(e);
+    }
+    expect(parseEvent(JSON.stringify({ type: "unknown.kind" }))).toBeNull();
+  });
+
+  const BATCH = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const send = (e: unknown) => last().onmessage?.({ data: JSON.stringify(e) });
+  const invalidated = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+
+  it("每种事件让对应的缓存失效（400 ms 内合并）", () => {
+    vi.useFakeTimers();
+    const keys = {
+      issues: reviewKeys.issueList([], "open"),
+      stats: reviewKeys.issueStats,
+      batch: reviewKeys.batch(BATCH),
+      members: reviewKeys.members(BATCH, true, []),
+      batchList: reviewKeys.batchList([]),
+      baseline: annotationKeys.baseline("a1"),
+      entity: vocabKeys.entity("e1"),
+      references: vocabKeys.referenceList,
+      suggest: vocabKeys.referenceSuggest("ra", null, null),
+    };
+    for (const k of Object.values(keys)) qc.setQueryData(k, {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "issues.changed" });
+    send({ type: "review_batches.changed", batch_ids: [BATCH] });
+    send({ type: "entities.changed" });
+    send({ type: "reference_vocabularies.changed" });
+    // 合并窗口内还没有失效
+    vi.advanceTimersByTime(399);
+    expect(invalidated(keys.issues)).toBe(false);
+    vi.advanceTimersByTime(1);
+    for (const [name, k] of Object.entries(keys)) expect(invalidated(k), name).toBe(true);
+    stop();
+  });
+
+  it("同一窗口内的多条事件只失效一次；terms.changed 同时让实体与参考建议失效", () => {
+    vi.useFakeTimers();
+    qc.setQueryData(reviewKeys.issueStats, {});
+    qc.setQueryData(vocabKeys.entity("e1"), {});
+    qc.setQueryData(vocabKeys.referenceList, {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    for (let i = 0; i < 50; i++) send({ type: "issues.changed" });
+    vi.advanceTimersByTime(400);
+    const issueCalls = spy.mock.calls.filter(
+      ([f]) => JSON.stringify(f?.queryKey) === JSON.stringify(reviewKeys.issuesAll),
+    );
+    expect(issueCalls).toHaveLength(1);
+    send({ type: "terms.changed" });
+    vi.advanceTimersByTime(400);
+    expect(invalidated(vocabKeys.entity("e1"))).toBe(true);
+    expect(invalidated(vocabKeys.referenceList)).toBe(true);
     stop();
   });
 });

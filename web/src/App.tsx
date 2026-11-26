@@ -11,6 +11,18 @@ import { AppShell } from "./shell/AppShell";
 const JobsPage = lazy(() =>
   import("./features/jobs/JobsPage").then((m) => ({ default: m.JobsPage })),
 );
+const ReviewPage = lazy(() =>
+  import("./features/review/ReviewPage").then((m) => ({ default: m.ReviewPage })),
+);
+const BatchPage = lazy(() =>
+  import("./features/review/BatchPage").then((m) => ({ default: m.BatchPage })),
+);
+const IssuesPage = lazy(() =>
+  import("./features/issues/IssuesPage").then((m) => ({ default: m.IssuesPage })),
+);
+const VocabPage = lazy(() =>
+  import("./features/vocab/VocabPage").then((m) => ({ default: m.VocabPage })),
+);
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -43,6 +55,39 @@ export const routes: RouteObject[] = [
         element: (
           <Suspense fallback={null}>
             <JobsPage />
+          </Suspense>
+        ),
+      },
+      // M2b：抽检、问题、词表各自按需加载（plan §4.4「代码分割」）
+      {
+        path: "review",
+        element: (
+          <Suspense fallback={null}>
+            <ReviewPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "review/:batchId",
+        element: (
+          <Suspense fallback={null}>
+            <BatchPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "issues",
+        element: (
+          <Suspense fallback={null}>
+            <IssuesPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "vocab",
+        element: (
+          <Suspense fallback={null}>
+            <VocabPage />
           </Suspense>
         ),
       },

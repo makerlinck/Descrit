@@ -43,6 +43,7 @@ function baseline(content: Partial<BaselineContent> = {}, revision = 3): Baselin
     terms: [],
     nl_language: null,
     updated_at: null,
+    review_batch: null,
   };
 }
 
@@ -61,6 +62,7 @@ const TAGS: Proposal = {
       op: "add",
       tag: "umbrella",
       category: "general",
+      in_library: true,
       confidence: 0.9,
       resolution: "open",
     },
@@ -69,6 +71,7 @@ const TAGS: Proposal = {
       op: "add",
       tag: "night",
       category: "general",
+      in_library: true,
       confidence: 0.6,
       resolution: "open",
     },
@@ -77,6 +80,7 @@ const TAGS: Proposal = {
       op: "add",
       tag: "old",
       category: "general",
+      in_library: true,
       confidence: 0.5,
       resolution: "rejected",
     },
@@ -85,6 +89,7 @@ const TAGS: Proposal = {
       op: "remove",
       tag: "rain",
       category: "general",
+      in_library: true,
       confidence: 0.1,
       resolution: "open",
     },

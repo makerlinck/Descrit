@@ -28,14 +28,17 @@ import {
   TERM_CATEGORIES,
   type TermBrief,
   type TermCategory,
-  type TermMatch,
   type TermResolutionItem,
 } from "../../../api/types";
+import { useReferenceSuggestions } from "../../../api/vocab";
 import { Dialog } from "../../../components/Dialog";
 import { TermChip } from "../../../components/TermChip";
 import { showToast } from "../../../components/toast";
 import { Button, cx, uiStyles as u } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
+import { type CompletionItem, mergeSuggestions } from "../../../lib/completion";
+import { useDisplayName } from "../../../lib/displayName";
+import { useCompletionScope } from "../../../lib/reviewPrefs";
 import { termCache } from "../../../lib/termCache";
 import s from "./Annotate.module.css";
 
@@ -60,7 +63,7 @@ function validName(name: string): boolean {
   return name.length > 0 && name.length <= MAX_NAME && !CONTROL.test(name);
 }
 
-type Option = { kind: "term"; term: TermMatch } | { kind: "create"; name: string };
+type Option = CompletionItem | { kind: "create"; name: string };
 
 interface NearPrompt {
   name: string;
@@ -107,20 +110,39 @@ export function TermInput({
     return () => clearTimeout(id);
   }, [text]);
 
-  const query = useTermSuggestions(debounced, { enabled: open && debounced.length > 0 });
+  // 补全范围（设置 · 审核）：默认只列出资源库中使用的词条；放宽时在其后列出已启用参考词库的建议
+  const scope = useCompletionScope();
+  const withRefs = scope === "references";
+  const query = useTermSuggestions(debounced, {
+    enabled: open && debounced.length > 0,
+    inUse: true,
+  });
+  const refQuery = useReferenceSuggestions(debounced, {
+    enabled: withRefs && open && debounced.length > 0,
+  });
+  const display = useDisplayName();
   const typed = text.trim();
   // 建议是否已对应当前输入（去抖结束且请求返回）；之前显示上一次的建议，不显示「新建」
   const settled =
-    typed !== "" && debounced === typed && query.isSuccess && !query.isPlaceholderData;
+    typed !== "" &&
+    debounced === typed &&
+    query.isSuccess &&
+    !query.isPlaceholderData &&
+    (!withRefs || (refQuery.isSuccess && !refQuery.isPlaceholderData));
   const suggestions = typed ? (query.data ?? []) : [];
+  const refSuggestions = typed && withRefs ? (refQuery.data ?? []) : [];
   const exactHit = settled
     ? suggestions.find((m) => m.name === typed || m.matched_alias === typed)
     : undefined;
   const options = useMemo<Option[]>(() => {
-    const out: Option[] = suggestions.map((term) => ({ kind: "term", term }));
-    if (settled && !exactHit && validName(typed)) out.push({ kind: "create", name: typed });
+    const merged = mergeSuggestions(suggestions, refSuggestions);
+    const out: Option[] = [...merged];
+    const hasSame = merged.some((o) => (o.kind === "term" ? o.term.name : o.ref.name) === typed);
+    if (settled && !exactHit && !hasSame && validName(typed)) {
+      out.push({ kind: "create", name: typed });
+    }
     return out;
-  }, [suggestions, typed, exactHit, settled]);
+  }, [suggestions, refSuggestions, typed, exactHit, settled]);
   const activeIndex = Math.min(active, options.length - 1);
 
   // 输入变化时：有完全匹配的选它，否则选第一项
@@ -219,6 +241,12 @@ export function TermInput({
   };
 
   const choose = (o: Option) => {
+    if (o.kind === "reference") {
+      // 参考建议：没有对应的资源库词条时按新建流程（近似重复检查），分类预选为参考词条映射后的分类
+      void process([o.ref.name], o.ref.category);
+      reset();
+      return;
+    }
     if (o.kind === "term") {
       remember([o.term]);
       onAdd([o.term.name]);
@@ -334,7 +362,13 @@ export function TermInput({
         >
           {options.map((o, i) => (
             <div
-              key={o.kind === "term" ? o.term.term_id : `create:${o.name}`}
+              key={
+                o.kind === "term"
+                  ? o.term.term_id
+                  : o.kind === "reference"
+                    ? `ref:${o.ref.reference_term_id}`
+                    : `create:${o.name}`
+              }
               id={`${listId}-${i}`}
               role="option"
               tabIndex={-1}
@@ -354,11 +388,23 @@ export function TermInput({
                 <>
                   <span className={s.catDot} data-category={o.term.category} />
                   <span className={cx(s.optionName, has.has(o.term.name) && s.optionExisting)}>
-                    {o.term.matched_alias
-                      ? t.terms.aliasOf(o.term.matched_alias, o.term.name)
-                      : o.term.name}
+                    {"matched_alias" in o.term && o.term.matched_alias
+                      ? t.terms.aliasOf(o.term.matched_alias, display(o.term))
+                      : "matched_equivalent" in o.term && o.term.matched_equivalent
+                        ? t.terms.aliasOf(o.term.matched_equivalent, display(o.term))
+                        : display(o.term)}
                   </span>
-                  <span className={s.optionMeta}>{t.terms.usage(o.term.usage)}</span>
+                  <span className={s.optionMeta}>
+                    {"usage" in o.term
+                      ? t.terms.usage(o.term.usage)
+                      : (o.via?.vocabulary_name ?? "")}
+                  </span>
+                </>
+              ) : o.kind === "reference" ? (
+                <>
+                  <span className={s.catDot} data-category={o.ref.category} />
+                  <span className={s.optionName}>{display(o.ref)}</span>
+                  <span className={s.optionMeta}>{o.ref.vocabulary_name}</span>
                 </>
               ) : (
                 <>

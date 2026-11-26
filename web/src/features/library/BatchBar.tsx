@@ -1,6 +1,7 @@
 // 批量操作条：加入集合、运行标注、移出当前集合（位于手动集合时）、移入回收站；回收站中为恢复（plan §4.3）。
 import {
   CircleCheck,
+  ClipboardCheck,
   Folder,
   FolderMinus,
   FolderPlus,
@@ -47,6 +48,7 @@ export function BatchBar({
   onRestore,
   onClear,
   onAnnotate,
+  onReviewBatch,
 }: {
   count: number;
   total: number;
@@ -59,6 +61,8 @@ export function BatchBar({
   onRestore: () => void;
   onClear: () => void;
   onAnnotate: () => void;
+  /** 发起抽检（M2b） */
+  onReviewBatch: () => void;
 }) {
   const collections = useCollections();
   const options = useMemo(() => manualOptions(collections.data ?? []), [collections.data]);
@@ -125,6 +129,15 @@ export function BatchBar({
             disabled={busy}
           >
             {t.selection.runAnnotate}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<ClipboardCheck />}
+            onClick={onReviewBatch}
+            disabled={busy}
+          >
+            {t.batch.create}
           </Button>
           {inManualCollection ? (
             <Button

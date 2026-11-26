@@ -44,7 +44,9 @@ export function canRemove(job: Job): boolean {
   return isFinished(job);
 }
 
+/** 排队或执行中的任务可以取消；抽检升级与撤销执行批次已经做出的决定，不能取消（契约 63e3fe3） */
 export function canCancel(job: Job): boolean {
+  if (job.kind === "review_promote" || job.kind === "review_revoke") return false;
   return job.status === "queued" || job.status === "running";
 }
 

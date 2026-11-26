@@ -11,7 +11,14 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { type DragEvent, type ReactNode, useMemo, useRef, useState } from "react";
+import {
+  type DragEvent,
+  type ReactNode,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { errorText } from "../../api/errorText";
 import {
   useCollections,
@@ -24,8 +31,15 @@ import { type Collection, REVIEW_STATES, type ReviewState } from "../../api/type
 import { ConfirmDialog } from "../../components/Dialog";
 import { Popover } from "../../components/Popover";
 import { showToast } from "../../components/toast";
-import { cx, IconButton, StateDot, uiStyles as u } from "../../components/ui";
+import { cx, IconButton, IssueDot, StateDot, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
+import {
+  ASSET_DRAG_TYPE,
+  type AssetDropTarget,
+  canDropAssets,
+  getCurrentDrag,
+  subscribeDrag,
+} from "../../lib/dragDrop";
 import {
   emptyFilter,
   filterConditions,
@@ -183,12 +197,15 @@ export function Sidebar({
   filter,
   onScope,
   inert,
+  onDropAssets,
 }: {
   scope: LibraryScope;
   filter: LibraryFilter;
   onScope: (scope: LibraryScope, filter?: LibraryFilter) => void;
   /** 单图视图盖在资源库上时不可交互（Tab 不进入被遮住的侧栏） */
   inert?: boolean;
+  /** 把拖动的资源放到手动集合或回收站（docs/07 S1） */
+  onDropAssets?: (target: AssetDropTarget) => void;
 }) {
   const stats = useLibraryStats();
   const collections = useCollections();
@@ -200,6 +217,8 @@ export function Sidebar({
   const [confirmDelete, setConfirmDelete] = useState<Collection | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const dragging = useRef<string | null>(null);
+  // 正在拖动资源：可以放置的目标高亮
+  const assetDrag = useSyncExternalStore(subscribeDrag, getCurrentDrag, getCurrentDrag);
 
   const list = collections.data ?? [];
   const tree = useMemo(() => buildTree(list), [list]);
@@ -226,6 +245,8 @@ export function Sidebar({
     scope.kind === "all" &&
     conditions.has_pending_proposals === true &&
     Object.keys(conditions).length === 1;
+  const issuesActive =
+    scope.kind === "all" && conditions.has_issues === true && Object.keys(conditions).length === 1;
 
   const commitCreate = (name: string, kind: Collection["kind"], parentId: string | null) => {
     setEditing(null);
@@ -284,8 +305,45 @@ export function Sidebar({
     return !descendants(list, src).has(targetId);
   };
 
+  /** 资源的放置目标：可以放置时 preventDefault 并高亮，不可放置的不响应（dropEffect 为 none） */
+  const assetDropProps = (key: string, target: AssetDropTarget) => ({
+    onDragOver: (e: DragEvent) => {
+      if (!e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return false;
+      if (!canDropAssets(target, scope)) {
+        e.dataTransfer.dropEffect = "none";
+        return true;
+      }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = target.kind === "trash" ? "move" : "copy";
+      setDropTarget(key);
+      return true;
+    },
+    onDrop: (e: DragEvent) => {
+      if (!e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return false;
+      setDropTarget(null);
+      if (canDropAssets(target, scope)) {
+        e.preventDefault();
+        onDropAssets?.(target);
+      }
+      return true;
+    },
+  });
+  const canAssetDrop = (target: AssetDropTarget) =>
+    assetDrag !== null && canDropAssets(target, scope);
+
   const dropProps = (targetId: string | null) => ({
     onDragOver: (e: DragEvent) => {
+      const c = targetId ? list.find((x) => x.collection_id === targetId) : undefined;
+      if (
+        c &&
+        assetDropProps(c.collection_id, {
+          kind: "collection",
+          collectionId: c.collection_id,
+          collectionKind: c.kind,
+        }).onDragOver(e)
+      ) {
+        return;
+      }
       if (!e.dataTransfer.types.includes(DRAG_TYPE) || !canDropOn(targetId)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
@@ -293,6 +351,17 @@ export function Sidebar({
     },
     onDragLeave: () => setDropTarget((cur) => (cur === (targetId ?? "root") ? null : cur)),
     onDrop: (e: DragEvent) => {
+      const c = targetId ? list.find((x) => x.collection_id === targetId) : undefined;
+      if (
+        c &&
+        assetDropProps(c.collection_id, {
+          kind: "collection",
+          collectionId: c.collection_id,
+          collectionKind: c.kind,
+        }).onDrop(e)
+      ) {
+        return;
+      }
       const src = e.dataTransfer.getData(DRAG_TYPE);
       setDropTarget(null);
       if (!src || !canDropOn(targetId)) return;
@@ -316,6 +385,11 @@ export function Sidebar({
             s.row,
             activeId === c.collection_id && s.active,
             dropTarget === c.collection_id && s.dropTarget,
+            canAssetDrop({
+              kind: "collection",
+              collectionId: c.collection_id,
+              collectionKind: c.kind,
+            }) && s.dropCandidate,
           )}
           style={{ paddingLeft: 8 + depth * 14 }}
           {...dragProps(c)}
@@ -498,6 +572,19 @@ export function Sidebar({
                 <span className={s.count}>{st ? formatCount(st.with_pending_proposals) : ""}</span>
               </button>
             </li>
+            <li>
+              <button
+                type="button"
+                className={cx(s.row, s.rowButton, issuesActive && s.active)}
+                onClick={() => onScope({ kind: "all" }, { ...emptyFilter, hasIssues: true })}
+              >
+                <span className={s.dotSlot}>
+                  <IssueDot count={1} />
+                </span>
+                <span className={s.name}>{t.library.hasIssues}</span>
+                <span className={s.count}>{st ? formatCount(st.with_issues) : ""}</span>
+              </button>
+            </li>
           </ul>
         </section>
 
@@ -640,8 +727,22 @@ export function Sidebar({
 
       <button
         type="button"
-        className={cx(s.row, s.rowButton, s.trash, scope.kind === "trash" && s.active)}
+        className={cx(
+          s.row,
+          s.rowButton,
+          s.trash,
+          scope.kind === "trash" && s.active,
+          dropTarget === "trash" && s.dropTarget,
+          canAssetDrop({ kind: "trash" }) && s.dropCandidate,
+        )}
         onClick={() => onScope({ kind: "trash" }, emptyFilter)}
+        onDragOver={(e) => {
+          assetDropProps("trash", { kind: "trash" }).onDragOver(e);
+        }}
+        onDragLeave={() => setDropTarget((cur) => (cur === "trash" ? null : cur))}
+        onDrop={(e) => {
+          assetDropProps("trash", { kind: "trash" }).onDrop(e);
+        }}
       >
         <Trash2 className={s.icon} />
         <span className={s.name}>{t.library.trash}</span>

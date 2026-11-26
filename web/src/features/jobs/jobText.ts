@@ -31,10 +31,20 @@ export function jobResultText(job: Job): string | null {
   if (job.status === "failed" && job.error) return errorLabel(job.error);
   const r = job.result;
   if (!r) return null;
-  if (r.kind === "import") return t.jobs.importResult(r.added, r.duplicates, r.failed);
-  if (r.kind === "annotate")
-    return t.jobs.annotateResult(r.auto_filled, r.proposed, r.unchanged, r.failed);
-  return t.jobs.purgeResult(r.purged);
+  switch (r.kind) {
+    case "import":
+      return t.jobs.importResult(r.added, r.duplicates, r.failed);
+    case "annotate":
+      return t.jobs.annotateResult(r.auto_filled, r.proposed, r.unchanged, r.failed);
+    case "trash_purge":
+      return t.jobs.purgeResult(r.purged);
+    case "review_promote":
+      return t.jobs.promoteResult(r.changed, r.skipped);
+    case "review_revoke":
+      return t.jobs.revokeResult(r.changed, r.skipped);
+    case "term_unify":
+      return t.jobs.unifyResult(r.rewritten, r.skipped);
+  }
 }
 
 /** 耗时（数据形式）：1h 20m、6m 5s、45s */

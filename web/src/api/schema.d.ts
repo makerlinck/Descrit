@@ -457,6 +457,7 @@ export interface paths {
         /**
          * @description queued 的任务立即变为 cancelled；running 的任务在当前项处理完后变为 cancelled。
          *     剩余的 pending 项标记为 skipped，计入 progress.skipped。已结束的任务返回 409。
+         *     review_promote 与 review_revoke 不能取消（409 `conflict`）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
          */
         post: operations["cancelJob"];
         delete?: never;
@@ -499,9 +500,13 @@ export interface paths {
         /**
          * 词条自动补全与浏览
          * @description - 提供 `q` 时为自动补全：先匹配前缀，再匹配包含；两组内部都按 usage 降序、name 升序。
-         *       匹配在「近似键」上进行（见 TermName），同时匹配词条名与别名；通过别名命中时 matched_alias 为该别名。
-         *       只返回前 `limit` 项，next_cursor 恒为 null；
-         *     - 不提供 `q` 时按 name 升序浏览，游标分页。
+         *       匹配在「近似键」上进行（见 TermName），同时匹配词条名、别名，以及与之等价的参考词条的名称；
+         *       通过别名命中时 matched_alias 为该别名，通过等价的参考词条命中时 matched_equivalent 为该名称
+         *       （只看已启用参考词库中、未映射为 exclude 的参考词条）。只返回前 `limit` 项，next_cursor 恒为 null；sort 被忽略；
+         *     - 不提供 `q` 时为浏览（词表浏览器 S9）：按 sort 排序、游标分页，可以用 contains 筛选；游标与 sort 不一致时 400；
+         *     - 两种方式默认都不返回已弃用的词条（include_deprecated）；
+         *     - 这里只有资源库词表（用户建立的、以及基准中用到的词条）。参考词库的建议另由 `GET /api/reference-terms` 提供，
+         *       两者在客户端合并（资源库词条在前）。
          */
         get: operations["listTerms"];
         put?: never;
@@ -559,8 +564,16 @@ export interface paths {
          * 修改分类、特征、别名与蕴含关系
          * @description - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
          *     - remove_aliases 中不存在的别名忽略；
-         *     - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环：409 `conflict`；
-         *     - M2a 不能修改词条名，也不能删除词条。
+         *     - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环（按等价类计算，蕴含与自己等价的词条也算环）：409 `conflict`；
+         *     - category 与已关联实体的 kind 不再对应时：409 `conflict`（先解除关联）；
+         *     - deprecated / replaced_by：弃用不改动任何基准（docs/02 §3.1）。replaced_by 只能在修改后 deprecated 为 true 时设置
+         *       （已弃用的词条可以只改 replaced_by），不得是自身或已弃用的词条（400）；取消弃用时 replaced_by 一并清除；
+         *       弃用一个仍是其它词条 replaced_by 的词条：409 `conflict`（先修改那些词条的替代）；
+         *     - replaced_by、mirror_of、implies 指向不存在的词条：400（details.path）；
+         *     - mirror_of 是对称的：设置 A 的镜像为 B 时 B 的镜像也设为 A；任一方已有其它镜像：409 `conflict`；null 清除双方；
+         *       与等价组的约束冲突（互为镜像的词条不能等价）：409 `conflict`；
+         *     - 不能修改词条名，也不能删除词条。同一个东西的多个写法用等价关系表达（`POST /api/equivalences`），
+         *       需要时再用「统一资源库中的词条记录」改写基准。
          */
         patch: operations["patchTerm"];
         trace?: never;
@@ -589,7 +602,10 @@ export interface paths {
          *     - 规范化后内容为空的提交，结果状态为 empty；
          *     - verify / save_draft：当前待审提议中被新内容满足的 open 条目记为 accepted，reject 中列出的记为 rejected，其余保持 open；
          *     - revert / clear：该资源的全部待审提议标为 superseded；
-         *     - 内容中的词条名若既不是词条也不是别名，自动建为 `unknown` 分类的词条；别名解析为词条名后去重（保留第一次出现的位置）。
+         *     - 内容中的名称按顺序解析：资源库词条名 → 资源库别名 → 已启用参考词库（按 priority）中、与某个资源库词条等价的参考词条 → 该资源库词条；
+         *       解析后去重（保留第一次出现的位置）；
+         *     - 仍未解析的名称建为新的资源库词条，分类依次取自：本次提交接受的提议条目所属提供方的参考词库、
+         *       第一个含有同名词条的已启用参考词库（映射后的分类；映射为 exclude 的跳过）；都没有时为 `unknown`。
          *     响应中的 content 是规范化之后的内容，客户端以它为准。
          */
         post: operations["commitBaseline"];
@@ -734,7 +750,9 @@ export interface paths {
          * @description 只处理选择中 status=active 的资源，每个资源一个任务项。没有资源时任务立即 done（total 0）。
          *     - runs 中的 provider 不得重复（400）；model_id 不存在：404；
          *     - 提交时模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
-         *     - 任务开始处理资源之前，先把各 run 所用模型的标签表自动导入词表（该标签表此前没有导入过时；规则见 Model.vocabulary_imported），计入 AnnotateResult.imported_terms；
+         *     - 模型的标签表是一个参考词库（Model.reference_vocabulary_id），**不会**导入资源库词表。提供方输出的名称按顺序解析：
+         *       资源库词条名 → 资源库别名 → 该模型参考词库中、与资源库词条等价的参考词条 → 该资源库词条；已弃用的词条换成替代词条，没有替代时保持原样；
+         *       仍未解析的名称只有在被自动填充时才建为资源库词条（分类取自该模型的参考词库），只进入提议的名称不建词条；
          *     - 每个资源在一个事务内写入：自动填充（至多一个 auto_fill 修订）或待审提议，规则见 docs/02 §4；
          *     - 只保留置信度不低于本次阈值的标签（加入条目）；不保存完整的概率分布，WD14 不产生 remove 条目；
          *     - 任务的 resource_class：使用 GPU 执行提供方时为 gpu，否则 cpu。
@@ -825,6 +843,522 @@ export interface paths {
         head?: never;
         /** @description 只修改提供的字段；null 表示「无」。提供方必须是 /api/annotators 中支持该类型的 provider（不要求当前可用），否则 400。 */
         patch: operations["patchSettings"];
+        trace?: never;
+    };
+    "/api/equivalences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 记录两个词条等价（指同一个东西）
+         * @description a、b 各是一个资源库词条或一个参考词条。等价是对称、可传递的：a 与 b 所在的等价组合并为一组（docs/01「等价」）。
+         *     - 合并后的组中，每个参考词库至多一个成员（一对一），否则 409 `conflict`（details.reference_vocabulary_id）；
+         *     - 组中的资源库词条关联到不同的实体、或其中两个互为镜像：409 `conflict`；
+         *     - 按等价类计算的蕴含关系会因此形成环：409 `conflict`；
+         *     - a 与 b 相同：400；已在同一组：200，不变；
+         *     - 合并两个组时保留 a 所在组的 group_id；a 不在组中时保留 b 所在组的；都不在组中时新建一组。
+         *     组中有多个资源库词条、需要取一个作为「该组对应的资源库词条」时（TermResolution.equivalent_of、ReferenceTermMatch.library_term、
+         *     名称解析），取未弃用的中名称最小的；全部弃用时取名称最小的。
+         *     只是词表层面的记录：**不改动任何基准**，随时可以移除（POST /api/equivalences/remove）。
+         *     筛选与搜索把同一组中的资源库词条当作同一个词条；编译到某个参考词库的命名时（M3），词条换成组中该参考词库的成员，没有时保持原样。
+         */
+        post: operations["addEquivalence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/equivalences/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 把一个成员移出它所在的等价组
+         * @description 组中只剩一个成员时解散。成员不存在：404；不在任何组中：409 `conflict`。不改动任何基准。
+         */
+        post: operations["removeEquivalence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/equivalences/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getEquivalenceGroup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/equivalences/{group_id}/unify/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 预览「统一资源库中的词条记录」
+         * @description 只读。representative 必须是组中的资源库词条（不存在或不在组中都是 400）。
+         */
+        post: operations["previewUnify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/equivalences/{group_id}/unify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 统一资源库中的词条记录（以任务执行）
+         * @description 可选的整理工具，编译不依赖它。把基准中组内其它资源库词条改写为 representative（docs/02 §3.1）：
+         *     - 每个改写的基准产生一个修订，action `term_unify`、actor `human`，**审核状态与 protected 不变**；不算抽检批次的事后缺陷；
+         *       open 批次成员的入批修订随之更新（已决定、升级任务尚未处理到的成员不更新，升级时按修订变化跳过）；
+         *     - 重复时保留靠前的位置，条目的关联词条同样处理；
+         *     - 被改写掉的词条仍留在词表与等价组中（usage 变为 0）；deprecate_others 为 true 时，同时把它们设为已弃用、替代为 representative，
+         *       这样以后的提供方输出也会落到 representative 上；此时组外以这些词条为替代的词条，替代一并改为 representative
+         *       （deprecate_others 为 false 时不改动任何词条的替代）；
+         *     - 处理时内容不合法的基准计入 progress.failed；已被清除的资源计入 skipped；
+         *     - representative 不是组中的资源库词条：400；组中没有其它资源库词条、同一组已有进行中的统一任务，
+         *       或 deprecate_others 为 true 而 representative 本身已弃用：409 `conflict`。
+         */
+        post: operations["unifyTerms"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/reference-vocabularies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 参考词库（按 priority 升序） */
+        get: operations["listReferenceVocabularies"];
+        put?: never;
+        /**
+         * 导入一个参考词库（CSV / JSON / 每行一个名称）
+         * @description multipart/form-data：`file` 为文件（不超过 64 MiB、500 000 个名称），`options` 为 JSON（ReferenceVocabularyImport）。
+         *     - 名称按提供方的清理规则处理（TermName）：删除逗号、合并空白，清理后为空的跳过；清理后重复的保留第一个；
+         *     - 使用次数必须是 0 到 9 223 372 036 854 775 807 之间的整数，否则 400（details.line）；模型标签表中超出范围的次数记为 null；
+         *     - 文件中的分类去掉首尾空白后保存为来源分类（没有分类列时为空串），初始映射按 options.category_preset：默认 `booru`
+         *       （0 → general、1 → artist、3 → copyright、4 → character、5 → meta、9 → exclude，其余 → unknown），`none` 为全部 unknown；
+         *       之后可以用 PATCH 修改 category_map；
+         *     - 新导入的参考词库排在最后（priority 最大）；可以同时启用多个参考词库；
+         *     - 不改动资源库词表（分类为 unknown 的词条除外，见 patchReferenceVocabulary）；名称已存在（name 唯一）：409 `conflict`；
+         *       文件无法解析：400（details.line）。
+         */
+        post: operations["importReferenceVocabulary"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/reference-vocabularies/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 设置参考词库的优先顺序
+         * @description vocabulary_ids 必须正好是全部参考词库、各出现一次，否则 400。顺序决定 priority（第一个为 0）：
+         *     多个已启用的参考词库有同名词条时，分类与等价查找取优先的那个。
+         */
+        post: operations["orderReferenceVocabularies"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/reference-vocabularies/{vocabulary_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vocabulary_id: components["parameters"]["VocabularyIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getReferenceVocabulary"];
+        put?: never;
+        post?: never;
+        /**
+         * @description 删除参考词库及其词条；等价组中它的成员一并移除（组只剩一个成员时解散）。资源库词表与基准不受影响。
+         *     模型登记的参考词库（origin.kind = model）不能删除，只能停用：409 `conflict`。
+         */
+        delete: operations["deleteReferenceVocabulary"];
+        options?: never;
+        head?: never;
+        /**
+         * @description 修改名称、是否启用与分类映射（顺序用 POST /api/reference-vocabularies/order）。category_map 整体替换；没有出现的来源分类映射为 unknown。
+         *     不改动资源库词表中已有分类的词条（它们的分类是资源库自己的数据）；只有分类为 unknown 的资源库词条，
+         *     在已启用的参考词库中按优先顺序找到同名、且映射为具体分类的词条时，改为该分类（导入、启用、调整顺序、模型登记后同样如此）。
+         *     名称重复：409 `conflict`。
+         */
+        patch: operations["patchReferenceVocabulary"];
+        trace?: never;
+    };
+    "/api/reference-terms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 参考词条的补全建议与浏览
+         * @description - `q` 中的控制字符按空格处理；
+         *     - 提供 `q` 时为补全建议：在 vocabulary_id 指定的参考词库（省略时为全部已启用的）中，先匹配前缀、再匹配包含（近似键），
+         *       组内按 count 降序、名称升序；只返回前 limit 项，next_cursor 恒为 null。同名的参考词条只返回一条。处理顺序：先去掉映射为 exclude 的词条，
+         *       再按名称去重（取所查参考词库中 priority 最前、分类不是 unknown 的那条；都是 unknown 时取 priority 最前的那条；按它的 count 排序），
+         *       最后按 `category` 筛选；因此 category 是该名称的有效分类（contracts/README「有效分类」）。不足 3 个字符的包含匹配只在所查参考词库合计 count 最高的 5 000 个参考词条中查找
+         *       （前缀匹配不受此限）；
+         *     - 不提供 `q` 时为浏览：必须且只能给一个 vocabulary_id，按名称升序、游标分页；
+         *     - 建议与浏览都不返回映射为 exclude 的词条，所以 category 不会是 exclude；
+         *     - 任一 vocabulary_id 不存在时返回 404 `not_found`；
+         *     - 每项的 library_term 是同名、以它为别名、或与它等价的资源库词条（没有时为 null），客户端据此决定沿用还是新建。
+         */
+        get: operations["listReferenceTerms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/entities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 实体列表（按 name 升序，游标分页） */
+        get: operations["listEntities"];
+        put?: never;
+        /**
+         * @description - 同一 kind 下名称已存在：409 `conflict`；
+         *     - terms（身份词条）的分类必须与 kind 对应（character / copyright / artist 对应同名分类，object 对应 general），否则 400；
+         *       已关联到其它实体的词条：409 `conflict`（details.entity_id）；身份词条所在的等价组中有关联到其它实体的资源库词条
+         *       （与 addEquivalence 的约束对称）：409 `conflict`（details.entity_id 为那个实体）；
+         *     - intrinsics 不得包含身份词条，否则 400；词条不存在：400。
+         */
+        post: operations["createEntity"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/entities/{entity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entity_id: components["parameters"]["EntityIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getEntity"];
+        put?: never;
+        post?: never;
+        /** @description 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。 */
+        delete: operations["deleteEntity"];
+        options?: never;
+        head?: never;
+        /** @description 规则同 createEntity；terms、intrinsics 整体替换。kind 不能修改。 */
+        patch: operations["patchEntity"];
+        trace?: never;
+    };
+    "/api/review-batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 抽检批次列表（按 created_at 倒序） */
+        get: operations["listReviewBatches"];
+        put?: never;
+        /**
+         * 发起抽检批次
+         * @description 选择中满足入批条件的资源成为成员（docs/02 §5）：status=active、审核状态为 draft 或 derived、且不在其它 open 批次中；其余跳过。
+         *     按 sample_seed 确定性抽样：成员按 sha256(sample_seed + asset_id) 排序，取前 ceil(成员数 × sample_rate) 个（至少 1 个）。
+         *     ceil(n × rate) 与默认缺陷阈值按十进制计算，不受二进制浮点误差影响（如 100 × 0.07 = 7）。
+         *     跳过的资源只计入一类，按 inactive → in_open_batch → state 的顺序判断；不存在的 ID 计入 inactive。
+         *     同步完成；成员上限 100 000（按可以入批的资源数计），超过时 400。没有可以入批的资源：409 `conflict`。
+         */
+        post: operations["createReviewBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 预览入批与抽样数量（只读） */
+        post: operations["previewReviewBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getReviewBatch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/{batch_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 批次成员（抽中的在前，各自按 asset_id 升序） */
+        get: operations["listReviewBatchMembers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/{batch_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 对批次做出决定
+         * @description 只有 ReviewBatch.decidable 为 true 时可以决定，否则 409 `conflict`（含批次不是 open）。
+         *     - 通过（passed）：创建 review_promote 任务（ReviewBatch.job_id），把未抽中、且当前修订仍等于入批修订、状态仍为 draft / derived、
+         *       不是其它 open 批次成员的 active 成员升为 sampled（任务处理到该成员时判断）；
+         *     - 失败（failed）：未抽中的成员不变，开一个 batch_failed 问题。
+         *     决定之后成员不再占用「同一时间只能在一个 open 批次中」的名额。决定时冻结 verdicts、excluded 与 pass_rate，之后不再变化。
+         */
+        post: operations["decideReviewBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/{batch_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 取消 open 的批次
+         * @description 已记录的结论与因此 verified 的资源不变；其余成员不变。批次不是 open：409 `conflict`。
+         */
+        post: operations["cancelReviewBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/review-batches/{batch_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 撤销已通过的批次
+         * @description 批次不是 passed：409 `conflict`（升级任务排队或执行中时同样 409）。
+         *     创建 review_revoke 任务：当前仍因本批次处于 sampled 的成员回到 draft，protected 恢复为入批时的值；
+         *     action 为 `batch_revoke`。本批次的 batch_defects 问题随之自动解决。
+         */
+        post: operations["revokeReviewBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 问题列表（按 created_at 倒序，游标分页） */
+        get: operations["listIssues"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 问题计数（顶栏、导航与问题队列的分组） */
+        get: operations["getIssueStats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 忽略问题
+         * @description 只作用于 open 的问题；返回实际改变的数量。忽略之后，自动问题的条件消失时它保持 dismissed；条件再次出现时开一个新的问题。
+         */
+        post: operations["dismissIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 手动标为已解决
+         * @description 只作用于没有自动解决条件的问题（M2b 中为 batch_failed），且状态为 open 或 dismissed；其它忽略。返回实际改变的数量。
+         */
+        post: operations["resolveIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/issues/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 重新打开已忽略的问题
+         * @description 只作用于 dismissed 的问题；自动问题只有在条件仍然成立时才重新打开，其它忽略。返回实际改变的数量。
+         */
+        post: operations["reopenIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/events": {
@@ -918,6 +1452,7 @@ export interface components {
          *     - revision_conflict：基准提交的 expected_revision 不是当前修订（details.current_revision）；
          *     - term_exists：词条名或别名已存在（details.term_id）；
          *     - near_duplicate：与已有词条只差大小写或空格/下划线（details.term_ids）；
+         *     - conflict：因实体关联而冲突时（createEntity、patchEntity、patchTerm、addEquivalence）带 details.entity_id；
          *     - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
          * @enum {string}
          */
@@ -944,7 +1479,7 @@ export interface components {
             };
         };
         /**
-         * @description 见 docs/02 §1。M2a 只产生 empty、draft、verified；derived（M5）与 sampled（M2b）暂时不会出现。
+         * @description 见 docs/02 §1。sampled 由抽检批次产生（M2b）；derived 在 M5 之前不会出现。
          * @enum {string}
          */
         ReviewState: "empty" | "draft" | "derived" | "sampled" | "verified";
@@ -980,7 +1515,7 @@ export interface components {
             tags_preview: string[];
             /** @description status=pending 的提议数 */
             pending_proposals: number;
-            /** @description 问题队列在 M2b 实现，M2a 恒为 0 */
+            /** @description 该资源 open 的问题数（M2b 中只有 pending_proposals 关联到资源，所以为 0 或 1） */
             issue_count: number;
         };
         /** @description AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。 */
@@ -1047,14 +1582,19 @@ export interface components {
             ratings?: components["schemas"]["Rating"][];
             /**
              * @description 每个词条都必须命中（AND）。名称去掉首尾空白后按词条名或别名解析（区分大小写、原样匹配）；
-             *     命中按蕴含关系展开：资源含有该词条，或含有（直接或间接）蕴含它的词条。例如 long_hair 也命中 very_long_hair。
+             *     命中按等价与蕴含关系展开：资源含有与该词条等价（同一等价组）的任一资源库词条，或含有（直接或间接）蕴含它们的词条。
+             *     蕴含关系在等价类之间计算：X 蕴含 Y 视为 X 所在的类蕴含 Y 所在的类。例如 long_hair 也命中 very_long_hair。
              *     无法解析的名称不命中任何资源。
              */
             tags_include?: components["schemas"]["TermName"][];
-            /** @description 任一词条命中（同样按蕴含关系展开）的资源被排除；无法解析的名称不排除任何资源。 */
+            /** @description 任一词条命中（同样按等价与蕴含关系展开）的资源被排除；无法解析的名称不排除任何资源。 */
             tags_exclude?: components["schemas"]["TermName"][];
             /** @description true 只包含有待审提议的资源；false 只包含没有的 */
             has_pending_proposals?: boolean;
+            /** @description true 只包含有 open 问题的资源（M2b 中即 pending_proposals 问题）；false 只包含没有的 */
+            has_issues?: boolean;
+            /** @description 只包含该抽检批次的成员（批次不存在时不命中任何资源；已清除的成员不算，清除后再导入的同一文件也不算） */
+            review_batch?: components["schemas"]["AssetBatchFilter"];
             imported_after?: components["schemas"]["Timestamp"];
             imported_before?: components["schemas"]["Timestamp"];
             min_width?: number;
@@ -1115,7 +1655,7 @@ export interface components {
             };
             /** @description draft 中 protected 的数量（包含在 by_review_state.draft 内） */
             draft_protected: number;
-            /** @description M2a 恒为 0 */
+            /** @description 有 open 问题的 active 资源数 */
             with_issues: number;
             with_pending_proposals: number;
         };
@@ -1178,7 +1718,7 @@ export interface components {
             received: number;
         };
         /** @enum {string} */
-        JobKind: "import" | "trash_purge" | "annotate";
+        JobKind: "import" | "trash_purge" | "annotate" | "review_promote" | "review_revoke" | "term_unify";
         /**
          * @description done 表示处理结束，可能含失败项（progress.failed > 0，界面归入「失败」组）；
          *     failed 表示任务整体失败（例如路径不可读），见 error。
@@ -1237,18 +1777,17 @@ export interface components {
             /** @description 结果与基准一致，或与上一次相同提供方、模型与参数的提议相同，没有写入 */
             unchanged: number;
             failed: number;
-            /** @description 自动新建的 unknown 词条数 */
+            /** @description 本次运行因自动填充而新建的资源库词条数（分类取自模型的参考词库，不在其中的为 unknown） */
             new_terms: number;
-            /** @description 本次任务自动导入模型标签表时新建或改了分类的词条数（标签表已导入过时为 0） */
-            imported_terms: number;
         };
-        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"];
+        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"] | components["schemas"]["ReviewBatchJobResult"] | components["schemas"]["TermUnifyResult"];
         Job: {
             job_id: components["schemas"]["Ulid"];
             kind: components["schemas"]["JobKind"];
             /**
              * @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
              *     annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
+             *     review_promote / review_revoke：批次标题。term_unify：代表词条的名称。
              */
             subject: string | null;
             status: components["schemas"]["JobStatus"];
@@ -1295,7 +1834,7 @@ export interface components {
         /**
          * @description 词条名或别名，按输入原样保存（docs/01 §3.2「词条文本」）：只去掉首尾空白（去掉后不得为空），
          *     不做空格与下划线的转换，不改大小写；不得包含逗号与控制字符，经接口传入的名称含有它们时返回 400 `invalid_request`。
-         *     提供方与模型标签表给出的标签不走这条校验，而是先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，
+         *     提供方与参考词库给出的标签不走这条校验，而是先清理：删除逗号，控制字符视为空白，连续空白合并为一个空格，
          *     去掉首尾空白；清理后为空的标签丢弃。
          *     「近似键」= 转小写（Unicode）并把空格换成下划线；两个名称近似键相同而原文不同，即为近似重复。
          */
@@ -1315,6 +1854,7 @@ export interface components {
             name: string;
             category: components["schemas"]["TermCategory"];
             traits: components["schemas"]["TermTrait"][];
+            deprecated: boolean;
         };
         Term: {
             term_id: components["schemas"]["TermId"];
@@ -1323,8 +1863,20 @@ export interface components {
             traits: components["schemas"]["TermTrait"][];
             /** @description 按名称升序 */
             aliases: string[];
+            /** @description 已弃用：不出现在自动补全中；提供方输出与编译（M3）时换成 replaced_by，没有替代时保持原样（不丢弃）；已有基准不变 */
+            deprecated: boolean;
+            /** @description 弃用后的替代词条 */
+            replaced_by: components["schemas"]["TermBrief"] | null;
             /** @description 直接蕴含的词条（very_long_hair → long_hair） */
             implies: components["schemas"]["TermBrief"][];
+            /** @description 直接蕴含本词条的词条 */
+            implied_by: components["schemas"]["TermBrief"][];
+            /** @description 左右镜像对（翻转派生时互换，M5） */
+            mirror_of: components["schemas"]["TermBrief"] | null;
+            /** @description 本词条是其身份词条的实体 */
+            entity: components["schemas"]["EntityRef"] | null;
+            /** @description 本词条所在的等价组（含本词条自身）；不在任何组中时为 null */
+            equivalence: components["schemas"]["EquivalenceGroup"] | null;
             /** @description 当前基准中含有该词条的资源数（含回收站） */
             usage: number;
         };
@@ -1333,9 +1885,15 @@ export interface components {
             name: string;
             category: components["schemas"]["TermCategory"];
             traits: components["schemas"]["TermTrait"][];
+            deprecated: boolean;
+            /** @description 词条所在的等价组（GET /api/equivalences/{group_id}）；不在任何等价组中时为 null */
+            equivalence_group_id: components["schemas"]["Ulid"] | null;
+            entity: components["schemas"]["EntityRef"] | null;
             usage: number;
             /** @description 通过别名命中时为该别名 */
             matched_alias: string | null;
+            /** @description 通过等价的参考词条命中时为该参考词条的名称 */
+            matched_equivalent: string | null;
         };
         TermPage: {
             items: components["schemas"]["TermMatch"][];
@@ -1360,6 +1918,9 @@ export interface components {
             remove_aliases?: string[];
             /** @description 整体替换直接蕴含关系 */
             implies?: components["schemas"]["TermId"][];
+            deprecated?: boolean;
+            replaced_by?: components["schemas"]["TermId"] | null;
+            mirror_of?: components["schemas"]["TermId"] | null;
         };
         TermResolveRequest: {
             names: components["schemas"]["TermName"][];
@@ -1372,6 +1933,10 @@ export interface components {
                 exact: components["schemas"]["TermBrief"] | null;
                 /** @description 以它为别名的词条 */
                 alias_of: components["schemas"]["TermBrief"] | null;
+                /** @description 已启用参考词库中有同名的参考词条、且它与这个资源库词条等价（按 priority 取第一个） */
+                equivalent_of: components["schemas"]["TermBrief"] | null;
+                /** @description 已启用参考词库中同名的参考词条，按参考词库的 priority 排序，不含映射为 exclude 的；新建词条时取有效分类（第一个不是 unknown 的分类，都是 unknown 时为 unknown） */
+                references: components["schemas"]["ReferenceTermRef"][];
                 /** @description 词条名或某个别名与之近似重复（近似键相同、原文不同）的词条；不含 exact 与 alias_of */
                 near: components["schemas"]["TermBrief"][];
             }[];
@@ -1431,6 +1996,22 @@ export interface components {
             /** @description content.nl 的检测结果；nl 为 null 时为 null */
             nl_language: components["schemas"]["NlVerdict"] | null;
             updated_at: components["schemas"]["Timestamp"] | null;
+            /**
+             * @description 与该资源当前相关的抽检批次：资源是某个 open 批次的成员时为该批次；否则状态为 sampled 时为使它升级的批次；其余为 null。
+             *     清除后再导入的同一文件不继承原来的成员关系
+             */
+            review_batch: components["schemas"]["BaselineReviewBatch"] | null;
+        };
+        BaselineReviewBatch: {
+            batch_id: components["schemas"]["Ulid"];
+            title: string;
+            status: components["schemas"]["ReviewBatchStatus"];
+            /** @description 是否为该批次抽中的成员 */
+            sampled: boolean;
+            /** @description 抽中成员的结论；未抽中的成员为 null */
+            verdict: components["schemas"]["BatchVerdict"] | null;
+            /** @description 入批修订（统一词条记录会把它更新为统一产生的修订） */
+            entry_revision: number;
         };
         ProposalRejection: {
             proposal_id: components["schemas"]["Ulid"];
@@ -1443,6 +2024,10 @@ export interface components {
          *     - revert（回退）：用 to_revision 的内容生成新修订，状态 verified；
          *     - clear（清空）：内容清空，状态 empty。
          *     以上动作在规范化后内容为空时，结果状态都是 empty。
+         *     抽检：资源是某个 open 批次中尚无结论的抽中成员时，verify、revert 与 clear 记录结论（按动作判断，不按结果状态：
+         *     因内容为空而结果为 empty 的 verify、revert 同样记录）：内容与入批修订相同为 pass，否则为 fixed（BaselineCommitResult.batch_verdict）。
+         *     save_draft 不记录结论。
+         *     事后缺陷：资源为 sampled 时，任何改变内容的人工提交记为使它升级的批次的一次事后缺陷。
          */
         BaselineCommit: components["schemas"]["BaselineVerify"] | components["schemas"]["BaselineSaveDraft"] | components["schemas"]["BaselineRevert"] | components["schemas"]["BaselineClear"];
         BaselineVerify: {
@@ -1491,17 +2076,22 @@ export interface components {
             /** @description 是否产生了新修订 */
             changed: boolean;
             baseline: components["schemas"]["Baseline"];
+            /** @description 本次提交为抽检批次记录的结论；没有记录时为 null */
+            batch_verdict: ("pass" | "fixed") | null;
         };
         /**
          * @description auto_fill 自动填充；verify 人工确认（之前不是 verified）；edit 对已 verified 基准的人工修改；
-         *     save_draft 人工保存为草稿；revert 回退；clear 清空。batch_pass / batch_fail（M2b）、derive / rederive（M5）暂不出现。
+         *     save_draft 人工保存为草稿；revert 回退；clear 清空；
+         *     batch_pass 抽检批次通过后升为 sampled；batch_revoke 批次撤销后回到 draft；
+         *     term_unify 「统一资源库中的词条记录」把等价词条改写为代表词条（状态不变）。
+         *     derive / rederive（M5）暂不出现。
          * @enum {string}
          */
-        RevisionAction: "auto_fill" | "verify" | "edit" | "save_draft" | "revert" | "clear" | "batch_pass" | "batch_fail" | "derive" | "rederive";
+        RevisionAction: "auto_fill" | "verify" | "edit" | "save_draft" | "revert" | "clear" | "batch_pass" | "batch_revoke" | "term_unify" | "derive" | "rederive";
         RevisionSummary: {
             revision: number;
             action: components["schemas"]["RevisionAction"];
-            /** @description `human` 或提供方 id（如 `builtin:wd14`） */
+            /** @description `human`、提供方 id（如 `builtin:wd14`）或 `batch:<batch_id>` */
             actor: string;
             review_state: components["schemas"]["ReviewState"];
             protected: boolean;
@@ -1526,7 +2116,7 @@ export interface components {
             proposal_ids: components["schemas"]["Ulid"][];
             created_at: components["schemas"]["Timestamp"];
             content: components["schemas"]["BaselineContent"];
-            /** @description content.tags 中仍存在的词条的当前信息，顺序与 content.tags 相同 */
+            /** @description content.tags 中词条的当前信息，顺序与 content.tags 相同（词条不会被删除，所以总能找到） */
             terms: components["schemas"]["TermBrief"][];
         };
         NlLanguageRequest: {
@@ -1561,10 +2151,12 @@ export interface components {
             key: string;
             /** @enum {string} */
             op: "add" | "remove";
-            /** @description 已按别名解析的词条名 */
+            /** @description 按 annotateAssets 的规则解析后的名称（资源库词条名，或尚未进入资源库的提供方原名） */
             tag: string;
-            /** @description 读取时的词表分类；不在词表中为 unknown */
+            /** @description 读取时：在资源库词表中时为词条的分类；否则为提供方参考词库中该名称映射后的分类；都没有、或映射为 exclude（视同参考词库中没有该名称）时为 unknown */
             category: components["schemas"]["TermCategory"];
+            /** @description tag 是否已是资源库词条；不是时，接受它会新建词条（分类同 category） */
+            in_library: boolean;
             confidence: number;
             resolution: components["schemas"]["EntryResolution"];
         };
@@ -1711,11 +2303,11 @@ export interface components {
                 character: number;
             };
             /**
-             * @description 当前标签表（按其 sha256 识别）是否已导入词表。模型第一次用于标注任务时，在处理任何资源之前自动导入（这是唯一的导入时机）：
-             *     general / character 标签按标签表分类建词条（rating 类不导入），已有的同名 unknown 词条改为标签表的分类，
-             *     其它已有名称不改动；verbatim 名单（WD14 的颜文字）中的标签带 verbatim 特征。标签表变化后再次导入。
+             * @description 模型标签表登记成的参考词库（origin.kind = model）。扫描到模型时自动登记：默认启用、排在最后、预置 booru 分类映射
+             *     （WD14 的标签表即 booru 标签：0 → general、4 → character，rating 行不登记），新用户不需要任何设置。标签表变化后按名称更新
+             *     （reference_term_id 对仍存在的名称保持不变）；它**不会**导入资源库词表。从未登记过（标签表一直无法解析）时为 null；之后标签表无法解析时保留已登记的参考词库
              */
-            vocabulary_imported: boolean;
+            reference_vocabulary_id: components["schemas"]["Ulid"] | null;
             /** @description 会话当前是否常驻内存 */
             loaded: boolean;
             license: string | null;
@@ -1770,7 +2362,519 @@ export interface components {
                 items?: components["schemas"]["ProviderId"] | null;
             };
         };
-        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"];
+        /** @description 等价组成员的引用：一个资源库词条，或一个参考词条 */
+        EquivalenceMemberRef: components["schemas"]["LibraryMemberRef"] | components["schemas"]["ReferenceMemberRef"];
+        LibraryMemberRef: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "library";
+            term_id: components["schemas"]["TermId"];
+        };
+        ReferenceMemberRef: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "reference";
+            reference_term_id: components["schemas"]["ReferenceTermId"];
+        };
+        EquivalenceMember: components["schemas"]["LibraryMember"] | components["schemas"]["ReferenceMember"];
+        LibraryMember: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "library";
+            term: components["schemas"]["TermBrief"];
+            usage: number;
+        };
+        ReferenceMember: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "reference";
+            reference_term: components["schemas"]["ReferenceTermRef"];
+        };
+        /** @description 一组指同一个东西的词条。资源库成员在前（按名称），参考成员在后（按参考词库的 priority）；每个参考词库至多一个成员 */
+        EquivalenceGroup: {
+            group_id: components["schemas"]["Ulid"];
+            members: components["schemas"]["EquivalenceMember"][];
+        };
+        EquivalenceCreate: {
+            a: components["schemas"]["EquivalenceMemberRef"];
+            b: components["schemas"]["EquivalenceMemberRef"];
+        };
+        EquivalenceRemove: {
+            member: components["schemas"]["EquivalenceMemberRef"];
+        };
+        EquivalenceRemoveResult: {
+            /** @description 移除后剩下的组；组已解散时为 null */
+            group: components["schemas"]["EquivalenceGroup"] | null;
+        };
+        TermUnifyRequest: {
+            representative: components["schemas"]["TermId"];
+            /**
+             * @description 只用于 unifyTerms：同时把组中其它资源库词条设为已弃用、替代为 representative
+             * @default false
+             */
+            deprecate_others: boolean;
+        };
+        TermUnifyPreview: {
+            group: components["schemas"]["EquivalenceGroup"];
+            representative: components["schemas"]["TermBrief"];
+            /**
+             * @description 组中其它资源库词条各自会被改写的基准数（含回收站中的资源）。trashed 为回收站中的；四个审核状态只计 active 的，
+             *     trashed + draft + derived + sampled + verified = total。统一不改变审核状态
+             */
+            rewrites: {
+                term: components["schemas"]["TermBrief"];
+                total: number;
+                trashed: number;
+                draft: number;
+                derived: number;
+                sampled: number;
+                verified: number;
+            }[];
+            /** @description 将被改写的基准数（一个基准含多个成员时只计一次） */
+            total: number;
+            /** @description 其中是 open 批次成员的资源数 */
+            open_batch_members: number;
+        };
+        TermUnifyResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "term_unify";
+            /** @description 产生了 term_unify 修订的基准数 */
+            rewritten: number;
+            /** @description 处理时已不含需要改写的词条的基准数 */
+            skipped: number;
+        };
+        /** @description 在所属参考词库中按名称稳定：模型标签表更新时，仍然存在的名称保留原来的 ID（等价关系不受影响），消失的名称连同它的等价成员一并移除 */
+        ReferenceTermId: number;
+        /**
+         * @description 参考词库的来源分类映射到的 Descrit 分类；exclude 表示该来源分类的词条不参与建议与分类（例如分级、画质词）
+         * @enum {string}
+         */
+        ReferenceCategory: "general" | "character" | "copyright" | "artist" | "meta" | "unknown" | "exclude";
+        ReferenceTermRef: {
+            reference_term_id: components["schemas"]["ReferenceTermId"];
+            vocabulary_id: components["schemas"]["Ulid"];
+            vocabulary_name: string;
+            name: string;
+            category: components["schemas"]["ReferenceCategory"];
+        };
+        ReferenceTermMatch: {
+            reference_term_id: components["schemas"]["ReferenceTermId"];
+            vocabulary_id: components["schemas"]["Ulid"];
+            vocabulary_name: string;
+            name: string;
+            /** @description 映射后的分类（映射为 exclude 的词条不会出现在这里） */
+            category: components["schemas"]["TermCategory"];
+            /** @description 来源中的使用次数（文件提供时） */
+            count: number | null;
+            /** @description 同名、以它为别名、或与它等价的资源库词条 */
+            library_term: components["schemas"]["TermBrief"] | null;
+        };
+        ReferenceTermPage: {
+            items: components["schemas"]["ReferenceTermMatch"][];
+            next_cursor: string | null;
+        };
+        ReferenceVocabulary: {
+            vocabulary_id: components["schemas"]["Ulid"];
+            name: string;
+            origin: {
+                /**
+                 * @description model 为模型标签表（扫描时自动登记）；file 为用户导入的文件
+                 * @enum {string}
+                 */
+                kind: "model" | "file";
+                model_id: components["schemas"]["ModelId"] | null;
+                file_name: string | null;
+                format: ("csv" | "json" | "lines") | null;
+            };
+            /**
+             * @description 参考词库的两种用途：① 审核辅助——只有启用的参与补全建议、新词条的分类、unknown 的判定与名称解析（提供方自己的参考词库除外）；
+             *     ② 编译的命名基准——数据集的目标可以选择任一参考词库作为输出命名（M3），与是否启用无关
+             */
+            enabled: boolean;
+            /** @description 用户排定的顺序（0 最优先，见 orderReferenceVocabularies）；多个已启用的参考词库都有同名词条时取优先的 */
+            priority: number;
+            term_count: number;
+            /** @description 文件中出现的来源分类及其词条数，以及映射到的分类（没有分类列时为一个空串分类） */
+            source_categories: {
+                value: string;
+                count: number;
+                maps_to: components["schemas"]["ReferenceCategory"];
+            }[];
+            note: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        ReferenceVocabularyList: {
+            items: components["schemas"]["ReferenceVocabulary"][];
+        };
+        ReferenceVocabularyImport: {
+            name: string;
+            /**
+             * @description csv：按列读取（见 csv）；json：数组，元素为 {name, category?, count?}（category 可以是字符串或数字，原样转成字符串）；
+             *     lines：每行一个名称，没有分类
+             * @enum {string}
+             */
+            format: "csv" | "json" | "lines";
+            /** @description 只用于 csv；列号从 0 开始 */
+            csv?: {
+                /** @default false */
+                has_header: boolean;
+                /** @default 0 */
+                name_column: number;
+                /** @default 1 */
+                category_column: number | null;
+                /** @default 2 */
+                count_column: number | null;
+            };
+            /** @default true */
+            enabled: boolean;
+            /**
+             * @description 初始分类映射。booru 为 booru 标签的数字分类（见 importReferenceVocabulary）；none 为全部 unknown
+             * @default booru
+             * @enum {string}
+             */
+            category_preset: "booru" | "none";
+            note?: string | null;
+        };
+        ReferenceVocabularyOrder: {
+            vocabulary_ids: components["schemas"]["Ulid"][];
+        };
+        ReferenceVocabularyPatch: {
+            name?: string;
+            enabled?: boolean;
+            /** @description 来源分类 → 映射到的分类；整体替换 */
+            category_map?: {
+                [key: string]: components["schemas"]["ReferenceCategory"];
+            };
+            note?: string | null;
+        };
+        /** @enum {string} */
+        EntityKind: "character" | "copyright" | "artist" | "object";
+        EntityRef: {
+            entity_id: components["schemas"]["Ulid"];
+            kind: components["schemas"]["EntityKind"];
+            name: string;
+        };
+        EntityListItem: {
+            entity_id: components["schemas"]["Ulid"];
+            kind: components["schemas"]["EntityKind"];
+            name: string;
+            /** @description 身份词条 */
+            terms: components["schemas"]["TermBrief"][];
+            intrinsic_count: number;
+            /** @description 当前基准中含有任一身份词条的 active 资源数 */
+            asset_count: number;
+        };
+        Entity: {
+            entity_id: components["schemas"]["Ulid"];
+            kind: components["schemas"]["EntityKind"];
+            name: string;
+            note: string | null;
+            /** @description 身份词条（character / copyright / artist 分类的词条，object 实体为 general 词条）；按名称升序 */
+            terms: components["schemas"]["TermBrief"][];
+            /** @description 固有属性词条（编译时「删除实体固有特征」的依据，docs/03）；按名称升序 */
+            intrinsics: components["schemas"]["TermBrief"][];
+            asset_count: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        EntityPage: {
+            items: components["schemas"]["EntityListItem"][];
+            next_cursor: string | null;
+        };
+        EntityCreate: {
+            kind: components["schemas"]["EntityKind"];
+            /** @description 去掉首尾空白；同一 kind 内唯一 */
+            name: string;
+            note?: string | null;
+            terms?: components["schemas"]["TermId"][];
+            intrinsics?: components["schemas"]["TermId"][];
+        };
+        EntityPatch: {
+            name?: string;
+            note?: string | null;
+            /** @description 整体替换 */
+            terms?: components["schemas"]["TermId"][];
+            /** @description 整体替换 */
+            intrinsics?: components["schemas"]["TermId"][];
+        };
+        /**
+         * @description open 审核中；passed 通过（未抽中的成员升为 sampled）；failed 未通过；cancelled 已取消；revoked 通过后被撤销
+         * @enum {string}
+         */
+        ReviewBatchStatus: "open" | "passed" | "failed" | "cancelled" | "revoked";
+        /**
+         * @description 抽中成员的结论。pending 尚未审核；pass 确认时内容与入批时相同；fixed 修改后确认，或被清空
+         * @enum {string}
+         */
+        BatchVerdict: "pending" | "pass" | "fixed";
+        ReviewBatchRef: {
+            batch_id: components["schemas"]["Ulid"];
+            title: string;
+            status: components["schemas"]["ReviewBatchStatus"];
+        };
+        ReviewBatch: {
+            batch_id: components["schemas"]["Ulid"];
+            title: string;
+            status: components["schemas"]["ReviewBatchStatus"];
+            sample_rate: number;
+            sample_seed: string;
+            pass_threshold: number;
+            defect_threshold: number;
+            member_count: number;
+            sampled_count: number;
+            /** @description 决定后冻结 */
+            verdicts: {
+                /** @description 含 excluded；pending + pass + fixed = sampled_count */
+                pending: number;
+                pass: number;
+                fixed: number;
+            };
+            /** @description 抽中、尚无结论、且已不是 active 的成员（移入回收站等），不计入合格率的分母；决定后冻结 */
+            excluded: number;
+            /** @description pass / (抽中数 − excluded)；还没有任何结论时为 null；决定后冻结 */
+            pass_rate: number | null;
+            /** @description status 为 open，且抽中数 − excluded ≥ 1，且满足其一：没有 pending 的成员；或者即使 pending 全部为 pass，合格率也达不到阈值（可以提前判定失败） */
+            decidable: boolean;
+            /** @description decidable 时现在决定的结果；否则为 null */
+            outcome_if_decided: ("passed" | "failed") | null;
+            /** @description 未抽中成员的升级情况（批次通过后由 review_promote 任务处理） */
+            promotion: {
+                /** @description 升级任务升为 sampled 的成员数（含之后被撤销的；当前数量见 still_sampled） */
+                promoted: number;
+                /** @description 入批后被修改、状态变化、不再 active 或已在其它 open 批次中，而没有升级的成员数 */
+                skipped: number;
+                /** @description 撤销时回到 draft 的成员数 */
+                revoked: number;
+                /** @description 当前仍因本批次处于 sampled 的成员数 */
+                still_sampled: number;
+            };
+            /** @description 事后缺陷数：升级后的成员被人工修改内容的次数（每个资源至多计一次） */
+            defects: number;
+            /** @description defects / promotion.promoted；没有升级的成员时为 null */
+            defect_rate: number | null;
+            /** @description 最近一次升级或撤销任务 */
+            job_id: components["schemas"]["Ulid"] | null;
+            /** @description 本批次 open 的 batch_failed 或 batch_defects 问题 */
+            issue_id: components["schemas"]["Ulid"] | null;
+            created_at: components["schemas"]["Timestamp"];
+            decided_at: components["schemas"]["Timestamp"] | null;
+            /** @description 取消或撤销的时间 */
+            closed_at: components["schemas"]["Timestamp"] | null;
+        };
+        ReviewBatchPage: {
+            items: components["schemas"]["ReviewBatch"][];
+            next_cursor: string | null;
+        };
+        ReviewBatchCreate: {
+            title: string;
+            selection: components["schemas"]["Selection"];
+            sample_rate: number;
+            /** @description 如 0.95 */
+            pass_threshold: number;
+            /** @description 省略时为 max(1 − pass_threshold, 0.01) */
+            defect_threshold?: number;
+            /** @description 省略时服务端生成 16 位十六进制随机串 */
+            sample_seed?: string;
+        };
+        ReviewBatchPreviewRequest: {
+            selection: components["schemas"]["Selection"];
+            sample_rate: number;
+        };
+        ReviewBatchPreview: {
+            /** @description 可以入批的资源数 */
+            eligible: number;
+            skipped: {
+                /** @description 审核状态不是 draft / derived */
+                state: number;
+                /** @description 已是其它 open 批次的成员 */
+                in_open_batch: number;
+                /** @description 不是 active（只在 Selection.ids 中出现） */
+                inactive: number;
+            };
+            /** @description 将被抽中的数量；eligible 为 0 时为 0 */
+            sample_count: number;
+        };
+        ReviewBatchMember: {
+            asset_id: components["schemas"]["AssetId"];
+            /** @description 资源已被清除时为空串 */
+            title: string;
+            /**
+             * @description 资源已从回收站清除。清除后的成员行只保留历史：不再算成员关系、不记结论与缺陷、不会被升级；
+             *     同一文件之后再导入得到的资源不是本批次的成员。批次的计数按清除时的状态计（抽中且 pending 的计入 excluded）
+             */
+            purged: boolean;
+            sampled: boolean;
+            entry_revision: number;
+            /** @description 入批时是否为 protected 的 draft；撤销时恢复 */
+            entry_protected: boolean;
+            /** @description 抽中成员的结论；未抽中的成员为 null */
+            verdict: components["schemas"]["BatchVerdict"] | null;
+            /** @description 记录结论的那次提交产生的修订；提交没有产生新修订时为当时的修订 */
+            verdict_revision: number | null;
+            /** @description 未抽中成员在批次通过后的结果；尚未处理或抽中的成员为 null */
+            promotion: ("promoted" | "skipped" | "revoked") | null;
+        };
+        ReviewBatchMemberPage: {
+            items: components["schemas"]["ReviewBatchMember"][];
+            next_cursor: string | null;
+        };
+        ReviewBatchJobResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "review_promote" | "review_revoke";
+            /** @description 升为 sampled（review_promote）或回到 draft（review_revoke）的成员数 */
+            changed: number;
+            /** @description 处理时不满足条件而跳过的成员数；任务被取消时没有处理的项不计入 */
+            skipped: number;
+        };
+        AssetBatchFilter: {
+            batch_id: components["schemas"]["Ulid"];
+            /** @description 只包含抽中（true）或未抽中（false）的成员 */
+            sampled?: boolean;
+            /** @description 只包含结论在其中的抽中成员；空数组不限制 */
+            verdicts?: components["schemas"]["BatchVerdict"][];
+        };
+        /**
+         * @description M2b 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
+         *     - pending_proposals（自动）：active 资源的基准为 verified 或 sampled，且有待审提议；条件消失时自动解决；
+         *     - unknown_terms（自动）：分类为 unknown、且 usage > 0 的资源库词条（每个词条一个问题）；改分类或 usage 降为 0 时自动解决；
+         *     - batch_failed（手动）：抽检批次未通过；只能手动解决或忽略；
+         *     - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略。
+         * @enum {string}
+         */
+        IssueKind: "pending_proposals" | "unknown_terms" | "batch_failed" | "batch_defects";
+        /** @enum {string} */
+        IssueStatus: "open" | "resolved" | "dismissed";
+        PendingProposalsIssue: {
+            issue_id: components["schemas"]["Ulid"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "pending_proposals";
+            status: components["schemas"]["IssueStatus"];
+            resolved_by: ("system" | "human") | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            closed_at: components["schemas"]["Timestamp"] | null;
+            /** @description 读取时的当前值（资源已被清除时该问题不再返回） */
+            asset: {
+                asset_id: components["schemas"]["AssetId"];
+                title: string;
+                review_state: components["schemas"]["ReviewState"];
+                revision: number;
+                pending_proposals: number;
+            };
+        };
+        UnknownTermsIssue: {
+            issue_id: components["schemas"]["Ulid"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "unknown_terms";
+            status: components["schemas"]["IssueStatus"];
+            resolved_by: ("system" | "human") | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            closed_at: components["schemas"]["Timestamp"] | null;
+            term: components["schemas"]["TermBrief"];
+            /** @description 读取时的 usage */
+            usage: number;
+        };
+        BatchFailedIssue: {
+            issue_id: components["schemas"]["Ulid"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "batch_failed";
+            status: components["schemas"]["IssueStatus"];
+            resolved_by: ("system" | "human") | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            closed_at: components["schemas"]["Timestamp"] | null;
+            batch: components["schemas"]["ReviewBatchRef"];
+            /** @description 决定时的合格率（快照，之后不变） */
+            pass_rate: number;
+            pass_threshold: number;
+        };
+        BatchDefectsIssue: {
+            issue_id: components["schemas"]["Ulid"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "batch_defects";
+            status: components["schemas"]["IssueStatus"];
+            resolved_by: ("system" | "human") | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            closed_at: components["schemas"]["Timestamp"] | null;
+            batch: components["schemas"]["ReviewBatchRef"];
+            defects: number;
+            promoted: number;
+            defect_rate: number;
+            defect_threshold: number;
+        };
+        Issue: components["schemas"]["PendingProposalsIssue"] | components["schemas"]["UnknownTermsIssue"] | components["schemas"]["BatchFailedIssue"] | components["schemas"]["BatchDefectsIssue"];
+        IssuePage: {
+            items: components["schemas"]["Issue"][];
+            next_cursor: string | null;
+        };
+        IssueKindCounts: {
+            pending_proposals: number;
+            unknown_terms: number;
+            batch_failed: number;
+            batch_defects: number;
+        };
+        IssueStats: {
+            /** @description 顶栏与导航显示的计数 */
+            open: number;
+            open_by_kind: components["schemas"]["IssueKindCounts"];
+            dismissed_by_kind: components["schemas"]["IssueKindCounts"];
+        };
+        /** @description 批量处理的问题：显式 ID，或按类型与状态筛选的全部问题 */
+        IssueSelection: components["schemas"]["IssueSelectionIds"] | components["schemas"]["IssueSelectionFilter"];
+        IssueSelectionIds: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "ids";
+            /** @description 不存在的 issue_id 忽略（不计入 CountResult） */
+            ids: components["schemas"]["Ulid"][];
+        };
+        IssueSelectionFilter: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "filter";
+            filter: {
+                /** @description 省略或空数组表示全部类型 */
+                kinds?: components["schemas"]["IssueKind"][];
+                status: components["schemas"]["IssueStatus"];
+            };
+        };
+        IssueActionRequest: {
+            selection: components["schemas"]["IssueSelection"];
+        };
+        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
             /**
@@ -1833,7 +2937,7 @@ export interface components {
             type: "proposals.changed";
             asset_ids: components["schemas"]["AssetId"][];
         };
-        /** @description 词表变化（新建、修改、自动导入模型标签表，或提交时自动新建 unknown 词条），客户端让词条相关的缓存失效 */
+        /** @description 资源库词表变化（新建、修改、等价关系变化，或提交与自动填充时新建词条），客户端让词条相关的缓存失效 */
         TermsChangedEvent: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1848,6 +2952,46 @@ export interface components {
              * @enum {string}
              */
             type: "settings.changed";
+        };
+        /**
+         * @description 问题被打开、解决、忽略、重新打开，或随资源清除（清空回收站）而删除，客户端重新拉取 /api/issues/stats 与可见的问题列表。
+         *     关联到资源的问题变化时，另外推送这些资源的 assets.changed（issue_count）与 library.changed（with_issues）。
+         *     同一个写事务或同一任务的一批变化只推送一条。
+         */
+        IssuesChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "issues.changed";
+        };
+        /**
+         * @description 这些批次的状态或计数变化（新建、记录结论、决定、取消、撤销、升级与撤销任务的进度、事后缺陷，以及成员移入或移出回收站引起的 excluded、decidable 变化，清空回收站引起的 still_sampled 变化）。
+         *     批次中资源的基准变化另有 baseline.changed。批次任务中按批合并，同一任务至多每秒一条。
+         */
+        ReviewBatchesChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "review_batches.changed";
+            batch_ids: components["schemas"]["Ulid"][];
+        };
+        /** @description 实体新建、修改或删除，客户端让实体相关的缓存失效（同时推送 terms.changed，因为 Term.entity 随之变化） */
+        EntitiesChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "entities.changed";
+        };
+        /** @description 参考词库被导入、修改、删除，或模型扫描时登记 / 更新了标签表；客户端让参考词库与建议的缓存失效 */
+        ReferenceVocabulariesChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "reference_vocabularies.changed";
         };
     };
     responses: {
@@ -1914,6 +3058,10 @@ export interface components {
         TermIdPath: components["schemas"]["TermId"];
         ProposalIdPath: components["schemas"]["Ulid"];
         ModelIdPath: components["schemas"]["ModelId"];
+        EntityIdPath: components["schemas"]["Ulid"];
+        VocabularyIdPath: components["schemas"]["Ulid"];
+        GroupIdPath: components["schemas"]["Ulid"];
+        BatchIdPath: components["schemas"]["Ulid"];
         RevisionPath: number;
     };
     requestBodies: never;
@@ -2653,6 +3801,13 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string;
+                /** @description 为 true 时只返回 usage > 0 的词条（补全范围「仅资源库中使用的词条」，界面的默认值） */
+                in_use?: boolean;
+                /** @description 只用于浏览（与 q 同时提供时 400）：近似键包含此文本（同样换算为近似键）的词条名或别名 */
+                contains?: string;
+                /** @description 只用于浏览：name 为按名称升序，usage 为按 usage 降序（同值按名称升序） */
+                sort?: "name" | "usage";
+                include_deprecated?: boolean;
                 /** @description 可重复；只返回这些分类的词条 */
                 category?: components["schemas"]["TermCategory"][];
                 /** @description 提供 q 时上限为 50，超过时返回 400 */
@@ -3144,6 +4299,803 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
         };
     };
+    addEquivalence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EquivalenceCreate"];
+            };
+        };
+        responses: {
+            /** @description 合并后的等价组 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EquivalenceGroup"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    removeEquivalence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EquivalenceRemove"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EquivalenceRemoveResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getEquivalenceGroup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EquivalenceGroup"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    previewUnify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TermUnifyRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TermUnifyPreview"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    unifyTerms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: components["parameters"]["GroupIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TermUnifyRequest"];
+            };
+        };
+        responses: {
+            /** @description 已创建任务 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Job"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listReferenceVocabularies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceVocabularyList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    importReferenceVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                    options: components["schemas"]["ReferenceVocabularyImport"];
+                };
+            };
+        };
+        responses: {
+            /** @description 已导入 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceVocabulary"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+        };
+    };
+    orderReferenceVocabularies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReferenceVocabularyOrder"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceVocabularyList"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getReferenceVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vocabulary_id: components["parameters"]["VocabularyIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceVocabulary"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteReferenceVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vocabulary_id: components["parameters"]["VocabularyIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchReferenceVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                vocabulary_id: components["parameters"]["VocabularyIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReferenceVocabularyPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceVocabulary"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listReferenceTerms: {
+        parameters: {
+            query?: {
+                q?: string;
+                /** @description 可重复 */
+                vocabulary_id?: components["schemas"]["Ulid"][];
+                /** @description 可重复；按映射后的分类筛选 */
+                category?: components["schemas"]["TermCategory"][];
+                /** @description 提供 q 时上限为 50 */
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceTermPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listEntities: {
+        parameters: {
+            query?: {
+                /** @description 可重复 */
+                kind?: components["schemas"]["EntityKind"][];
+                /** @description 名称包含（不区分大小写） */
+                contains?: string;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createEntity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EntityCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Entity"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getEntity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entity_id: components["parameters"]["EntityIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Entity"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteEntity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entity_id: components["parameters"]["EntityIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    patchEntity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entity_id: components["parameters"]["EntityIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EntityPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Entity"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listReviewBatches: {
+        parameters: {
+            query?: {
+                /** @description 可重复 */
+                status?: components["schemas"]["ReviewBatchStatus"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatchPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewBatchCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatch"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    previewReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewBatchPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatchPreview"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatch"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listReviewBatchMembers: {
+        parameters: {
+            query?: {
+                sampled?: boolean;
+                /** @description 可重复；只作用于抽中的成员 */
+                verdict?: components["schemas"]["BatchVerdict"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatchMemberPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    decideReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatch"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    cancelReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatch"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    revokeReviewBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                batch_id: components["parameters"]["BatchIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewBatch"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listIssues: {
+        parameters: {
+            query?: {
+                /** @description 可重复 */
+                kind?: components["schemas"]["IssueKind"][];
+                /** @description 可重复；默认 open */
+                status?: components["schemas"]["IssueStatus"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuePage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getIssueStats: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueStats"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    dismissIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueActionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    resolveIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueActionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    reopenIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueActionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
     subscribeEvents: {
         parameters: {
             query?: never;
@@ -3201,7 +5153,21 @@ export interface operations {
     };
     getOriginal: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description 为 true 时响应另带 `Content-Disposition: attachment; filename="<ASCII 回退名>"; filename*=UTF-8''<名称>`，
+                 *     供拖出导出与下载使用；只有 true 生效，其它值按未提供处理。前后端按同一规则生成名称，依次：
+                 *     1. 取资源标题，把 `\ / : * ? " < > |` 与控制字符（Unicode 通用类别 Cc，含 U+0080–U+009F）换成 `_`；
+                 *     2. 反复去掉首尾的空白（Unicode White_Space 属性；U+FEFF 不算空白）与末尾的点，直到不再变化；
+                 *     3. 截断到 200 字节以内（不截断在 UTF-8 字符中间），截断后再做一次第 2 步；
+                 *     4. 结果为空时用 asset_id 的前 12 位；
+                 *     5. 第一个点之前的部分去掉末尾空白后，不区分大小写等于 Windows 保留名（CON、PRN、AUX、NUL、COM0–COM9、LPT0–LPT9、
+                 *        COM¹、COM²、COM³、LPT¹、LPT²、LPT³）时，在前面加 `_`；
+                 *     6. 加上按 mime 的扩展名 `.jpg` / `.png` / `.webp`；名称已以该扩展名结尾（不区分大小写；jpeg 另外接受 `.jpeg`）时不再添加。
+                 *     ASCII 回退名把名称中的非 ASCII 字符换成 `_`。其余（缓存头、Range）与不带参数时相同。
+                 */
+                download?: boolean;
+            };
             header?: never;
             path: {
                 asset_id: components["parameters"]["AssetIdPath"];

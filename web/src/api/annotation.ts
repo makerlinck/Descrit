@@ -35,8 +35,8 @@ export const annotationKeys = {
   revisions: (id: string) => ["revisions", id] as const,
   revision: (id: string, r: number) => ["revisions", id, "one", r] as const,
   termsAll: ["terms"] as const,
-  termSuggest: (q: string, categories: readonly TermCategory[] | null) =>
-    ["terms", "suggest", q, categories ?? "all"] as const,
+  termSuggest: (q: string, categories: readonly TermCategory[] | null, inUse: boolean) =>
+    ["terms", "suggest", q, categories ?? "all", inUse] as const,
   term: (id: number) => ["terms", "one", id] as const,
   nl: (text: string) => ["nl-language", text] as const,
   annotators: ["annotators"] as const,
@@ -196,13 +196,21 @@ export function termSuggestQuery(
   q: string,
   categories: readonly TermCategory[] | null = null,
   limit = 12,
+  inUse = false,
 ) {
   return {
-    queryKey: annotationKeys.termSuggest(q, categories),
+    queryKey: annotationKeys.termSuggest(q, categories, inUse),
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
       unwrap(
         api.GET("/api/terms", {
-          params: { query: { q, limit, ...(categories ? { category: [...categories] } : {}) } },
+          params: {
+            query: {
+              q,
+              limit,
+              ...(categories ? { category: [...categories] } : {}),
+              ...(inUse ? { in_use: true } : {}),
+            },
+          },
           signal,
         }),
       ).then((d) => d.items),
@@ -212,11 +220,17 @@ export function termSuggestQuery(
 
 export function useTermSuggestions(
   q: string,
-  opts: { enabled?: boolean; categories?: readonly TermCategory[] | null; limit?: number } = {},
+  opts: {
+    enabled?: boolean;
+    categories?: readonly TermCategory[] | null;
+    limit?: number;
+    /** 只列出资源库中使用的词条（补全范围的默认值，M2b） */
+    inUse?: boolean;
+  } = {},
 ) {
   const query = q.trim();
   return useQuery<TermMatch[]>({
-    ...termSuggestQuery(query, opts.categories ?? null, opts.limit ?? 12),
+    ...termSuggestQuery(query, opts.categories ?? null, opts.limit ?? 12, opts.inUse ?? false),
     enabled: (opts.enabled ?? true) && query.length > 0,
     placeholderData: keepPreviousData,
   });

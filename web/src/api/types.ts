@@ -137,6 +137,63 @@ export type AutofillSettings = S["AutofillSettings"];
 export type Settings = S["Settings"];
 export type SettingsPatch = S["SettingsPatch"];
 
+// ---------- 等价、参考词库与实体（M2b） ----------
+export type EquivalenceMemberRef = S["EquivalenceMemberRef"];
+export type EquivalenceMember = S["EquivalenceMember"];
+export type LibraryMember = S["LibraryMember"];
+export type ReferenceMember = S["ReferenceMember"];
+export type EquivalenceGroup = S["EquivalenceGroup"];
+export type EquivalenceCreate = S["EquivalenceCreate"];
+export type EquivalenceRemove = S["EquivalenceRemove"];
+export type EquivalenceRemoveResult = S["EquivalenceRemoveResult"];
+export type TermUnifyRequest = S["TermUnifyRequest"];
+export type TermUnifyPreview = S["TermUnifyPreview"];
+export type TermUnifyResult = S["TermUnifyResult"];
+export type ReferenceTermId = S["ReferenceTermId"];
+export type ReferenceCategory = S["ReferenceCategory"];
+export type ReferenceTermRef = S["ReferenceTermRef"];
+export type ReferenceTermMatch = S["ReferenceTermMatch"];
+export type ReferenceTermPage = S["ReferenceTermPage"];
+export type ReferenceVocabulary = S["ReferenceVocabulary"];
+export type ReferenceVocabularyList = S["ReferenceVocabularyList"];
+export type ReferenceVocabularyImport = S["ReferenceVocabularyImport"];
+export type ReferenceVocabularyOrder = S["ReferenceVocabularyOrder"];
+export type ReferenceVocabularyPatch = S["ReferenceVocabularyPatch"];
+export type EntityKind = S["EntityKind"];
+export type EntityRef = S["EntityRef"];
+export type EntityListItem = S["EntityListItem"];
+export type Entity = S["Entity"];
+export type EntityPage = S["EntityPage"];
+export type EntityCreate = S["EntityCreate"];
+export type EntityPatch = S["EntityPatch"];
+
+// ---------- 抽检与问题（M2b） ----------
+export type ReviewBatchStatus = S["ReviewBatchStatus"];
+export type BatchVerdict = S["BatchVerdict"];
+export type ReviewBatchRef = S["ReviewBatchRef"];
+export type ReviewBatch = S["ReviewBatch"];
+export type ReviewBatchPage = S["ReviewBatchPage"];
+export type ReviewBatchCreate = S["ReviewBatchCreate"];
+export type ReviewBatchPreviewRequest = S["ReviewBatchPreviewRequest"];
+export type ReviewBatchPreview = S["ReviewBatchPreview"];
+export type ReviewBatchMember = S["ReviewBatchMember"];
+export type ReviewBatchMemberPage = S["ReviewBatchMemberPage"];
+export type ReviewBatchJobResult = S["ReviewBatchJobResult"];
+export type AssetBatchFilter = S["AssetBatchFilter"];
+export type BaselineReviewBatch = S["BaselineReviewBatch"];
+export type IssueKind = S["IssueKind"];
+export type IssueStatus = S["IssueStatus"];
+export type Issue = S["Issue"];
+export type PendingProposalsIssue = S["PendingProposalsIssue"];
+export type UnknownTermsIssue = S["UnknownTermsIssue"];
+export type BatchFailedIssue = S["BatchFailedIssue"];
+export type BatchDefectsIssue = S["BatchDefectsIssue"];
+export type IssuePage = S["IssuePage"];
+export type IssueKindCounts = S["IssueKindCounts"];
+export type IssueStats = S["IssueStats"];
+export type IssueSelection = S["IssueSelection"];
+export type IssueActionRequest = S["IssueActionRequest"];
+
 export const REVIEW_STATES: readonly ReviewState[] = [
   "empty",
   "draft",
@@ -163,7 +220,14 @@ export const JOB_STATUSES: readonly JobStatus[] = [
   "failed",
   "cancelled",
 ];
-export const JOB_KINDS: readonly JobKind[] = ["import", "trash_purge", "annotate"];
+export const JOB_KINDS: readonly JobKind[] = [
+  "import",
+  "trash_purge",
+  "annotate",
+  "review_promote",
+  "review_revoke",
+  "term_unify",
+];
 export const RATINGS: readonly Rating[] = ["general", "sensitive", "questionable", "explicit"];
 export const ITEM_LABELS: readonly ItemLabel[] = [
   "object",
@@ -198,3 +262,28 @@ export const PROPOSAL_STATUSES: readonly ProposalStatus[] = [
   "superseded",
 ];
 export const JOB_ITEM_STATUSES: readonly JobItemStatus[] = ["pending", "done", "failed", "skipped"];
+export const ENTITY_KINDS: readonly EntityKind[] = ["character", "copyright", "artist", "object"];
+export const REFERENCE_CATEGORIES: readonly ReferenceCategory[] = [
+  "general",
+  "character",
+  "copyright",
+  "artist",
+  "meta",
+  "unknown",
+  "exclude",
+];
+export const REVIEW_BATCH_STATUSES: readonly ReviewBatchStatus[] = [
+  "open",
+  "passed",
+  "failed",
+  "cancelled",
+  "revoked",
+];
+export const ISSUE_KINDS: readonly IssueKind[] = [
+  "pending_proposals",
+  "unknown_terms",
+  "batch_failed",
+  "batch_defects",
+];
+export const ISSUE_STATUSES: readonly IssueStatus[] = ["open", "dismissed", "resolved"];
+export const BATCH_VERDICTS: readonly BatchVerdict[] = ["pending", "pass", "fixed"];

@@ -4,9 +4,11 @@
 // 键盘：chip 列表是一个 Tab 停留点，方向键在 chip 之间移动；Enter 为点击，Delete 移除或拒绝。
 import { Check, Plus, X } from "lucide-react";
 import { type KeyboardEvent, type Ref, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router";
 import { usePatchTerm, useTerm } from "../../../api/annotation";
 import { errorText } from "../../../api/errorText";
 import {
+  type BaselineContent,
   type BaselineItem,
   type Proposal,
   TERM_CATEGORIES,
@@ -44,19 +46,40 @@ type ChipModel =
   | { key: string; kind: "base"; look: TermLook; linked: boolean; remove: DraftEntry | null }
   | { key: string; kind: "add"; look: TermLook; entry: DraftEntry & { kind: "tags" } };
 
+/** 把基准中的一个词条换成另一个，保持原位置（替代词条已存在时去掉原词条）；条目关联同样处理 */
+export function replaceTag(content: BaselineContent, from: string, to: string): BaselineContent {
+  const swap = (names: readonly string[]) => {
+    const out: string[] = [];
+    for (const n of names) {
+      const v = n === from ? to : n;
+      if (!out.includes(v)) out.push(v);
+    }
+    return out;
+  };
+  return {
+    ...content,
+    tags: swap(content.tags),
+    items: content.items.map((it) => ({ ...it, terms: swap(it.terms) })),
+  };
+}
+
 function ChipMenu({
   look,
   anchor,
   open,
   onClose,
   onRemove,
+  onReplace,
 }: {
   look: TermLook;
   anchor: React.RefObject<HTMLElement | null>;
   open: boolean;
   onClose: () => void;
   onRemove: () => void;
+  /** 已弃用的词条：替换为替代词条（一次本地修改） */
+  onReplace: (to: TermBrief) => void;
 }) {
+  const navigate = useNavigate();
   const patch = usePatchTerm();
   const [alias, setAlias] = useState("");
   const term = look.term_id > 0 ? look : null;
@@ -75,6 +98,7 @@ function ChipMenu({
   const traits = current?.traits ?? look.traits;
   const loaded = useTerm(open && term ? term.term_id : null);
   const aliases = current?.aliases ?? loaded.data?.aliases ?? null;
+  const replacement = (current ?? loaded.data)?.replaced_by ?? null;
   return (
     <Popover
       anchor={anchor}
@@ -150,6 +174,23 @@ function ChipMenu({
           </>
         ) : null}
         <div className={u.menuSeparator} />
+        {look.deprecated && replacement ? (
+          <button type="button" className={u.menuItem} onClick={() => onReplace(replacement)}>
+            {t.review.replaceWith(replacement.name)}
+          </button>
+        ) : null}
+        {term ? (
+          <button
+            type="button"
+            className={u.menuItem}
+            onClick={() => {
+              onClose();
+              navigate(`/vocab?term=${term.term_id}`);
+            }}
+          >
+            {t.review.openInVocab}
+          </button>
+        ) : null}
         <button type="button" className={cx(u.menuItem, s.danger)} onClick={onRemove}>
           {t.review.removeFromBaseline}
           <span className={s.menuKbd}>
@@ -406,6 +447,8 @@ export function TagEditor({
                   variant={variant}
                   confidence={confidence}
                   highlighted={m.kind === "base" && m.linked}
+                  deprecated={m.look.deprecated}
+                  isNew={m.kind === "add" && !m.entry.entry.in_library}
                   label={chipLabel(m)}
                   tabIndex={i === roving ? 0 : -1}
                   onFocus={() => setFocusIndex(i)}
@@ -464,6 +507,12 @@ export function TagEditor({
             const name = menuChip.look.name;
             setMenu(null);
             onDraft((d) => edit(d, { content: removeTag(d.content, name) }));
+          }}
+          onReplace={(to) => {
+            const name = menuChip.look.name;
+            setMenu(null);
+            termCache.set(to.name, to);
+            onDraft((d) => edit(d, { content: replaceTag(d.content, name, to.name) }));
           }}
         />
       ) : null}

@@ -4,6 +4,7 @@ import { CircleAlert, Plus } from "lucide-react";
 import { forwardRef, type ReactNode } from "react";
 import type { TermCategory, TermTrait } from "../api/types";
 import { t } from "../i18n/zh";
+import { useDisplayName } from "../lib/displayName";
 import s from "./TermChip.module.css";
 import { cx } from "./ui";
 
@@ -26,6 +27,14 @@ export function TraitBadges({ traits }: { traits: readonly TermTrait[] }) {
   );
 }
 
+/** chip 上的状态小标（M2b）：已弃用为「弃」、还不在资源库中的提议词条为「新」，与 V / Q 同一套样式 */
+export interface ChipFlags {
+  deprecated?: boolean;
+  isNew?: boolean;
+  /** 名称原样显示（词表页）：不受「下划线显示为空格」影响 */
+  raw?: boolean;
+}
+
 /** 只读的 chip（检查器、查看模式的基准摘要、筛选栏） */
 export function TermChip({
   name,
@@ -35,6 +44,9 @@ export function TermChip({
   confidence,
   small,
   className,
+  deprecated,
+  isNew,
+  raw,
 }: {
   name: string;
   category: TermCategory;
@@ -43,15 +55,25 @@ export function TermChip({
   confidence?: number;
   small?: boolean;
   className?: string;
-}) {
+} & ChipFlags) {
   return (
-    <span className={cx(chipClass(category, variant), small && s.small, className)}>
+    <span
+      className={cx(
+        chipClass(category, variant),
+        small && s.small,
+        deprecated && s.deprecated,
+        className,
+      )}
+    >
       <ChipBody
         name={name}
         category={category}
         traits={traits}
         variant={variant}
         confidence={confidence}
+        deprecated={deprecated}
+        isNew={isNew}
+        raw={raw}
       />
     </span>
   );
@@ -72,19 +94,35 @@ export function ChipBody({
   traits = [],
   variant = "base",
   confidence,
+  deprecated,
+  isNew,
+  raw,
 }: {
   name: string;
   category: TermCategory;
   traits?: readonly TermTrait[];
   variant?: ChipVariant;
   confidence?: number;
-}) {
+} & ChipFlags) {
+  const display = useDisplayName();
   return (
     <>
       {variant === "add" ? <Plus className={s.icon} aria-hidden="true" /> : null}
       {category === "unknown" ? <CircleAlert className={s.icon} aria-hidden="true" /> : null}
-      <span className={cx(s.name, variant === "remove" && s.strike)}>{name}</span>
+      <span className={cx(s.name, variant === "remove" && s.strike)}>
+        {raw ? name : display({ name, traits })}
+      </span>
       <TraitBadges traits={traits} />
+      {deprecated ? (
+        <span className={s.trait} title={t.review.deprecated}>
+          {t.vocab.deprecatedBadge}
+        </span>
+      ) : null}
+      {isNew ? (
+        <span className={s.trait} title={t.review.newTerm}>
+          {t.review.newBadge}
+        </span>
+      ) : null}
       {confidence !== undefined ? (
         <span className={s.confidence}>{t.review.confidence(confidence)}</span>
       ) : null}
@@ -109,7 +147,7 @@ export const InteractiveChip = forwardRef<
     onFocus?: () => void;
     actions?: ReactNode;
     dataKey: string;
-  }
+  } & ChipFlags
 >(function InteractiveChip(
   {
     name,
@@ -125,12 +163,20 @@ export const InteractiveChip = forwardRef<
     onFocus,
     actions,
     dataKey,
+    deprecated,
+    isNew,
+    raw,
   },
   ref,
 ) {
   return (
     <span
-      className={cx(chipClass(category, variant), highlighted && s.linked, s.interactive)}
+      className={cx(
+        chipClass(category, variant),
+        highlighted && s.linked,
+        s.interactive,
+        deprecated && s.deprecated,
+      )}
       data-chip={dataKey}
     >
       <button
@@ -149,6 +195,9 @@ export const InteractiveChip = forwardRef<
           traits={traits}
           variant={variant}
           confidence={confidence}
+          deprecated={deprecated}
+          isNew={isNew}
+          raw={raw}
         />
       </button>
       {actions}

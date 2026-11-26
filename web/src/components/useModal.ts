@@ -85,6 +85,8 @@ export function useModal(
     const onKey = (e: KeyboardEvent) => {
       if (stack[stack.length - 1] !== root) return;
       if (e.key === "Escape") {
+        // 展开的组合框（弹窗中的词条选择器等）先处理 Esc：收起列表，不关闭弹窗
+        if ((e.target as HTMLElement | null)?.getAttribute?.("aria-expanded") === "true") return;
         e.stopPropagation();
         e.preventDefault();
         onCloseRef.current();

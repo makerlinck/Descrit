@@ -20,13 +20,23 @@ import { showToast } from "../../components/toast";
 import { Button, cx, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
 import { formatCount } from "../../lib/format";
-import { setAdvanceAfterConfirm, useAdvanceAfterConfirm } from "../../lib/reviewPrefs";
+import {
+  type CompletionScope,
+  setAdvanceAfterConfirm,
+  setCompletionScope,
+  setUnderscoreAsSpace,
+  useAdvanceAfterConfirm,
+  useCompletionScope,
+  useUnderscoreAsSpace,
+} from "../../lib/reviewPrefs";
 import { annotateErrorText } from "../library/AnnotateDialog";
 import { CopyButton } from "./CopyButton";
 import s from "./SettingsDialog.module.css";
 
 export function ReviewSection() {
   const advance = useAdvanceAfterConfirm();
+  const scope = useCompletionScope();
+  const underscore = useUnderscoreAsSpace();
   return (
     <div className={s.rows}>
       <div className={s.row}>
@@ -41,6 +51,37 @@ export function ReviewSection() {
           className={s.switch}
           checked={advance}
           onChange={(e) => setAdvanceAfterConfirm(e.target.checked)}
+        />
+      </div>
+      <div className={s.row}>
+        <label className={s.label} htmlFor="settings-completion">
+          {t.settings.completionScope}
+        </label>
+        <select
+          id="settings-completion"
+          className={u.select}
+          value={scope}
+          onChange={(e) => setCompletionScope(e.target.value as CompletionScope)}
+        >
+          {(["library", "references"] as const).map((v) => (
+            <option key={v} value={v}>
+              {t.settings.completionScopes[v]}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className={s.row}>
+        <label className={s.label} htmlFor="settings-underscore">
+          {t.settings.underscoreAsSpace}
+        </label>
+        <input
+          id="settings-underscore"
+          type="checkbox"
+          role="switch"
+          aria-checked={underscore}
+          className={s.switch}
+          checked={underscore}
+          onChange={(e) => setUnderscoreAsSpace(e.target.checked)}
         />
       </div>
     </div>
@@ -195,7 +236,7 @@ export function ModelsSection() {
                 <td className={s.mono}>
                   {t.settings.thresholds(m.thresholds.general, m.thresholds.character)}
                 </td>
-                <td>{m.vocabulary_imported ? t.settings.imported : t.settings.notImported}</td>
+                <td>{m.reference_vocabulary_id ? t.settings.registered : t.common.none}</td>
                 <td>
                   {m.loaded ? (
                     <Check className={s.iconCell} aria-label={t.settings.modelColumns.loaded} />

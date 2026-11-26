@@ -22,7 +22,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { type BlockerFunction, useBlocker } from "react-router";
+import { type BlockerFunction, Link, useBlocker, useLocation, useNavigate } from "react-router";
 import {
   annotationKeys,
   baselineQuery,
@@ -30,15 +30,24 @@ import {
   useBaseline,
   useCommitBaseline,
   useProposals,
+  useRevision,
 } from "../../api/annotation";
 import { ApiRequestError } from "../../api/client";
 import { errorText } from "../../api/errorText";
 import { useAsset } from "../../api/hooks";
-import type { AssetSummary, BaselineCommit, BaselineItem, Proposal } from "../../api/types";
+import { useReviewBatch } from "../../api/review";
+import type {
+  AssetSummary,
+  BaselineCommit,
+  BaselineItem,
+  BaselineReviewBatch,
+  Proposal,
+} from "../../api/types";
 import { Dialog } from "../../components/Dialog";
 import { showToast } from "../../components/toast";
 import { Button, cx, Kbd, StateBadge } from "../../components/ui";
 import { t } from "../../i18n/zh";
+import { batchConfirmLabel } from "../../lib/batchLabel";
 import type { Box } from "../../lib/bbox";
 import { nextItemId } from "../../lib/bbox";
 import {
@@ -182,6 +191,12 @@ export function Viewer({
   const asset = detail.data ?? summary;
   const baselineQ = useBaseline(assetId);
   const baseline = baselineQ.data;
+  // 抽检上下文：抽中、尚无结论的成员按本地内容与入批修订是否相同预告「通过 / 修正后通过」
+  const reviewBatch = baseline?.asset_id === assetId ? (baseline.review_batch ?? null) : null;
+  const entryRevision = useRevision(
+    assetId,
+    reviewBatch?.sampled && reviewBatch.verdict === "pending" ? reviewBatch.entry_revision : null,
+  );
   const proposalsQ = useProposals(assetId);
   const proposals = proposalsQ.data ?? NO_PROPOSALS;
   // 提议读到之前不能提交：否则本地的接受 / 拒绝与服务端的待审提议对不上。
@@ -339,6 +354,10 @@ export function Viewer({
       setCommitting(true);
       try {
         const res = await commit.mutateAsync({ assetId, body });
+        // 抽检批次的结论以响应为准
+        if (res.batch_verdict) {
+          showToast({ kind: "success", title: t.batch.verdict[res.batch_verdict] });
+        }
         let kept = false;
         if (opts.sent) {
           // 提交期间做的修改不被响应覆盖
@@ -659,6 +678,9 @@ export function Viewer({
           ))}
         </fieldset>
         <span className={s.spacer} />
+        {baseline?.asset_id === assetId && baseline.review_batch ? (
+          <BatchChip batch={baseline.review_batch} />
+        ) : null}
         {asset ? (
           <StateBadge
             state={state}
@@ -793,6 +815,13 @@ export function Viewer({
                 key={assetId}
                 baseline={baseline}
                 draft={draft}
+                verifyLabel={batchVerifyLabel(
+                  batchConfirmLabel(
+                    reviewBatch,
+                    draft.content,
+                    entryRevision.data?.content ?? null,
+                  ),
+                )}
                 proposals={proposals}
                 proposalsError={
                   proposalsFailed
@@ -911,5 +940,52 @@ export function Viewer({
         </span>
       </Dialog>
     </div>
+  );
+}
+
+function batchVerifyLabel(label: "pass" | "fixed" | null): string | undefined {
+  return label === "pass" ? t.batch.passLabel : label === "fixed" ? t.batch.fixedLabel : undefined;
+}
+
+/**
+ * 视图条上的批次 chip：标题与「已审 P+F / 抽中数」，点击进入批次详情；
+ * 胶片条来源为该批次的成员时可以在「待审」与「全部抽中项」之间切换
+ */
+function BatchChip({ batch }: { batch: BaselineReviewBatch }) {
+  const detail = useReviewBatch(batch.batch_id);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(location.search);
+  const inBatchQueue =
+    params.get("batch") === batch.batch_id && params.get("batch_sampled") === "1";
+  const pendingOnly = params.get("verdict") === "pending";
+  const d = detail.data;
+  const label = d
+    ? t.batch.chip(d.title, d.verdicts.pass + d.verdicts.fixed, d.sampled_count)
+    : batch.title;
+  return (
+    <span className={s.batchChip}>
+      <Link to={`/review/${batch.batch_id}`} className={s.batchChipLink}>
+        {label}
+      </Link>
+      {inBatchQueue ? (
+        <button
+          type="button"
+          className={s.batchChipToggle}
+          aria-pressed={!pendingOnly}
+          onClick={() => {
+            const p = new URLSearchParams(location.search);
+            if (pendingOnly) p.delete("verdict");
+            else p.set("verdict", "pending");
+            navigate(`${location.pathname}?${p.toString()}`, {
+              replace: true,
+              state: location.state,
+            });
+          }}
+        >
+          {pendingOnly ? t.batch.allSampled : t.batch.pendingOnly}
+        </button>
+      ) : null}
+    </span>
   );
 }

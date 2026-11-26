@@ -146,4 +146,36 @@ describe("任务队列浮层", () => {
     );
     expect(within(scans()).getByRole("button", { name: t.taskQueue.remove })).toBeInTheDocument();
   });
+
+  it("抽检升级任务不提供「取消」（契约 63e3fe3：review_promote 与 review_revoke 不能取消）", async () => {
+    const { db } = renderApp("/library", { seedJobs: false, itemDelayMs: 60_000 });
+    const ids = db
+      .queryAssets({ filter: { status: "active", review_states: ["draft"] }, limit: 20 })
+      .items.map((a) => a.asset_id);
+    const b = db.createBatch({
+      title: "雨夜",
+      selection: { kind: "ids", ids },
+      sample_rate: 0.05,
+      pass_threshold: 0.5,
+    });
+    for (const m of db.batchMembers(b.batch_id, true, null, 10, null).items) {
+      const base = db.getBaseline(m.asset_id);
+      db.commitBaseline(m.asset_id, {
+        action: "verify",
+        expected_revision: base.revision,
+        content: base.content,
+      });
+    }
+    db.decideBatch(b.batch_id);
+    await userEvent.setup().click(await screen.findByRole("button", { name: t.taskQueue.label }));
+    const g = t.taskQueue.groups;
+    const promote = await waitFor(() => {
+      const row = [...rows(g.running), ...rows(g.queued)].find((r) =>
+        r.textContent?.includes(t.jobs.kind.review_promote),
+      );
+      expect(row).toBeDefined();
+      return row as HTMLElement;
+    });
+    expect(within(promote).queryByRole("button", { name: t.jobs.cancel })).toBeNull();
+  });
 });

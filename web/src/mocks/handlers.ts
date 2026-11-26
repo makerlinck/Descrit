@@ -1,5 +1,6 @@
 // MSW handler：按契约实现 /api 与 /media 的全部接口，以及 /api/events（WebSocket）。
 // 请求体与响应体都用契约生成的类型标注；数据来自 MockDb。
+
 import { HttpResponse, http, ws } from "msw";
 import { eventsUrl } from "../api/client";
 import type {
@@ -13,13 +14,28 @@ import type {
   Baseline,
   BaselineCommit,
   BaselineCommitResult,
+  BatchVerdict,
   CollectionCreate,
   CollectionList,
   CollectionPatch,
   CountResult,
+  Entity,
+  EntityCreate,
+  EntityKind,
+  EntityPage,
+  EntityPatch,
+  EquivalenceCreate,
+  EquivalenceGroup,
+  EquivalenceRemove,
+  EquivalenceRemoveResult,
   ErrorCode,
   Health,
   ImportRoots,
+  IssueActionRequest,
+  IssueKind,
+  IssuePage,
+  IssueStats,
+  IssueStatus,
   Job,
   JobItemPage,
   JobItemStatus,
@@ -37,6 +53,18 @@ import type {
   ProposalList,
   ProposalRejectRequest,
   ProposalStatus,
+  ReferenceTermPage,
+  ReferenceVocabulary,
+  ReferenceVocabularyList,
+  ReferenceVocabularyOrder,
+  ReferenceVocabularyPatch,
+  ReviewBatch,
+  ReviewBatchCreate,
+  ReviewBatchMemberPage,
+  ReviewBatchPage,
+  ReviewBatchPreview,
+  ReviewBatchPreviewRequest,
+  ReviewBatchStatus,
   RevisionDetail,
   RevisionPage,
   SelectionRequest,
@@ -50,11 +78,24 @@ import type {
   TermPatch,
   TermResolution,
   TermResolveRequest,
+  TermUnifyPreview,
+  TermUnifyRequest,
   UploadBatchResult,
   UploadSession,
   UploadSessionCreate,
 } from "../api/types";
-import { JOB_ITEM_STATUSES, JOB_STATUSES, PROPOSAL_STATUSES, TERM_CATEGORIES } from "../api/types";
+import {
+  BATCH_VERDICTS,
+  ENTITY_KINDS,
+  ISSUE_KINDS,
+  ISSUE_STATUSES,
+  JOB_ITEM_STATUSES,
+  JOB_STATUSES,
+  PROPOSAL_STATUSES,
+  REVIEW_BATCH_STATUSES,
+  TERM_CATEGORIES,
+} from "../api/types";
+import { asciiFallbackName, downloadFileName } from "../lib/dragDrop";
 import { type MockDb, MockHttpError } from "./db";
 import { renderOriginal, renderThumbnail } from "./images";
 import { parseMultipart } from "./multipart";
@@ -134,6 +175,14 @@ function intParam(url: URL, key: string, fallback: number): number {
   return n;
 }
 
+function boolParam(url: URL, key: string, fallback: boolean): boolean {
+  const raw = url.searchParams.get(key);
+  if (raw === null) return fallback;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new MockHttpError(400, "invalid_request", `invalid ${key}`);
+}
+
 function enumList<T extends string>(url: URL, key: string, allowed: readonly T[]): T[] | null {
   const values = url.searchParams.getAll(key);
   if (values.length === 0) return null;
@@ -155,9 +204,15 @@ async function json<T>(request: Request): Promise<T> {
 }
 
 function selectionBody(body: SelectionRequest) {
+  if (!body || typeof body !== "object") {
+    throw new MockHttpError(400, "invalid_request", "invalid body");
+  }
   const sel = body.selection as SelectionRequest["selection"] | undefined;
   if (!sel || (sel.kind !== "ids" && sel.kind !== "filter")) {
     throw new MockHttpError(400, "invalid_request", "invalid selection");
+  }
+  if (sel.kind === "filter" && (!sel.filter || typeof sel.filter !== "object")) {
+    throw new MockHttpError(400, "invalid_request", "invalid filter");
   }
   if (sel.kind === "ids" && (!Array.isArray(sel.ids) || sel.ids.some((id) => !ASSET_ID.test(id)))) {
     throw new MockHttpError(400, "invalid_request", "invalid ids");
@@ -449,8 +504,25 @@ export function createHandlers(db: MockDb) {
         const categories = enumList<TermCategory>(url, "category", TERM_CATEGORIES);
         const limit = intParam(url, "limit", 20);
         if (limit < 1 || limit > 500) throw new MockHttpError(400, "invalid_request", "limit");
+        const contains = url.searchParams.get("contains");
+        if (contains !== null && (contains.length < 1 || contains.length > 200)) {
+          throw new MockHttpError(400, "invalid_request", "contains");
+        }
+        const sort = url.searchParams.get("sort") ?? "name";
+        if (sort !== "name" && sort !== "usage") {
+          throw new MockHttpError(400, "invalid_request", "sort");
+        }
         return HttpResponse.json<TermPage>(
-          db.terms.list(q, categories, limit, url.searchParams.get("cursor")),
+          db.terms.list({
+            q,
+            inUse: boolParam(url, "in_use", false),
+            contains,
+            sort,
+            includeDeprecated: boolParam(url, "include_deprecated", false),
+            categories,
+            limit,
+            cursor: url.searchParams.get("cursor"),
+          }),
         );
       }),
     ),
@@ -483,6 +555,304 @@ export function createHandlers(db: MockDb) {
         const body = await json<TermPatch>(request);
         return HttpResponse.json<Term>(db.patchTerm(id, body));
       }),
+    ),
+
+    // ---------- M2b · 等价 ----------
+    http.post(
+      "*/api/equivalences",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<EquivalenceGroup>(
+          db.addEquivalence(await json<EquivalenceCreate>(request)),
+        ),
+      ),
+    ),
+    http.post(
+      "*/api/equivalences/remove",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<EquivalenceRemoveResult>(
+          db.removeEquivalence(await json<EquivalenceRemove>(request)),
+        ),
+      ),
+    ),
+    http.get(
+      "*/api/equivalences/:group_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<EquivalenceGroup>(db.equivalenceGroup(ulidParam(params, "group_id"))),
+      ),
+    ),
+    http.post(
+      "*/api/equivalences/:group_id/unify/preview",
+      guarded(db, async ({ request, params }) =>
+        HttpResponse.json<TermUnifyPreview>(
+          db.unifyPreview(ulidParam(params, "group_id"), await json<TermUnifyRequest>(request)),
+        ),
+      ),
+    ),
+    http.post(
+      "*/api/equivalences/:group_id/unify",
+      guarded(db, async ({ request, params }) =>
+        HttpResponse.json<Job>(
+          db.unifyTerms(ulidParam(params, "group_id"), await json<TermUnifyRequest>(request)),
+          { status: 202 },
+        ),
+      ),
+    ),
+
+    // ---------- M2b · 参考词库 ----------
+    http.get(
+      "*/api/reference-vocabularies",
+      guarded(db, () => HttpResponse.json<ReferenceVocabularyList>(db.referenceVocabularies())),
+    ),
+    http.post(
+      "*/api/reference-vocabularies",
+      guarded(db, async ({ request }) => {
+        const body = await request.arrayBuffer();
+        const parts = parseMultipart(body, request.headers.get("content-type"));
+        if (!parts) throw new MockHttpError(400, "invalid_request", "multipart body required");
+        const file = parts.find((x) => x.name === "file");
+        const options = parts.find((x) => x.name === "options");
+        if (!file || !options) throw new MockHttpError(400, "invalid_request", "file and options");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(options.data));
+        } catch {
+          throw new MockHttpError(400, "invalid_request", "options");
+        }
+        return HttpResponse.json<ReferenceVocabulary>(
+          db.importReferenceVocabulary(file.data, file.filename ?? "", parsed),
+          { status: 201 },
+        );
+      }),
+    ),
+    http.post(
+      "*/api/reference-vocabularies/order",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<ReferenceVocabularyList>(
+          db.orderReferenceVocabularies(await json<ReferenceVocabularyOrder>(request)),
+        ),
+      ),
+    ),
+    http.get(
+      "*/api/reference-vocabularies/:vocabulary_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ReferenceVocabulary>(
+          db.referenceVocabulary(ulidParam(params, "vocabulary_id")),
+        ),
+      ),
+    ),
+    http.patch(
+      "*/api/reference-vocabularies/:vocabulary_id",
+      guarded(db, async ({ request, params }) =>
+        HttpResponse.json<ReferenceVocabulary>(
+          db.patchReferenceVocabulary(
+            ulidParam(params, "vocabulary_id"),
+            await json<ReferenceVocabularyPatch>(request),
+          ),
+        ),
+      ),
+    ),
+    http.delete(
+      "*/api/reference-vocabularies/:vocabulary_id",
+      guarded(db, ({ params }) => {
+        db.deleteReferenceVocabulary(ulidParam(params, "vocabulary_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.get(
+      "*/api/reference-terms",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get("q");
+        if (q !== null && (q.length < 1 || q.length > 200)) {
+          throw new MockHttpError(400, "invalid_request", "q");
+        }
+        const ids = url.searchParams.getAll("vocabulary_id");
+        for (const id of ids) {
+          if (!ULID.test(id)) throw new MockHttpError(400, "invalid_request", "vocabulary_id");
+        }
+        const limit = intParam(url, "limit", 20);
+        if (limit < 1 || limit > 500) throw new MockHttpError(400, "invalid_request", "limit");
+        return HttpResponse.json<ReferenceTermPage>(
+          db.referenceTerms({
+            q,
+            vocabIds: ids.length > 0 ? ids : null,
+            categories: enumList<TermCategory>(url, "category", TERM_CATEGORIES),
+            limit,
+            cursor: url.searchParams.get("cursor"),
+          }),
+        );
+      }),
+    ),
+
+    // ---------- M2b · 实体 ----------
+    http.get(
+      "*/api/entities",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const contains = url.searchParams.get("contains");
+        if (contains !== null && (contains.length < 1 || contains.length > 120)) {
+          throw new MockHttpError(400, "invalid_request", "contains");
+        }
+        const limit = intParam(url, "limit", 100);
+        if (limit < 1 || limit > 500) throw new MockHttpError(400, "invalid_request", "limit");
+        return HttpResponse.json<EntityPage>(
+          db.entities(
+            enumList<EntityKind>(url, "kind", ENTITY_KINDS),
+            contains,
+            limit,
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/entities",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<Entity>(db.createEntity(await json<EntityCreate>(request)), {
+          status: 201,
+        }),
+      ),
+    ),
+    http.get(
+      "*/api/entities/:entity_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Entity>(db.entity(ulidParam(params, "entity_id"))),
+      ),
+    ),
+    http.patch(
+      "*/api/entities/:entity_id",
+      guarded(db, async ({ request, params }) =>
+        HttpResponse.json<Entity>(
+          db.patchEntity(ulidParam(params, "entity_id"), await json<EntityPatch>(request)),
+        ),
+      ),
+    ),
+    http.delete(
+      "*/api/entities/:entity_id",
+      guarded(db, ({ params }) => {
+        db.deleteEntity(ulidParam(params, "entity_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+
+    // ---------- M2b · 抽检批次 ----------
+    http.get(
+      "*/api/review-batches",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = intParam(url, "limit", 50);
+        if (limit < 1 || limit > 200) throw new MockHttpError(400, "invalid_request", "limit");
+        return HttpResponse.json<ReviewBatchPage>(
+          db.listBatches(
+            enumList<ReviewBatchStatus>(url, "status", REVIEW_BATCH_STATUSES),
+            limit,
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/review-batches",
+      guarded(db, async ({ request }) => {
+        const body = await json<ReviewBatchCreate>(request);
+        // Selection 与批量操作相同的校验：kind 不对、ids 不合法时 400
+        selectionBody(body as unknown as SelectionRequest);
+        return HttpResponse.json<ReviewBatch>(db.createBatch(body), { status: 201 });
+      }),
+    ),
+    http.post(
+      "*/api/review-batches/preview",
+      guarded(db, async ({ request }) => {
+        const body = await json<ReviewBatchPreviewRequest>(request);
+        selectionBody(body as unknown as SelectionRequest);
+        return HttpResponse.json<ReviewBatchPreview>(db.previewBatch(body));
+      }),
+    ),
+    http.get(
+      "*/api/review-batches/:batch_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ReviewBatch>(db.getBatch(ulidParam(params, "batch_id"))),
+      ),
+    ),
+    http.get(
+      "*/api/review-batches/:batch_id/members",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "batch_id");
+        const url = new URL(request.url);
+        const limit = intParam(url, "limit", 200);
+        if (limit < 1 || limit > 1000) throw new MockHttpError(400, "invalid_request", "limit");
+        const sampled = url.searchParams.get("sampled");
+        if (sampled !== null && sampled !== "true" && sampled !== "false") {
+          throw new MockHttpError(400, "invalid_request", "sampled");
+        }
+        return HttpResponse.json<ReviewBatchMemberPage>(
+          db.batchMembers(
+            id,
+            sampled === null ? null : sampled === "true",
+            enumList<BatchVerdict>(url, "verdict", BATCH_VERDICTS),
+            limit,
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/review-batches/:batch_id/decide",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ReviewBatch>(db.decideBatch(ulidParam(params, "batch_id"))),
+      ),
+    ),
+    http.post(
+      "*/api/review-batches/:batch_id/cancel",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ReviewBatch>(db.cancelBatch(ulidParam(params, "batch_id"))),
+      ),
+    ),
+    http.post(
+      "*/api/review-batches/:batch_id/revoke",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ReviewBatch>(db.revokeBatch(ulidParam(params, "batch_id"))),
+      ),
+    ),
+
+    // ---------- M2b · 问题队列 ----------
+    http.get(
+      "*/api/issues",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = intParam(url, "limit", 100);
+        if (limit < 1 || limit > 500) throw new MockHttpError(400, "invalid_request", "limit");
+        return HttpResponse.json<IssuePage>(
+          db.listIssues(
+            enumList<IssueKind>(url, "kind", ISSUE_KINDS),
+            enumList<IssueStatus>(url, "status", ISSUE_STATUSES),
+            limit,
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/issues/stats",
+      guarded(db, () => HttpResponse.json<IssueStats>(db.issueStats())),
+    ),
+    http.post(
+      "*/api/issues/dismiss",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<CountResult>(db.dismissIssues(await json<IssueActionRequest>(request))),
+      ),
+    ),
+    http.post(
+      "*/api/issues/resolve",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<CountResult>(db.resolveIssues(await json<IssueActionRequest>(request))),
+      ),
+    ),
+    http.post(
+      "*/api/issues/reopen",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<CountResult>(db.reopenIssues(await json<IssueActionRequest>(request))),
+      ),
     ),
 
     // ---------- M2a · 基准 ----------
@@ -615,10 +985,24 @@ export function createHandlers(db: MockDb) {
     ),
     http.get(
       "*/media/originals/:asset_id",
-      guarded(db, async ({ params }) => {
-        const src = db.mediaSource(assetId(params));
+      guarded(db, async ({ params, request }) => {
+        const id = assetId(params);
+        const src = db.mediaSource(id);
         const body = await renderOriginal(src, src.mime);
-        return binary(body, src.blob?.type || src.mime);
+        const res = binary(body, src.blob?.type || src.mime);
+        // 只有 download=true 生效（其它值按未提供处理）；名称与前端 DownloadURL 同一规则
+        if (new URL(request.url).searchParams.get("download") === "true") {
+          const name = downloadFileName(db.getAsset(id).title, src.mime, id);
+          const star = encodeURIComponent(name).replace(
+            /['()*]/g,
+            (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+          );
+          res.headers.set(
+            "Content-Disposition",
+            `attachment; filename="${asciiFallbackName(name)}"; filename*=UTF-8''${star}`,
+          );
+        }
+        return res;
       }),
     ),
 

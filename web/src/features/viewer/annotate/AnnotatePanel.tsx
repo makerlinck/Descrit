@@ -1,11 +1,13 @@
 // 标注模式的右侧面板（审核工作台，plan §4.3）：顶部待审条目数与「存草稿 ⇧↵」「确认 ↵」，
 // 冲突横幅，词条区、NL 区、区域条目列表、分级。
 import { CircleAlert } from "lucide-react";
-import { type Ref, useMemo } from "react";
-import type { Baseline, BaselineItem, Proposal } from "../../../api/types";
+import { type Ref, useMemo, useState } from "react";
+import type { Baseline, BaselineItem, Proposal, TermBrief } from "../../../api/types";
 import { Button, cx } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import type { Size } from "../../../lib/bbox";
+import { type ConflictDiff, conflictDiff } from "../../../lib/conflictDiff";
+import { useDisplayName } from "../../../lib/displayName";
 import {
   acceptEntry,
   type Draft,
@@ -15,35 +17,110 @@ import {
   visibleEntries,
 } from "../../../lib/draft";
 import { modLabel } from "../../../lib/keys";
+import { lookTerm } from "../../../lib/termCache";
 import s from "./Annotate.module.css";
 import { ItemList, NlEditor, RatingControl } from "./AnnotateSections";
 import { TagEditor } from "./TagEditor";
 import type { TermInputHandle } from "./TermInput";
 
+const EMPTY_TERMS: ReadonlyMap<string, TermBrief> = new Map();
+
 export function ConflictBanner({
   revision,
   canResubmit,
   busy,
+  diff,
+  terms = EMPTY_TERMS,
   onReload,
   onResubmit,
 }: {
   revision: number;
   canResubmit: boolean;
   busy: boolean;
+  /** 服务端最新基准与本地草稿的差异（M2a 遗留：帮助在「载入最新」与「基于最新提交」之间选择） */
+  diff?: ConflictDiff | null;
+  /** 基准中的词条（名称的显示要带特征：verbatim 的不把下划线显示为空格） */
+  terms?: ReadonlyMap<string, TermBrief>;
   onReload: () => void;
   onResubmit: () => void;
 }) {
+  const [nlOpen, setNlOpen] = useState(false);
+  const display = useDisplayName();
+  const itemParts = diff
+    ? [
+        diff.items.serverOnly > 0 ? t.review.diffItemsServer(diff.items.serverOnly) : null,
+        diff.items.localOnly > 0 ? t.review.diffItemsLocal(diff.items.localOnly) : null,
+        diff.items.changed > 0 ? t.review.diffItemsChanged(diff.items.changed) : null,
+      ].filter((x): x is string => x !== null)
+    : [];
   return (
-    <div className={s.conflict} role="alert">
-      <CircleAlert className={s.conflictIcon} aria-hidden="true" />
-      <span className={s.conflictText}>{t.review.conflict(revision)}</span>
-      <span className={s.spacer} />
-      <Button size="sm" onClick={onReload} disabled={busy}>
-        {t.review.reloadLatest}
-      </Button>
-      <Button size="sm" variant="primary" onClick={onResubmit} disabled={busy}>
-        {canResubmit ? t.review.resubmit : t.review.rebase}
-      </Button>
+    <div className={s.conflictWrap} role="alert">
+      <div className={s.conflict}>
+        <CircleAlert className={s.conflictIcon} aria-hidden="true" />
+        <span className={s.conflictText}>{t.review.conflict(revision)}</span>
+        <span className={s.spacer} />
+        <Button size="sm" onClick={onReload} disabled={busy}>
+          {t.review.reloadLatest}
+        </Button>
+        <Button size="sm" variant="primary" onClick={onResubmit} disabled={busy}>
+          {canResubmit ? t.review.resubmit : t.review.rebase}
+        </Button>
+      </div>
+      {diff && !diff.same ? (
+        <div className={s.conflictDiff} data-conflict-diff="">
+          {diff.serverOnly.length > 0 || diff.localOnly.length > 0 ? (
+            <div className={s.conflictRow}>
+              <span className={s.conflictLabel}>{t.review.diffServer}</span>
+              {diff.serverOnly.map((n) => (
+                <span key={`s${n}`} className={s.conflictAdd}>
+                  + {display(lookTerm(n, terms))}
+                </span>
+              ))}
+              {diff.localOnly.map((n) => (
+                <span key={`l${n}`} className={s.conflictRemove}>
+                  − {display(lookTerm(n, terms))}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {diff.rating ? (
+            <div className={s.conflictRow}>
+              <span className={s.conflictLabel}>{t.review.rating}</span>
+              <span>
+                {t.review.diffRating(
+                  diff.rating.local ? t.rating[diff.rating.local] : t.common.none,
+                  diff.rating.server ? t.rating[diff.rating.server] : t.common.none,
+                )}
+              </span>
+            </div>
+          ) : null}
+          {diff.nl ? (
+            <div className={s.conflictRow}>
+              <span className={s.conflictLabel}>{t.review.nl}</span>
+              <button
+                type="button"
+                className={s.conflictToggle}
+                aria-expanded={nlOpen}
+                onClick={() => setNlOpen((v) => !v)}
+              >
+                {t.review.diffNl}
+              </button>
+              {nlOpen ? (
+                <span className={s.conflictNl}>
+                  <span className={s.conflictRemove}>{diff.nl.local ?? t.common.none}</span>
+                  <span className={s.conflictAdd}>{diff.nl.server ?? t.common.none}</span>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {itemParts.length > 0 ? (
+            <div className={s.conflictRow}>
+              <span className={s.conflictLabel}>{t.review.diffItems}</span>
+              <span>{itemParts.join(" · ")}</span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -78,6 +155,7 @@ export function AnnotatePanel({
   selectedId,
   drawing,
   committing,
+  verifyLabel,
   onSelect,
   onDraft,
   onCommit,
@@ -95,6 +173,8 @@ export function AnnotatePanel({
   selectedId: string | null;
   drawing: boolean;
   committing: boolean;
+  /** 抽检上下文中确认按钮的标签（「通过」/「修正后通过」）；普通情况为「确认」 */
+  verifyLabel?: string;
   onSelect: (id: string | null) => void;
   onDraft: (fn: (d: Draft) => Draft) => void;
   onCommit: (action: "verify" | "save_draft") => void;
@@ -139,13 +219,19 @@ export function AnnotatePanel({
           disabled={committing}
           onClick={() => onCommit("verify")}
         >
-          {t.review.verify}
+          {verifyLabel ?? t.review.verify}
         </Button>
       </div>
       {proposalsError ? <ProposalsErrorBanner {...proposalsError} /> : null}
       {draft.conflict ? (
         <ConflictBanner
           revision={draft.conflict.serverRevision}
+          terms={terms}
+          diff={
+            baseline.revision >= draft.conflict.serverRevision
+              ? conflictDiff(baseline.content, draft.content)
+              : null
+          }
           canResubmit={draft.conflict.action !== null}
           busy={committing}
           onReload={onConflictReload}

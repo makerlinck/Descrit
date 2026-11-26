@@ -161,3 +161,8 @@
 .reject {
   color: var(--diff-remove);
 }
+
+/* 已弃用（M2b）：降低对比度，带「弃」小标 */
+.deprecated {
+  opacity: 0.55;
+}

@@ -61,7 +61,6 @@ describe("设置 · M2a 分区", () => {
     expect(eva).toHaveTextContent(t.modelProblem.files_missing);
     expect(within(eva).getByRole("button", { name: t.settings.test })).toBeDisabled();
     expect(vit).toHaveTextContent(t.settings.thresholds(0.35, 0.85));
-    expect(vit).toHaveTextContent(t.settings.notImported);
     const user = userEvent.setup();
     await user.click(within(vit).getByRole("button", { name: t.settings.test }));
     expect(

@@ -7,6 +7,8 @@ export interface TermLook {
   name: string;
   category: TermCategory;
   traits: TermTrait[];
+  /** 已弃用（M2b）：chip 带「弃」小标，菜单中可以替换为替代词条 */
+  deprecated: boolean;
 }
 
 const cache = new Map<string, TermLook>();
@@ -18,6 +20,7 @@ export const termCache = {
       name: b.name,
       category: b.category,
       traits: [...b.traits],
+      deprecated: b.deprecated,
     });
     if (cache.size > 5000) {
       const first = cache.keys().next().value;
@@ -39,6 +42,14 @@ export function lookTerm(
   fallback?: TermCategory,
 ): TermLook {
   const b = fromBaseline.get(name) ?? cache.get(name);
-  if (b) return { term_id: b.term_id, name, category: b.category, traits: [...b.traits] };
-  return { term_id: 0, name, category: fallback ?? "unknown", traits: [] };
+  if (b) {
+    return {
+      term_id: b.term_id,
+      name,
+      category: b.category,
+      traits: [...b.traits],
+      deprecated: b.deprecated,
+    };
+  }
+  return { term_id: 0, name, category: fallback ?? "unknown", traits: [], deprecated: false };
 }

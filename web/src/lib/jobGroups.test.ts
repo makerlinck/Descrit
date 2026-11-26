@@ -112,3 +112,13 @@ describe("任务分组", () => {
     expect(jobProgress(job({ progress: { total: null } }))).toBeNull();
   });
 });
+
+describe("可以取消的任务", () => {
+  it("排队或执行中的可以取消；抽检升级与撤销不能取消（契约 63e3fe3）", () => {
+    expect(canCancel(job({ status: "running" }))).toBe(true);
+    expect(canCancel(job({ status: "queued", kind: "term_unify" }))).toBe(true);
+    expect(canCancel(job({ status: "done" }))).toBe(false);
+    expect(canCancel(job({ status: "running", kind: "review_promote" }))).toBe(false);
+    expect(canCancel(job({ status: "queued", kind: "review_revoke" }))).toBe(false);
+  });
+});
