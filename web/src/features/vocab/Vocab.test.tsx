@@ -534,6 +534,19 @@ describe("词表 · 实体", () => {
     expect(within(editor).getByDisplayValue("Chara 8 edited")).toBeInTheDocument();
   });
 
+  it("已关联实体的词条改分类被拒绝：提示与实体不符，分类不变", async () => {
+    const r = renderApp("/library", BASE_OPTS);
+    const chara = r.db.terms.byNameRow("chara_8_(vale)");
+    act(() => {
+      void r.router.navigate(`/vocab?term=${chara?.id}`);
+    });
+    const detail = await screen.findByRole("complementary", { name: "chara_8_(vale)" });
+    const select = within(detail).getByRole("combobox", { name: t.vocab.category });
+    fireEvent.change(select, { target: { value: "general" } });
+    expect(await screen.findByText(t.vocab.categoryEntityConflict("Chara 8"))).toBeInTheDocument();
+    expect(select).toHaveValue("character");
+  });
+
   it("身份词条的选择器按 kind 的分类筛选（物件为 general）", async () => {
     open("/vocab?tab=entities");
     const user = userEvent.setup();

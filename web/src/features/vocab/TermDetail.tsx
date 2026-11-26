@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router";
 import { usePatchTerm, useTerm } from "../../api/annotation";
+import { ApiRequestError } from "../../api/client";
 import { errorText } from "../../api/errorText";
 import {
   type EquivalenceMemberRef,
@@ -81,6 +82,24 @@ export function TermDetail({ termId, onClose }: { termId: number; onClose: () =>
     );
   }
   const apply = (p: TermPatch) => patch.mutate({ id: d.term_id, patch: p }, { onError });
+  // 已关联实体的词条改成与实体类型不对应的分类：409 conflict（details.entity_id），说明是实体的限制
+  const applyCategory = (category: TermCategory) =>
+    patch.mutate(
+      { id: d.term_id, patch: { category } },
+      {
+        onError: (e) => {
+          const entity = d.entity;
+          if (
+            entity &&
+            e instanceof ApiRequestError &&
+            e.code === "conflict" &&
+            e.details?.entity_id === entity.entity_id
+          ) {
+            showToast({ kind: "error", title: t.vocab.categoryEntityConflict(entity.name) });
+          } else onError(e);
+        },
+      },
+    );
   // 特征与蕴含按完整列表提交，由当前显示的值算出：上一次修改返回之前不能再改，否则会覆盖掉它
   const saving = patch.isPending;
   const libMembers = d.equivalence?.members.flatMap((m) => (m.kind === "library" ? [m] : [])) ?? [];
@@ -102,7 +121,7 @@ export function TermDetail({ termId, onClose }: { termId: number; onClose: () =>
             id="term-category"
             className={u.select}
             value={d.category}
-            onChange={(e) => apply({ category: e.target.value as TermCategory })}
+            onChange={(e) => applyCategory(e.target.value as TermCategory)}
           >
             {TERM_CATEGORIES.map((c) => (
               <option key={c} value={c}>

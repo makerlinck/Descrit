@@ -271,6 +271,62 @@ describe("发起抽检", () => {
   });
 });
 
+describe("问题队列 · 切换筛选", () => {
+  it("切换到另一个状态、新结果到达之前不显示上一个状态的行（不能勾选旧行）", async () => {
+    const { router } = renderApp("/library", BASE_OPTS);
+    act(() => {
+      void router.navigate("/issues?kind=pending_proposals");
+    });
+    const list = await screen.findByRole("list", { name: t.issues.listLabel });
+    await within(list).findAllByRole("checkbox");
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(
+      http.get("*/api/issues", async ({ request }) => {
+        if (new URL(request.url).searchParams.get("status") !== "dismissed") return undefined;
+        await gate;
+        return undefined;
+      }),
+    );
+    await userEvent.setup().click(screen.getByRole("tab", { name: t.issues.status.dismissed }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("list", { name: t.issues.listLabel }).querySelectorAll("li"),
+      ).toHaveLength(0),
+    );
+    release();
+  });
+
+  it("勾选的行离开列表（别处已忽略）后，批量操作只作用于仍显示的勾选行", async () => {
+    const { db, router } = renderApp("/library", BASE_OPTS);
+    act(() => {
+      void router.navigate("/issues?kind=pending_proposals");
+    });
+    const list = await screen.findByRole("list", { name: t.issues.listLabel });
+    const checks = await within(list).findAllByRole("checkbox");
+    const user = userEvent.setup();
+    await user.click(checks[0] as HTMLElement);
+    await user.click(checks[1] as HTMLElement);
+    expect(screen.getByText(t.issues.selected(2))).toBeInTheDocument();
+    const first = db.listIssues(["pending_proposals"], ["open"], 1, null).items[0];
+    act(() => {
+      db.dismissIssues({ selection: { kind: "ids", ids: [first?.issue_id ?? ""] } });
+    });
+    expect(await screen.findByText(t.issues.selected(1))).toBeInTheDocument();
+    const rec = recordRequests();
+    await user.click(screen.getByRole("button", { name: t.issues.dismiss }));
+    expect(await screen.findByText(t.issues.done.dismiss(1))).toBeInTheDocument();
+    rec.stop();
+    const body = rec.requests.find((r) => r.path === "/api/issues/dismiss")
+      ?.body as IssueActionRequest;
+    const ids = body.selection.kind === "ids" ? body.selection.ids : [];
+    expect(ids).toHaveLength(1);
+    expect(ids).not.toContain(first?.issue_id);
+  });
+});
+
 describe("问题队列", () => {
   it("勾选后批量忽略、重新打开（IssueSelection.ids）；分组的「忽略全部」用 filter 并确认", async () => {
     const { db, router } = renderApp("/library", BASE_OPTS);

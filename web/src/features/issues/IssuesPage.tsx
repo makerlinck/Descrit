@@ -46,8 +46,18 @@ export function IssuesPage() {
   const kinds = useMemo(() => (kind ? [kind] : []), [kind]);
   const stats = useIssueStats();
   const list = useIssues(kinds, status);
-  const items = useMemo(() => list.data?.pages.flatMap((p) => p.items) ?? [], [list.data]);
+  // 换了类型或状态、新结果还没到时不显示上一个筛选的行（placeholderData）：否则可以勾选旧行并对它们批量操作
+  const items = useMemo(
+    () => (list.isPlaceholderData ? [] : (list.data?.pages.flatMap((p) => p.items) ?? [])),
+    [list.data, list.isPlaceholderData],
+  );
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  // 批量操作只作用于当前列表中显示的勾选行：换筛选的那一刻勾的旧行、已被别处解决而离开列表的行都不算
+  const shown = useMemo(() => {
+    const out = new Set<string>();
+    for (const i of items) if (selected.has(i.issue_id)) out.add(i.issue_id);
+    return out;
+  }, [items, selected]);
   const [confirmAll, setConfirmAll] = useState(false);
   const dismiss = useIssueAction("dismiss");
   const reopen = useIssueAction("reopen");
@@ -80,7 +90,7 @@ export function IssuesPage() {
       onError: (e) => showToast({ kind: "error", title: errorText(e) }),
     });
   };
-  const selection = (): IssueSelection => ({ kind: "ids", ids: [...selected] });
+  const selection = (): IssueSelection => ({ kind: "ids", ids: [...shown] });
 
   const toggle = useCallback((id: string) => {
     setSelected((prev) => {
@@ -231,14 +241,14 @@ export function IssuesPage() {
         <div className={s.main}>
           <div className={s.toolbar}>
             <span className={s.muted}>
-              {selected.size > 0
-                ? t.issues.selected(selected.size)
+              {shown.size > 0
+                ? t.issues.selected(shown.size)
                 : kind
                   ? t.issues.kind[kind]
                   : t.issues.all}
             </span>
             <span className={s.spacer} />
-            {selected.size > 0 ? (
+            {shown.size > 0 ? (
               <>
                 {status === "open" ? (
                   <Button size="sm" onClick={() => run(dismiss, "dismiss", selection())}>

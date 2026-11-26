@@ -815,6 +815,7 @@ export const zh = {
     deprecatedBadge: "弃",
     equivalentBadge: "≡",
     category: "分类",
+    categoryEntityConflict: (name: string) => `分类与关联的实体「${name}」不符`,
     traits: "特征",
     aliases: "别名",
     addAlias: "添加别名",
