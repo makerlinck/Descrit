@@ -3,14 +3,15 @@ info:
   title: Descrit API
   version: 0.3.0-dev
   description: |
-    Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）、M2a 与 M2b（标注与权威）。
+    Descrit 核心的 HTTP 接口。当前覆盖 M1（资源库）、M2a 与 M2b（标注与权威）、M3（数据集与编译的确定性部分）。
 
     - info.version 为下一个发布版本加 `-dev`：契约先于实现合入 main，发布时与 Cargo / package.json 一起改为 0.3.0；
     - 1.0 之前不保证兼容：前后端同仓、同版本发布，契约随时可以不兼容地修改；
     - 契约的修改只在 main 分支上进行，规则见 contracts/README.md；
     - 所有时间为 RFC 3339 UTC（以 Z 结尾）；
     - asset_id 为原始字节的 SHA-256 小写十六进制；term_id、reference_term_id 为正整数；model_id 为模型目录名；
-      其它 ID（含 entity_id、batch_id、issue_id、vocabulary_id、group_id）为 ULID；
+      其它 ID（含 entity_id、batch_id、issue_id、vocabulary_id、group_id、profile_id、dataset_id、target_id、build_id、run_id、export_id）为 ULID；
+      profile 的 version 为正整数；
     - 错误一律返回 Error 结构，HTTP 状态码见各接口。
 
 servers:
@@ -36,6 +37,10 @@ tags:
   - name: references
   - name: review
   - name: issues
+  - name: profiles
+  - name: datasets
+  - name: builds
+  - name: exports
   - name: media
   - name: events
 
@@ -208,7 +213,10 @@ paths:
       tags: [assets]
       operationId: emptyTrash
       summary: 清空回收站（以任务执行）
-      description: 删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。
+      description: |
+        删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。清除的资源从数据集的成员列表中移除；
+        被构建快照引用的资源，快照条目（冻结修订的文档）、产物与修补保留，标为已清除（purged），导出时跳过；
+        同一文件之后再导入得到的资源不接到旧的快照条目上。
       responses:
         "202":
           description: 已创建任务
@@ -561,6 +569,7 @@ paths:
         queued 的任务立即变为 cancelled；running 的任务在当前项处理完后变为 cancelled。
         剩余的 pending 项标记为 skipped，计入 progress.skipped。已结束的任务返回 409。
         review_promote 与 review_revoke 不能取消（409 `conflict`）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
+        compile 与 export 可以取消：编译运行或导出记录随之为 cancelled，已处理的项保留；之后可以 retry 继续。
       responses:
         "200":
           description: OK
@@ -581,6 +590,7 @@ paths:
       description: |
         - status=failed（整体失败）的任务：整个任务回到 queued 重新执行；
         - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
+        - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
         - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
       responses:
         "200":
@@ -1291,6 +1301,7 @@ paths:
       description: |
         删除参考词库及其词条；等价组中它的成员一并移除（组只剩一个成员时解散）。资源库词表与基准不受影响。
         模型登记的参考词库（origin.kind = model）不能删除，只能停用：409 `conflict`。
+        被目标的命名基准（render.target_vocabulary）引用时不拒绝，这些目标出现 problems（vocabulary_not_found）。
       responses:
         "204": { description: 已删除 }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -1452,7 +1463,7 @@ paths:
     delete:
       tags: [entities]
       operationId: deleteEntity
-      description: 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。
+      description: 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。被目标绑定或 profile 规则引用的实体删除后，这些目标出现 problems（entity_not_found）。
       responses:
         "204": { description: 已删除 }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -1765,6 +1776,962 @@ paths:
         "400": { $ref: "#/components/responses/InvalidRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  # ======================= M3 · 编译配置 =======================
+  /api/profiles:
+    get:
+      tags: [profiles]
+      operationId: listProfiles
+      summary: profile 列表（按 name 升序）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProfileList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [profiles]
+      operationId: createProfile
+      summary: 新建 profile（得到版本 1）
+      description: |
+        config 按 ProfileConfig 校验，不合法时 400 `invalid_request`（details.pointer 指向出错的字段）；名称已存在：409 `conflict`。
+        保存前补全默认值并规范化，config_hash 按补全后的规范 JSON 计算。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProfileCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/profiles/presets:
+    get:
+      tags: [profiles]
+      operationId: listProfilePresets
+      summary: 内置预设
+      description: 预设是新建 profile 时的模板，由服务端内置，不出现在 profile 列表中；config 可以原样用于 createProfile。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProfilePresetList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/profiles/{profile_id}:
+    parameters:
+      - $ref: "#/components/parameters/ProfileIdPath"
+    get:
+      tags: [profiles]
+      operationId: getProfile
+      summary: profile 详情（当前版本的配置）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [profiles]
+      operationId: patchProfile
+      summary: 改名（不产生版本）
+      description: 名称不在版本化的配置中，改名不产生新版本；名称已存在：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProfilePatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [profiles]
+      operationId: deleteProfile
+      description: 连同全部版本删除。被目标引用（details.target_id）或被编译运行引用（details.run_id）时 409 `conflict`。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/profiles/{profile_id}/versions:
+    parameters:
+      - $ref: "#/components/parameters/ProfileIdPath"
+    get:
+      tags: [profiles]
+      operationId: listProfileVersions
+      summary: 版本历史（version 倒序，游标分页）
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProfileVersionPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [profiles]
+      operationId: saveProfileVersion
+      summary: 保存新版本
+      description: |
+        版本不可变，每次保存生成新的版本号（当前版本 + 1）。
+        - expected_version 不是当前版本：409 `revision_conflict`（details.current_revision 为当前版本），不做任何修改；
+        - config 按 ProfileConfig 校验，不合法时 400（details.pointer）；
+        - 规范化后的配置与当前版本相同（config_hash 相等）时不产生新版本，返回 200 与当前的 Profile；否则 201；
+        - 跟随最新版本的目标从下一次构建与预览起使用新版本；已有的构建不变。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProfileVersionCreate" }
+      responses:
+        "200":
+          description: 配置与当前版本相同，没有产生新版本
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "201":
+          description: 已保存为新版本
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/profiles/{profile_id}/versions/{version}:
+    parameters:
+      - $ref: "#/components/parameters/ProfileIdPath"
+      - $ref: "#/components/parameters/VersionPath"
+    get:
+      tags: [profiles]
+      operationId: getProfileVersion
+      summary: 某个版本的配置
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProfileVersion" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ======================= M3 · 数据集 =======================
+  /api/datasets:
+    get:
+      tags: [datasets]
+      operationId: listDatasets
+      summary: 数据集列表（按 name 升序，游标分页）
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 可重复；默认 active
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/DatasetStatus" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DatasetPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [datasets]
+      operationId: createDataset
+      summary: 新建数据集
+      description: |
+        数据集自己保存成员的资源 ID，与集合没有关联：成员为 selection 结果中 status=active 的资源（复制一次），
+        之后来源集合被修改或删除都不影响数据集；不提供 selection 时为空数据集。从集合新建时，界面传 `{kind: filter, filter: {collection_id}}`。
+        成员上限 200 000，超过时 400，不创建。名称已存在：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DatasetCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dataset" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/datasets/{dataset_id}:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    get:
+      tags: [datasets]
+      operationId: getDataset
+      summary: 数据集详情（含目标列表）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dataset" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [datasets]
+      operationId: patchDataset
+      summary: 改名、说明、归档或取消归档
+      description: 名称已存在：409 `conflict`。归档只是隐藏：已归档的数据集不能新建构建与补编译，其余照常。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DatasetPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Dataset" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [datasets]
+      operationId: deleteDataset
+      description: |
+        连同成员列表、目标、构建（快照）、编译运行、产物、修补与导出记录一并删除，之后回收不再被引用的 blob；已经导出到磁盘的文件不动。
+        有 queued / running 的编译或导出任务时 409 `conflict`。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/datasets/{dataset_id}/members/add:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    post:
+      tags: [datasets]
+      operationId: addDatasetMembers
+      description: |
+        只加入选择中 status=active 的资源；返回新加入的数量（已是成员的不计）。加入后成员数会超过 200 000 时 400，不加入任何资源。
+        只影响以后的构建与当前的漏斗、预览。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/datasets/{dataset_id}/members/remove:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    post:
+      tags: [datasets]
+      operationId: removeDatasetMembers
+      description: |
+        返回实际移除的数量（选择中不是成员的忽略）。回收站中的成员用 status=trashed 的筛选移除。
+        只影响以后的构建；已有构建的快照不变。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SelectionRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CountResult" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/datasets/{dataset_id}/funnel:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    get:
+      tags: [datasets]
+      operationId: getDatasetFunnel
+      summary: 每个目标的准入漏斗
+      description: |
+        对当前 active 成员，按每个目标解析到的 profile 版本（固定的版本，或跟随最新时的当前版本）的准入条件计数。
+        只读基准的审核状态、分级与内容摘要，不编译；删除之后才能判断的 empty_output 不在其中。各级依次为前一级的子集。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DatasetFunnel" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/datasets/{dataset_id}/targets:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    post:
+      tags: [datasets]
+      operationId: createTarget
+      summary: 新建目标
+      description: |
+        - profile 不存在，或 profile_version 指定的版本不存在：404；
+        - bindings 按解析到的版本的参数声明校验：绑定未声明的参数、entity 参数的值不是 ULID：400（details.pointer）；
+        - 缺少必填参数、引用的实体不存在、命名基准的参考词库不存在不拒绝，记在 Target.problems 中（有 problems 的目标不能预览与构建）；
+        - 名称在数据集内已存在：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TargetCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Target" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/targets/{target_id}:
+    parameters:
+      - $ref: "#/components/parameters/TargetIdPath"
+    patch:
+      tags: [datasets]
+      operationId: patchTarget
+      description: 规则同 createTarget；bindings 整体替换。只影响以后的构建与预览，已有的编译运行不变。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TargetPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Target" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [datasets]
+      operationId: deleteTarget
+      description: |
+        连同它的编译运行、产物、修补与导出记录删除，之后回收不再被引用的 blob；已经导出到磁盘的文件不动。
+        有 queued / running 的编译或导出任务时 409 `conflict`。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/datasets/{dataset_id}/preview:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    post:
+      tags: [datasets]
+      operationId: previewDataset
+      summary: 预览（同步，不建构建）
+      description: |
+        从当前 active 成员中按 sha256(seed ‖ asset_id) 的十六进制升序取前 sample_size 个（提供 asset_ids 时只在其中属于成员的资源里取），
+        用当前修订编译。
+        - target_id：用该目标解析到的版本与绑定；profile：用请求中的配置与绑定（可以是尚未保存的配置，按 ProfileConfig 校验，
+          不合法时 400 带 details.pointer）。二者恰好提供一个，否则 400；
+        - 目标属于其它数据集：400；目标有 problems（profile 形式时按同样的规则检查绑定）：409 `conflict`（details.problems）；
+        - 结果写入输出缓存（未保存的配置按它自己的 config_hash 计算指纹）；准入未通过的样本照常返回，追踪中记跳过原因；
+        - render.shuffle_seed 为 null 时，打乱顺序用本次预览的 seed。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DatasetPreviewRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DatasetPreview" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ======================= M3 · 构建与产物 =======================
+  /api/datasets/{dataset_id}/builds:
+    parameters:
+      - $ref: "#/components/parameters/DatasetIdPath"
+    get:
+      tags: [builds]
+      operationId: listBuilds
+      summary: 构建历史（seq 倒序，游标分页）
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BuildPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [builds]
+      operationId: createBuild
+      summary: 新建构建（冻结快照，为每个目标创建编译任务）
+      description: |
+        在一个事务内同步完成：冻结快照（当前 active 成员按 asset_id 升序，记录当前修订、内容哈希与审核状态；回收站中的成员不进入），
+        为每个目标写一个 queued 的编译运行与一个 compile 任务，返回 Build（201）。编译进度见各 CompileRun.job_id 指向的任务。
+        - target_ids 默认为全部目标；其中有不属于该数据集的目标：400；
+        - 数据集已归档、没有目标、没有 active 成员：409 `conflict`；
+        - 任一目标有 problems：409 `conflict`（details.target_id、details.problems），不创建任何东西；
+        - force：编译时不读取输出缓存（结果仍写入缓存）；
+        - 跟随最新版本的目标解析为此时的当前版本；render.tag_order 为 shuffle 且 shuffle_seed 为 null 时生成种子，记在 CompileRun.resolved_seed。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BuildCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Build" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/builds/{build_id}:
+    parameters:
+      - $ref: "#/components/parameters/BuildIdPath"
+    get:
+      tags: [builds]
+      operationId: getBuild
+      summary: 构建详情（快照计数、各目标的运行与统计）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Build" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [builds]
+      operationId: patchBuild
+      summary: 改标签与备注
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BuildPatch" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Build" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [builds]
+      operationId: deleteBuild
+      description: |
+        连同快照、编译运行、产物与导出记录删除，之后回收不再被引用的 blob；修补属于目标，保留（Patch.run_id 随之为 null）；
+        已经导出到磁盘的文件不动。seq 不复用。有 queued / running 的编译或导出任务时 409 `conflict`。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/builds/{build_id}/runs:
+    parameters:
+      - $ref: "#/components/parameters/BuildIdPath"
+    post:
+      tags: [builds]
+      operationId: createCompileRun
+      summary: 为已有构建补编译一个目标
+      description: |
+        用该构建冻结的快照编译构建之后才加入的目标。一个构建中每个目标至多一次运行：已有该目标的运行时 409 `conflict`
+        （需要重新编译时新建构建）。目标不属于该构建的数据集：400；目标有 problems（details.problems）或数据集已归档：409 `conflict`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CompileRunCreate" }
+      responses:
+        "201":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CompileRun" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/runs/{run_id}/outputs:
+    parameters:
+      - $ref: "#/components/parameters/RunIdPath"
+    get:
+      tags: [builds]
+      operationId: listOutputs
+      summary: 产物表（按快照顺序即 asset_id 升序，游标分页）
+      description: 运行未结束时只包含已处理的资源。各筛选条件取交集。
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/OutputStatus" }
+          style: form
+          explode: true
+        - name: patch
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/PatchState" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutputPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/runs/{run_id}/outputs/{asset_id}:
+    parameters:
+      - $ref: "#/components/parameters/RunIdPath"
+      - $ref: "#/components/parameters/AssetIdPath"
+    get:
+      tags: [builds]
+      operationId: getOutput
+      summary: 产物详情（追踪、指纹、是否命中缓存、修补）
+      description: 该运行中没有该资源的产物（不在快照中，或尚未处理）：404。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutputDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/builds/{build_id}/compare:
+    parameters:
+      - $ref: "#/components/parameters/BuildIdPath"
+    get:
+      tags: [builds]
+      operationId: compareBuilds
+      summary: 与另一个构建的对比摘要
+      description: |
+        against 默认为同一数据集中 seq 小于本构建的最近一个构建；没有更早的构建且未提供 against：409 `conflict`。
+        against 属于其它数据集或等于本构建：400。产物的对比只包含两个构建中都有运行的目标。
+      parameters:
+        - name: against
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/Ulid" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CompareSummary" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/builds/{build_id}/compare/members:
+    parameters:
+      - $ref: "#/components/parameters/BuildIdPath"
+    get:
+      tags: [builds]
+      operationId: listBuildMemberChanges
+      summary: 对比的成员变化（按 asset_id 升序，游标分页）
+      description: against 的规则同 compareBuilds。只列出有变化的成员。
+      parameters:
+        - name: against
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/Ulid" }
+        - name: change
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/MemberChangeKind" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberChangePage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/runs/{run_id}/compare:
+    parameters:
+      - $ref: "#/components/parameters/RunIdPath"
+    get:
+      tags: [builds]
+      operationId: listOutputChanges
+      summary: 两次运行的产物变化（按 asset_id 升序，游标分页）
+      description: |
+        against 必须是同一目标的另一次运行，否则 400；不存在：404。只列出有变化的资源，比较的是最终文本（含修补）：
+        added 为本运行有文本、against 中没有（不在快照中或被跳过）；removed 相反；changed 为两边都有文本且不同。
+      parameters:
+        - name: against
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/Ulid" }
+        - name: change
+          in: query
+          required: false
+          description: 可重复
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/OutputChangeKind" }
+          style: form
+          explode: true
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutputChangePage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/targets/{target_id}/patches:
+    parameters:
+      - $ref: "#/components/parameters/TargetIdPath"
+    get:
+      tags: [builds]
+      operationId: listPatches
+      summary: 目标的修补（按 asset_id 升序，游标分页）
+      parameters:
+        - name: stale
+          in: query
+          required: false
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PatchPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/targets/{target_id}/patches/{asset_id}:
+    parameters:
+      - $ref: "#/components/parameters/TargetIdPath"
+      - $ref: "#/components/parameters/AssetIdPath"
+    put:
+      tags: [builds]
+      operationId: putPatch
+      summary: 写入修补（新建或替换）
+      description: |
+        修补是唯一允许人工写入任意文本的地方，按原样保存（不做词条规范化），单独计数。
+        基于 run_id 这次运行中该资源的产物写入：base_fingerprint 取该产物的输入指纹，该运行中的产物改为 patched；
+        修补作用于这次运行与之后的运行，更早的运行不变。
+        - run_id 不是该目标的运行：400；该运行中没有该资源的产物：404；该产物为 skipped：409 `conflict`；
+        - text 至多 65 536 字节（UTF-8），可以为空串。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PatchWrite" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Patch" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [builds]
+      operationId: deletePatch
+      summary: 丢弃修补
+      description: 已经应用了它的产物不变（历史）；该资源在这个目标上的 patch_stale 问题随之自动解决。
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/targets/{target_id}/patches/{asset_id}/rebase:
+    parameters:
+      - $ref: "#/components/parameters/TargetIdPath"
+      - $ref: "#/components/parameters/AssetIdPath"
+    post:
+      tags: [builds]
+      operationId: rebasePatch
+      summary: 沿用修补（更新基线指纹）
+      description: |
+        base_fingerprint 改为 run_id 这次运行中该资源的输入指纹，修补不再过期，该运行中的产物改为 patched；
+        该资源在这个目标上的 patch_stale 问题随之自动解决。修补不存在：404；其余规则同 putPatch。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PatchRebase" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Patch" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ======================= M3 · 导出 =======================
+  /api/exports/roots:
+    get:
+      tags: [exports]
+      operationId: listExportRoots
+      summary: 服务器上允许导出的根目录
+      description: |
+        总是包含 `<数据目录>/exports`，其余来自服务器配置 export_roots（与导入根目录相同的写法）。
+        桌面形态允许任意本地路径（以 Meta.mode 区分），列表中仍有 `<数据目录>/exports`。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportRoots" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/runs/{run_id}/exports:
+    parameters:
+      - $ref: "#/components/parameters/RunIdPath"
+    post:
+      tags: [exports]
+      operationId: createExport
+      summary: 导出到服务器目录（以任务执行）
+      description: |
+        - export 默认取目标上的设置；
+        - path 为服务器上的绝对路径，必须位于某个导出根目录之内（解析符号链接后判断），否则 403 `path_not_allowed`；
+          已存在且不是空目录：409 `conflict`（不覆盖已有文件）；
+        - 运行不是 done：409 `conflict`；
+        - 只导出 ok 与 patched 的产物，按快照顺序；资源已被清除的跳过（ExportResult.skipped）；图片原样复制，不用硬链接（I5）；
+        - 每个文件先写临时名再重命名；服务重启后续跑，覆盖未完成的临时文件。
+        返回导出记录（202），进度见 ExportRecord.job_id 指向的 export 任务。布局见 FolderExportParams 与 JsonlExportParams。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExportCreate" }
+      responses:
+        "202":
+          description: 已创建导出任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportRecord" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/runs/{run_id}/export.zip:
+    parameters:
+      - $ref: "#/components/parameters/RunIdPath"
+    get:
+      tags: [exports]
+      operationId: downloadExportZip
+      summary: 以 zip 流式下载导出
+      description: |
+        与 createExport 相同的布局（不含导出目录本身），逐个文件写进 zip 流（STORE，不压缩；超过 4 GiB 时使用 ZIP64），
+        不在服务器上落盘，不产生导出记录；中断后需要重新下载。读不到文件（已被清除）的资源跳过。
+        查询参数缺省时取目标上的设置；exporter 与目标上的不同时，其余参数取该导出器的默认值。
+        响应带 `Content-Disposition: attachment`：文件名由「<数据集名> #<seq> <目标名>」按 getOriginal 下载文件名规则的第 1–3、5 步生成，
+        再加 `.zip`。运行不是 done：409 `conflict`。
+      parameters:
+        - name: exporter
+          in: query
+          required: false
+          schema: { type: string, enum: ["builtin:folder", "builtin:jsonl"] }
+        - name: subdir
+          in: query
+          required: false
+          description: 只用于 builtin:folder，见 FolderExportParams.subdir
+          schema: { type: string, minLength: 1, maxLength: 100 }
+        - name: caption_extension
+          in: query
+          required: false
+          description: 只用于 builtin:folder
+          schema: { type: string, enum: [.txt, .caption] }
+        - name: include_images
+          in: query
+          required: false
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/exports:
+    get:
+      tags: [exports]
+      operationId: listExports
+      summary: 导出记录（按 created_at 倒序，游标分页）
+      parameters:
+        - name: dataset_id
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/Ulid" }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportPage" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/exports/{export_id}:
+    parameters:
+      - $ref: "#/components/parameters/ExportIdPath"
+    get:
+      tags: [exports]
+      operationId: getExport
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportRecord" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /api/events:
     get:
       tags: [events]
@@ -1916,6 +2883,41 @@ components:
       in: path
       required: true
       schema: { type: integer, minimum: 1 }
+    ProfileIdPath:
+      name: profile_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    DatasetIdPath:
+      name: dataset_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    TargetIdPath:
+      name: target_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    BuildIdPath:
+      name: build_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    RunIdPath:
+      name: run_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    ExportIdPath:
+      name: export_id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Ulid" }
+    VersionPath:
+      name: version
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
 
   responses:
     InvalidRequest:
@@ -2004,6 +3006,12 @@ components:
         - near_duplicate：与已有词条只差大小写或空格/下划线（details.term_ids）；
         - conflict：因实体关联而冲突时（createEntity、patchEntity、patchTerm、addEquivalence）带 details.entity_id；
         - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
+        M3 新增用法：
+        - revision_conflict：保存 profile 版本时 expected_version 不是当前版本（details.current_revision 为当前版本）；
+        - invalid_request：profile 配置或目标的绑定不合法时带 details.pointer（JSON Pointer，指向出错的字段，如 `/delete/2/entities/0`）；
+        - conflict：预览、构建、补编译因目标的问题被拒绝时带 details.problems（TargetProblem 数组），构建时另带 details.target_id；
+          删除被引用的 profile 时带 details.target_id 或 details.run_id；
+        - path_not_allowed：导出路径不在导出根目录之内。
 
     # ---------- 系统 ----------
     Health:
@@ -2105,7 +3113,7 @@ components:
           description: 基准 tags 的前 8 个（按基准顺序），供卡片悬停显示
           items: { type: string }
         pending_proposals: { type: integer, minimum: 0, description: status=pending 的提议数 }
-        issue_count: { type: integer, minimum: 0, description: 该资源 open 的问题数（M2b 中只有 pending_proposals 关联到资源，所以为 0 或 1） }
+        issue_count: { type: integer, minimum: 0, description: 该资源 open 的问题数（只有 pending_proposals 关联到资源，所以为 0 或 1；patch_stale 属于目标的产物，不计入） }
     AssetDetail:
       type: object
       description: AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。
@@ -2243,10 +3251,17 @@ components:
           description: true 只包含有待审提议的资源；false 只包含没有的
         has_issues:
           type: boolean
-          description: true 只包含有 open 问题的资源（M2b 中即 pending_proposals 问题）；false 只包含没有的
+          description: true 只包含有 open 问题的资源（即 pending_proposals 问题；patch_stale 属于目标的产物，不计入）；false 只包含没有的
         review_batch:
           $ref: "#/components/schemas/AssetBatchFilter"
           description: 只包含该抽检批次的成员（批次不存在时不命中任何资源；已清除的成员不算，清除后再导入的同一文件也不算）
+        dataset_id:
+          $ref: "#/components/schemas/Ulid"
+          description: 只包含该数据集的成员（数据集不存在时不命中任何资源）
+        has_tags: { type: boolean, description: true 只包含基准有词条的资源；false 只包含没有的（含从未提交过的） }
+        has_nl: { type: boolean, description: true 只包含基准有 NL 的资源；false 只包含没有的 }
+        has_items: { type: boolean, description: true 只包含基准有区域条目的资源；false 只包含没有的 }
+        has_rating: { type: boolean, description: true 只包含基准有分级的资源；false 只包含没有的 }
         imported_after: { $ref: "#/components/schemas/Timestamp" }
         imported_before: { $ref: "#/components/schemas/Timestamp" }
         min_width: { type: integer, minimum: 1 }
@@ -2471,7 +3486,7 @@ components:
     # ---------- 任务 ----------
     JobKind:
       type: string
-      enum: [import, trash_purge, annotate, review_promote, review_revoke, term_unify]
+      enum: [import, trash_purge, annotate, review_promote, review_revoke, term_unify, compile, export]
     JobStatus:
       type: string
       enum: [queued, running, done, failed, cancelled]
@@ -2540,6 +3555,8 @@ components:
         - { $ref: "#/components/schemas/AnnotateResult" }
         - { $ref: "#/components/schemas/ReviewBatchJobResult" }
         - { $ref: "#/components/schemas/TermUnifyResult" }
+        - { $ref: "#/components/schemas/CompileResult" }
+        - { $ref: "#/components/schemas/ExportResult" }
       discriminator:
         propertyName: kind
         mapping:
@@ -2549,6 +3566,8 @@ components:
           review_promote: "#/components/schemas/ReviewBatchJobResult"
           review_revoke: "#/components/schemas/ReviewBatchJobResult"
           term_unify: "#/components/schemas/TermUnifyResult"
+          compile: "#/components/schemas/CompileResult"
+          export: "#/components/schemas/ExportResult"
     Job:
       type: object
       required:
@@ -2576,7 +3595,7 @@ components:
           description: |
             任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
             annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
-            review_promote / review_revoke：批次标题。term_unify：代表词条的名称。
+            review_promote / review_revoke：批次标题。term_unify：代表词条的名称。compile 与 export：`<数据集名> · <目标名>`。
         status: { $ref: "#/components/schemas/JobStatus" }
         resource_class: { $ref: "#/components/schemas/ResourceClass" }
         progress: { $ref: "#/components/schemas/JobProgress" }
@@ -2604,6 +3623,7 @@ components:
             调用 retry 是否有意义：status=failed 的任务，或含有可重试失败项的已结束任务为 true。
             只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
             annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
+            被取消的 compile 与 export 任务为 true（重试时继续处理剩余的项）。
         result:
           description: 结束后的结构化结果；界面文案由前端生成
           oneOf:
@@ -2633,14 +3653,14 @@ components:
       additionalProperties: false
       properties:
         item_key: { type: string }
-        label: { type: string, description: 如文件的相对路径；annotate 为资源标题 }
+        label: { type: string, description: 如文件的相对路径；annotate、compile 与 export 为资源标题（已清除的资源为空串） }
         status: { $ref: "#/components/schemas/JobItemStatus" }
         error:
           oneOf:
             - { $ref: "#/components/schemas/JobError" }
             - { type: "null" }
         asset_id:
-          description: 导入成功后对应的资源；annotate 为被标注的资源
+          description: 导入成功后对应的资源；annotate 为被标注的资源；compile 与 export 为对应的快照条目的资源
           oneOf:
             - { $ref: "#/components/schemas/AssetId" }
             - { type: "null" }
@@ -4113,13 +5133,16 @@ components:
     # ---------- 问题队列（M2b） ----------
     IssueKind:
       type: string
-      enum: [pending_proposals, unknown_terms, batch_failed, batch_defects]
+      enum: [pending_proposals, unknown_terms, batch_failed, batch_defects, patch_stale]
       description: |
-        M2b 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
+        M2b 与 M3 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
         - pending_proposals（自动）：active 资源的基准为 verified 或 sampled，且有待审提议；条件消失时自动解决；
         - unknown_terms（自动）：分类为 unknown、且 usage > 0 的资源库词条（每个词条一个问题）；改分类或 usage 降为 0 时自动解决；
         - batch_failed（手动）：抽检批次未通过；只能手动解决或忽略；
-        - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略。
+        - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略；
+        - patch_stale（自动，M3）：某个目标上的修补存在，且该目标最近一次编译了该资源的运行中，输入指纹不等于修补的 base_fingerprint
+          （基准、profile、绑定或相关词表变化之后）；每个「目标 × 资源」一个问题。rebase、丢弃修补，或删除目标、构建、数据集使条件消失时自动解决。
+          它属于目标的产物，不计入资源的 issue_count 与 AssetFilter.has_issues。
     IssueStatus:
       type: string
       enum: [open, resolved, dismissed]
@@ -4216,12 +5239,50 @@ components:
         promoted: { type: integer, minimum: 0 }
         defect_rate: { type: number, minimum: 0 }
         defect_threshold: { type: number, minimum: 0, maximum: 1 }
+    PatchStaleIssue:
+      type: object
+      required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, dataset, target, asset, run]
+      additionalProperties: false
+      properties:
+        issue_id: { $ref: "#/components/schemas/Ulid" }
+        kind: { type: string, const: patch_stale }
+        status: { $ref: "#/components/schemas/IssueStatus" }
+        resolved_by:
+          oneOf:
+            - { type: string, enum: [system, human] }
+            - { type: "null" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        closed_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+        dataset: { $ref: "#/components/schemas/DatasetRef" }
+        target: { $ref: "#/components/schemas/TargetRef" }
+        asset:
+          type: object
+          required: [asset_id, title, purged]
+          additionalProperties: false
+          properties:
+            asset_id: { $ref: "#/components/schemas/AssetId" }
+            title: { type: string, description: 资源已被清除时为空串 }
+            purged: { type: boolean }
+        run:
+          type: object
+          required: [run_id, build_id, build_seq]
+          additionalProperties: false
+          description: 该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）
+          properties:
+            run_id: { $ref: "#/components/schemas/Ulid" }
+            build_id: { $ref: "#/components/schemas/Ulid" }
+            build_seq: { type: integer, minimum: 1 }
     Issue:
       oneOf:
         - { $ref: "#/components/schemas/PendingProposalsIssue" }
         - { $ref: "#/components/schemas/UnknownTermsIssue" }
         - { $ref: "#/components/schemas/BatchFailedIssue" }
         - { $ref: "#/components/schemas/BatchDefectsIssue" }
+        - { $ref: "#/components/schemas/PatchStaleIssue" }
       discriminator:
         propertyName: kind
         mapping:
@@ -4229,6 +5290,7 @@ components:
           unknown_terms: "#/components/schemas/UnknownTermsIssue"
           batch_failed: "#/components/schemas/BatchFailedIssue"
           batch_defects: "#/components/schemas/BatchDefectsIssue"
+          patch_stale: "#/components/schemas/PatchStaleIssue"
     IssuePage:
       type: object
       required: [items, next_cursor]
@@ -4240,13 +5302,14 @@ components:
         next_cursor: { type: [string, "null"] }
     IssueKindCounts:
       type: object
-      required: [pending_proposals, unknown_terms, batch_failed, batch_defects]
+      required: [pending_proposals, unknown_terms, batch_failed, batch_defects, patch_stale]
       additionalProperties: false
       properties:
         pending_proposals: { type: integer, minimum: 0 }
         unknown_terms: { type: integer, minimum: 0 }
         batch_failed: { type: integer, minimum: 0 }
         batch_defects: { type: integer, minimum: 0 }
+        patch_stale: { type: integer, minimum: 0 }
     IssueStats:
       type: object
       required: [open, open_by_kind, dismissed_by_kind]
@@ -4301,6 +5364,1212 @@ components:
       properties:
         selection: { $ref: "#/components/schemas/IssueSelection" }
 
+    # ---------- 编译配置（M3） ----------
+    ParamName:
+      type: string
+      pattern: "^[a-z][a-z0-9_]{0,31}$"
+      description: 参数名；在规则中写作 `${name}`
+    ParamRef:
+      type: string
+      pattern: "^\\$\\{[a-z][a-z0-9_]{0,31}\\}$"
+      description: 对参数的引用 `${name}`，只能作为数组中的一整个元素出现
+    ParamDecl:
+      type: object
+      required: [type]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [string, entity]
+          description: string 为文本（用于 constant.tokens）；entity 为实体（用于 entity_intrinsics.entities），绑定值为 entity_id
+        required:
+          type: boolean
+          default: false
+          description: |
+            必填参数必须绑定（string 参数不能为空串），否则目标有 problems。可选参数可以不绑定；
+            string 参数未绑定或为空串时，引用它的 token 不输出（例如没有触发词）；entity 参数未绑定时，它在 entities 中的元素不生效
+        description: { type: [string, "null"], maxLength: 500 }
+    Bindings:
+      type: object
+      maxProperties: 32
+      propertyNames: { $ref: "#/components/schemas/ParamName" }
+      additionalProperties: { type: string, maxLength: 200 }
+      description: |
+        参数名 → 取值：string 参数为文本，entity 参数为 entity_id。
+        创建与修改目标时，绑定未声明的参数、entity 参数的值不是 ULID：400；profile 换版本后不再声明的参数被忽略（不进入指纹）。
+    ProfileConfig:
+      type: object
+      required: [schema, admission, render]
+      additionalProperties: false
+      description: |
+        编译配置 descrit.profile.v1（docs/03 §2），这里只含 M3 实现的部分。nl / mixed / json 格式、plugin 规则、bucket 插入、
+        nl_deletion、translation、checks 不在本 schema 中，按不合法处理（400），随对应的里程碑加入。
+        - 服务端保存前补全默认值并规范化；config_hash 为补全后规范 JSON 的 SHA-256；返回的 config 总是补全后的形式；
+        - 参数：`${name}` 只能作为数组中的一整个元素出现，并且类型与位置相符：constant.tokens 中引用 string 参数，
+          entity_intrinsics.entities 中引用 entity 参数。引用未声明的参数、类型与位置不符、`${` 出现在其它位置：400（details.pointer）；
+        - 规则按数组下标编号，追踪按下标引用；enabled 为 false 的规则不生效，编号不变；
+        - 删除集 D 为各条启用的删除规则结果的并集；结构删除只从基准中去掉 D 中的词条与条目（只删不增，I3）；
+        - 规则与命名基准引用的实体、参考词库在保存时不要求存在（profile 是模板），由目标的 problems 与构建时检查。
+      properties:
+        schema: { type: string, const: descrit.profile.v1 }
+        params:
+          type: object
+          maxProperties: 32
+          propertyNames: { $ref: "#/components/schemas/ParamName" }
+          additionalProperties: { $ref: "#/components/schemas/ParamDecl" }
+          default: {}
+        admission: { $ref: "#/components/schemas/ProfileAdmission" }
+        delete:
+          type: array
+          maxItems: 100
+          default: []
+          items: { $ref: "#/components/schemas/DeleteRule" }
+        insert:
+          type: array
+          maxItems: 100
+          default: []
+          items: { $ref: "#/components/schemas/InsertRule" }
+        render: { $ref: "#/components/schemas/ProfileRender" }
+    ProfileAdmission:
+      type: object
+      required: [review_states]
+      additionalProperties: false
+      description: |
+        准入依次判断审核状态 → 分级 → 必需字段，第一个不满足的作为跳过原因（SkipReason）。
+      properties:
+        review_states:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: |
+            准入的审核状态集合（取代 docs/03 的 min_review_state：draft 与 derived 没有先后）。
+            可以包含 empty、draft、derived，用于需要编译未标注或未审核的图的特殊情况：这些资源照常编译，
+            产物带警告（empty 为 unannotated，draft / derived 为 unreviewed）并单独计数
+          items: { $ref: "#/components/schemas/ReviewState" }
+        ratings:
+          description: null 不限制；数组时没有分级或分级不在其中的资源跳过（rating）
+          default: null
+          oneOf:
+            - type: array
+              minItems: 1
+              uniqueItems: true
+              items: { $ref: "#/components/schemas/Rating" }
+            - { type: "null" }
+        require:
+          type: array
+          uniqueItems: true
+          default: []
+          description: |
+            - tags：产物必须有内容词条：基准没有词条的跳过（missing_tags），删除之后没有内容词条的也跳过（empty_output，插入的 token 不算内容）；
+              不含 tags 时照常输出（可能只有插入的 token，也可能为空串），带 empty_content 警告；
+            - nl / items：基准没有 NL / 区域条目的跳过（missing_nl / missing_items）
+          items: { type: string, enum: [tags, nl, items] }
+    DeleteRule:
+      oneOf:
+        - { $ref: "#/components/schemas/CategoryDeleteRule" }
+        - { $ref: "#/components/schemas/EntityIntrinsicsDeleteRule" }
+        - { $ref: "#/components/schemas/TermsDeleteRule" }
+        - { $ref: "#/components/schemas/ItemLabelsDeleteRule" }
+      discriminator:
+        propertyName: type
+        mapping:
+          category: "#/components/schemas/CategoryDeleteRule"
+          entity_intrinsics: "#/components/schemas/EntityIntrinsicsDeleteRule"
+          terms: "#/components/schemas/TermsDeleteRule"
+          item_labels: "#/components/schemas/ItemLabelsDeleteRule"
+    CategoryDeleteRule:
+      type: object
+      required: [type, categories]
+      additionalProperties: false
+      description: 删除分类在 categories 中的词条（按编译时词条的分类）
+      properties:
+        type: { type: string, const: category }
+        categories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/TermCategory" }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    EntityIntrinsicsDeleteRule:
+      type: object
+      required: [type, entities]
+      additionalProperties: false
+      description: |
+        删除这些实体的固有属性词条（与固有属性词条同一等价类的词条都算）；include_identity 时连同身份词条（同样按等价类）。
+        entities 为 "present" 时指画面中出现的实体：有身份词条（按等价类）出现在 tags 中的实体；区域条目的 entity 在 M3 中不存储。
+        列表中的元素为 entity_id 或 entity 参数的引用；未绑定的可选参数不生效。
+      properties:
+        type: { type: string, const: entity_intrinsics }
+        entities:
+          oneOf:
+            - { type: string, const: present }
+            - type: array
+              minItems: 1
+              maxItems: 50
+              uniqueItems: true
+              items:
+                oneOf:
+                  - { $ref: "#/components/schemas/Ulid" }
+                  - { $ref: "#/components/schemas/ParamRef" }
+        include_identity: { type: boolean, default: false }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    TermsDeleteRule:
+      type: object
+      required: [type, terms]
+      additionalProperties: false
+      description: |
+        名称按词条名或别名解析（无法解析的名称不命中）；删除与之同一等价类的词条。expand_implied 时再删除（直接或间接）
+        蕴含它们的词条，例如删 long_hair 时连带删 very_long_hair；蕴含在等价类之间计算（与 AssetFilter.tags_include 相同）。
+        terms 中不能引用参数。
+      properties:
+        type: { type: string, const: terms }
+        terms:
+          type: array
+          minItems: 1
+          maxItems: 500
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/TermName" }
+        expand_implied: { type: boolean, default: true }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    ItemLabelsDeleteRule:
+      type: object
+      required: [type, labels]
+      additionalProperties: false
+      description: |
+        删除这些类型的区域条目。with_grounded_terms 时再删除只关联在被删条目上的词条
+        （还关联在其它条目上的、以及没有关联到任何条目的不算）。
+      properties:
+        type: { type: string, const: item_labels }
+        labels:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/ItemLabel" }
+        with_grounded_terms: { type: boolean, default: false }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    InsertRule:
+      oneOf:
+        - { $ref: "#/components/schemas/ConstantInsertRule" }
+        - { $ref: "#/components/schemas/MapInsertRule" }
+      discriminator:
+        propertyName: type
+        mapping:
+          constant: "#/components/schemas/ConstantInsertRule"
+          map: "#/components/schemas/MapInsertRule"
+    InsertPosition:
+      type: string
+      enum: [head, tail]
+      description: head 在全部内容词条之前，tail 在之后；同一位置的多个插入按规则顺序与 tokens 顺序
+    ConstantInsertRule:
+      type: object
+      required: [type, tokens, position]
+      additionalProperties: false
+      description: |
+        插入写死的 token，按写法原样输出（不做下划线转换与括号转义），不参与排序与子集检查。
+        元素可以是 string 参数的引用（如触发词 `${trigger}`）；参数未绑定或为空串时该元素不输出。
+      properties:
+        type: { type: string, const: constant }
+        tokens:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+            pattern: "^[^\\x00-\\x1F\\x7F]+$"
+        position: { $ref: "#/components/schemas/InsertPosition" }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    MapInsertRule:
+      type: object
+      required: [type, field, map, position]
+      additionalProperties: false
+      description: 按基准字段映射为 token（M3 只有分级）；基准没有分级、或映射中没有该分级时不插入。输出规则同 constant。
+      properties:
+        type: { type: string, const: map }
+        field: { type: string, const: rating }
+        map:
+          type: object
+          minProperties: 1
+          additionalProperties: false
+          properties:
+            general: { type: string, minLength: 1, maxLength: 200, pattern: "^[^\\x00-\\x1F\\x7F]+$" }
+            sensitive: { type: string, minLength: 1, maxLength: 200, pattern: "^[^\\x00-\\x1F\\x7F]+$" }
+            questionable: { type: string, minLength: 1, maxLength: 200, pattern: "^[^\\x00-\\x1F\\x7F]+$" }
+            explicit: { type: string, minLength: 1, maxLength: 200, pattern: "^[^\\x00-\\x1F\\x7F]+$" }
+        position: { $ref: "#/components/schemas/InsertPosition" }
+        enabled: { type: boolean, default: true }
+        label: { type: [string, "null"], maxLength: 120 }
+    ProfileRender:
+      type: object
+      required: [format]
+      additionalProperties: false
+      description: |
+        渲染依次为：改名 → 排序 → 字符转换 → 去重 → 以 separator 连接。
+        - 改名：已弃用且有替代的词条换成替代词条（沿替代链，遇到环时停在环前）；再按命名基准换名；
+        - 字符转换只作用于输出，基准中的词条不变；带 verbatim 特征的词条与插入的 token 不做任何转换；
+        - 去重：转换后文本相同的 token 只保留第一个（插入的 token 也参与；开头的插入排在最前，所以与内容词条相同时保留插入的那个），记在追踪中。
+      properties:
+        format:
+          type: string
+          const: tags
+          description: M3 只有 tags；nl / mixed / json 随 M4 加入
+        target_vocabulary:
+          description: |
+            输出命名基准：参考词库的 ID（与是否启用无关）。渲染前，每个词条换成它所在等价组中该参考词库的成员名，没有时保持原样，不丢弃。
+            null 表示用资源库词表的名称
+          default: null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        tag_order:
+          type: string
+          enum: [baseline, category, shuffle]
+          default: baseline
+          description: |
+            baseline 按基准中的人工排序；category 按 character → copyright → artist → general → meta → unknown，同类保持基准顺序；
+            shuffle 按 sha256(种子 ‖ "\n" ‖ asset_id ‖ "\n" ‖ 改名后的名称) 的十六进制升序（不用伪随机数生成器，任何实现都能复现）。
+            插入的 token 不参与排序
+        shuffle_seed:
+          type: [string, "null"]
+          maxLength: 64
+          default: null
+          description: null 时由构建生成并记在 CompileRun.resolved_seed（预览时用预览的 seed）
+        underscore:
+          type: string
+          enum: [keep, space]
+          default: keep
+          description: space 把 `_` 换成空格
+        escape_parens:
+          type: boolean
+          default: false
+          description: true 把 `(` `)` 换成 `\(` `\)`，避免被当成权重语法
+        separator: { type: string, minLength: 1, maxLength: 16, default: ", " }
+    ProfileRef:
+      type: object
+      required: [profile_id, name, current_version]
+      additionalProperties: false
+      properties:
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        current_version: { type: integer, minimum: 1 }
+    ProfileListItem:
+      type: object
+      required: [profile_id, name, current_version, params, target_count, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        current_version: { type: integer, minimum: 1 }
+        params:
+          type: object
+          description: 当前版本声明的参数
+          additionalProperties: { $ref: "#/components/schemas/ParamDecl" }
+        target_count: { type: integer, minimum: 0, description: 引用它的目标数 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    ProfileList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ProfileListItem" }
+    Profile:
+      type: object
+      required: [profile_id, name, current_version, config, config_hash, target_count, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        current_version: { type: integer, minimum: 1 }
+        config:
+          $ref: "#/components/schemas/ProfileConfig"
+          description: 当前版本的配置（补全默认值后的形式）
+        config_hash: { $ref: "#/components/schemas/Sha256Hex" }
+        target_count: { type: integer, minimum: 0 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    ProfileCreate:
+      type: object
+      required: [name, config]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120, description: 去掉首尾空白；唯一 }
+        config: { $ref: "#/components/schemas/ProfileConfig" }
+    ProfilePatch:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+    ProfileVersionCreate:
+      type: object
+      required: [config, expected_version]
+      additionalProperties: false
+      properties:
+        config: { $ref: "#/components/schemas/ProfileConfig" }
+        expected_version: { type: integer, minimum: 1, description: 编辑所基于的版本，必须是当前版本 }
+    ProfileVersion:
+      type: object
+      required: [profile_id, version, config, config_hash, created_at]
+      additionalProperties: false
+      properties:
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        version: { type: integer, minimum: 1 }
+        config: { $ref: "#/components/schemas/ProfileConfig" }
+        config_hash: { $ref: "#/components/schemas/Sha256Hex" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+    ProfileVersionSummary:
+      type: object
+      required: [version, config_hash, created_at]
+      additionalProperties: false
+      properties:
+        version: { type: integer, minimum: 1 }
+        config_hash: { $ref: "#/components/schemas/Sha256Hex" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+    ProfileVersionPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ProfileVersionSummary" }
+        next_cursor: { type: [string, "null"] }
+    ProfilePreset:
+      type: object
+      required: [preset_id, name, config]
+      additionalProperties: false
+      properties:
+        preset_id:
+          type: string
+          description: 稳定的标识，如 booru_tags（「booru tags · 通用」）、character_lora（「角色 LoRA · booru」）
+        name: { type: string }
+        config: { $ref: "#/components/schemas/ProfileConfig" }
+    ProfilePresetList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ProfilePreset" }
+    Sha256Hex:
+      type: string
+      pattern: "^[0-9a-f]{64}$"
+      description: SHA-256 小写十六进制（配置哈希、输入指纹）
+
+    # ---------- 数据集与目标（M3） ----------
+    DatasetStatus:
+      type: string
+      enum: [active, archived]
+      description: archived 只是隐藏：不能新建构建与补编译，其余照常
+    DatasetRef:
+      type: object
+      required: [dataset_id, name]
+      additionalProperties: false
+      properties:
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+    DatasetListItem:
+      type: object
+      required: [dataset_id, name, description, status, member_count, target_count, latest_build, open_patch_stale, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        status: { $ref: "#/components/schemas/DatasetStatus" }
+        member_count: { type: integer, minimum: 0, description: active 成员数 }
+        target_count: { type: integer, minimum: 0 }
+        latest_build:
+          description: seq 最大的构建
+          oneOf:
+            - { $ref: "#/components/schemas/Build" }
+            - { type: "null" }
+        open_patch_stale: { type: integer, minimum: 0, description: 该数据集各目标 open 的 patch_stale 问题数 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    DatasetPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/DatasetListItem" }
+        next_cursor: { type: [string, "null"] }
+    Dataset:
+      type: object
+      required: [dataset_id, name, description, status, member_count, trashed_member_count, targets, latest_build, open_patch_stale, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        status: { $ref: "#/components/schemas/DatasetStatus" }
+        member_count: { type: integer, minimum: 0, description: active 成员数（进入新构建的成员） }
+        trashed_member_count:
+          type: integer
+          minimum: 0
+          description: 在回收站中的成员数：留在成员列表中，但不进入新的构建、不计入漏斗；恢复后回来，清除时从列表中移除
+        targets:
+          type: array
+          description: 按 name 升序
+          items: { $ref: "#/components/schemas/Target" }
+        latest_build:
+          oneOf:
+            - { $ref: "#/components/schemas/Build" }
+            - { type: "null" }
+        open_patch_stale: { type: integer, minimum: 0 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    DatasetCreate:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120, description: 去掉首尾空白；唯一 }
+        description: { type: [string, "null"], maxLength: 2000 }
+        selection:
+          $ref: "#/components/schemas/Selection"
+          description: 初始成员（取其结果中 status=active 的资源）；不提供时为空数据集
+    DatasetPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: [string, "null"], maxLength: 2000 }
+        status: { $ref: "#/components/schemas/DatasetStatus" }
+    TargetRef:
+      type: object
+      required: [target_id, name]
+      additionalProperties: false
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string }
+    TargetProblem:
+      type: object
+      required: [kind, param, entity_id, vocabulary_id]
+      additionalProperties: false
+      description: |
+        目标不能预览与构建的原因：
+        - missing_param：必填参数没有绑定（string 参数为空串也算）；
+        - invalid_binding：绑定的值与参数类型不符（例如 profile 换版本后参数类型改变）；
+        - entity_not_found：规则或绑定引用的实体不存在；
+        - vocabulary_not_found：render.target_vocabulary 指向的参考词库不存在。
+      properties:
+        kind:
+          type: string
+          enum: [missing_param, invalid_binding, entity_not_found, vocabulary_not_found]
+        param: { type: [string, "null"], description: 相关的参数名 }
+        entity_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        vocabulary_id:
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+    Target:
+      type: object
+      required: [target_id, dataset_id, name, profile, profile_version, resolved_version, bindings, export, problems, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        name: { type: string, description: 如「booru」；在数据集内唯一 }
+        profile: { $ref: "#/components/schemas/ProfileRef" }
+        profile_version:
+          description: 固定的版本；null 表示跟随最新版本
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: "null" }
+        resolved_version: { type: integer, minimum: 1, description: 现在预览或构建会使用的版本 }
+        bindings: { $ref: "#/components/schemas/Bindings" }
+        export: { $ref: "#/components/schemas/ExportSpec" }
+        problems:
+          type: array
+          description: 按 resolved_version 检查；非空时不能预览与构建
+          items: { $ref: "#/components/schemas/TargetProblem" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    TargetCreate:
+      type: object
+      required: [name, profile_id]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        profile_version:
+          description: null（默认）跟随最新版本
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: "null" }
+        bindings:
+          $ref: "#/components/schemas/Bindings"
+          description: 默认为空
+        export:
+          $ref: "#/components/schemas/ExportSpec"
+          description: "默认 `{exporter: builtin:folder}`"
+    TargetPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        profile_version:
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: "null" }
+        bindings:
+          $ref: "#/components/schemas/Bindings"
+          description: 整体替换
+        export: { $ref: "#/components/schemas/ExportSpec" }
+    TargetFunnel:
+      type: object
+      required: [target_id, profile_version, state_ok, rating_ok, admitted, unannotated, unreviewed]
+      additionalProperties: false
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        profile_version: { type: integer, minimum: 1, description: 计数所用的版本 }
+        state_ok: { type: integer, minimum: 0, description: 审核状态在 review_states 中的成员数 }
+        rating_ok: { type: integer, minimum: 0, description: 同时满足分级的成员数 }
+        admitted:
+          type: integer
+          minimum: 0
+          description: 同时满足必需字段的成员数，即可编译的成员数（删除之后的 empty_output 不在其中）
+        unannotated: { type: integer, minimum: 0, description: admitted 中审核状态为 empty 的数量（产物会带 unannotated 警告） }
+        unreviewed: { type: integer, minimum: 0, description: admitted 中审核状态为 draft 或 derived 的数量 }
+    DatasetFunnel:
+      type: object
+      required: [members, targets]
+      additionalProperties: false
+      properties:
+        members: { type: integer, minimum: 0, description: active 成员数 }
+        targets:
+          type: array
+          description: 顺序同 Dataset.targets
+          items: { $ref: "#/components/schemas/TargetFunnel" }
+
+    # ---------- 编译追踪（M3） ----------
+    SkipReason:
+      type: string
+      enum: [review_state, rating, missing_tags, missing_nl, missing_items, empty_output]
+      description: |
+        review_state / rating / missing_*：准入未通过（依次判断，取第一个）；
+        empty_output：require 含 tags，删除之后没有内容词条
+    OutputWarning:
+      type: string
+      enum: [unannotated, unreviewed, empty_content]
+      description: |
+        unannotated：审核状态为 empty；unreviewed：审核状态为 draft 或 derived；
+        empty_content：require 不含 tags，产物没有内容词条（只有插入的 token，或为空串）
+    SkipCounts:
+      type: object
+      required: [review_state, rating, missing_tags, missing_nl, missing_items, empty_output]
+      additionalProperties: false
+      properties:
+        review_state: { type: integer, minimum: 0 }
+        rating: { type: integer, minimum: 0 }
+        missing_tags: { type: integer, minimum: 0 }
+        missing_nl: { type: integer, minimum: 0 }
+        missing_items: { type: integer, minimum: 0 }
+        empty_output: { type: integer, minimum: 0 }
+    WarningCounts:
+      type: object
+      required: [unannotated, unreviewed, empty_content]
+      additionalProperties: false
+      properties:
+        unannotated: { type: integer, minimum: 0 }
+        unreviewed: { type: integer, minimum: 0 }
+        empty_content: { type: integer, minimum: 0 }
+    TraceRename:
+      type: object
+      required: [reason, from, to]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          enum: [deprecated, target_vocabulary]
+          description: deprecated 为弃用词条换成替代词条；target_vocabulary 为按命名基准换成参考词库的成员名
+        from: { type: string }
+        to: { type: string }
+    TraceTag:
+      type: object
+      required: [name, deleted_by, renamed, transforms, verbatim, deduplicated, output, output_index]
+      additionalProperties: false
+      properties:
+        name: { type: string, description: 基准中的名称 }
+        deleted_by:
+          type: array
+          uniqueItems: true
+          description: 删除它的规则（ProfileConfig.delete 的下标，升序）；为空表示保留
+          items: { type: integer, minimum: 0 }
+        renamed:
+          type: array
+          description: 依次应用的改名
+          items: { $ref: "#/components/schemas/TraceRename" }
+        transforms:
+          type: array
+          uniqueItems: true
+          description: 实际改变了文本的字符转换
+          items: { type: string, enum: [underscore, escape_parens] }
+        verbatim: { type: boolean, description: 带 verbatim 特征，不做字符转换 }
+        deduplicated: { type: boolean, description: 转换后与前面的 token 相同而被去掉 }
+        output: { type: [string, "null"], description: 渲染后的文本；删除时为 null }
+        output_index:
+          type: [integer, "null"]
+          minimum: 0
+          description: 在最终 token 序列中的位置（从 0 开始，含插入的 token）；删除或去重时为 null
+    TraceItem:
+      type: object
+      required: [id, label, deleted_by]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        label: { $ref: "#/components/schemas/ItemLabel" }
+        deleted_by:
+          type: array
+          uniqueItems: true
+          description: 删除它的规则下标；为空表示保留
+          items: { type: integer, minimum: 0 }
+    TraceInsert:
+      type: object
+      required: [token, rule, position, deduplicated, output_index]
+      additionalProperties: false
+      properties:
+        token: { type: string }
+        rule: { type: integer, minimum: 0, description: ProfileConfig.insert 的下标 }
+        position: { $ref: "#/components/schemas/InsertPosition" }
+        deduplicated: { type: boolean }
+        output_index: { type: [integer, "null"], minimum: 0 }
+    CompileTrace:
+      type: object
+      required: [revision, review_state, skip_reason, tags, items, inserted, text, warnings]
+      additionalProperties: false
+      description: |
+        一个资源的编译追踪，预览与产物详情共用。前端按它画 diff：删除标红删除线、插入标绿、保留为中性色，
+        改名与字符转换用单独的标记。只记录编译结果，修补见 OutputDetail。
+      properties:
+        revision: { type: integer, minimum: 0, description: 编译所用的基准修订（从未提交过的资源为 0） }
+        review_state: { $ref: "#/components/schemas/ReviewState" }
+        skip_reason:
+          oneOf:
+            - { $ref: "#/components/schemas/SkipReason" }
+            - { type: "null" }
+        tags:
+          type: array
+          description: 按基准 tags 的顺序；准入未通过时为空数组
+          items: { $ref: "#/components/schemas/TraceTag" }
+        items:
+          type: array
+          description: 按基准 items 的顺序；准入未通过时为空数组
+          items: { $ref: "#/components/schemas/TraceItem" }
+        inserted:
+          type: array
+          items: { $ref: "#/components/schemas/TraceInsert" }
+        text: { type: [string, "null"], description: 编译得到的文本；跳过时为 null }
+        warnings:
+          type: array
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/OutputWarning" }
+    DatasetPreviewRequest:
+      type: object
+      additionalProperties: false
+      description: target_id 与 profile 恰好提供一个
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        profile:
+          type: object
+          required: [config]
+          additionalProperties: false
+          description: 尚未保存的配置与绑定（profile 编辑器中边改边看）
+          properties:
+            config: { $ref: "#/components/schemas/ProfileConfig" }
+            bindings: { $ref: "#/components/schemas/Bindings" }
+        sample_size: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        seed: { type: string, minLength: 1, maxLength: 64, description: 默认为数据集 ID；换一组样本时由界面给新种子 }
+        asset_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          description: 只在这些资源中取样（不是 active 成员的忽略）
+          items: { $ref: "#/components/schemas/AssetId" }
+    PreviewSample:
+      type: object
+      required: [asset_id, title, trace]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string }
+        trace: { $ref: "#/components/schemas/CompileTrace" }
+    DatasetPreview:
+      type: object
+      required: [seed, sample_size, candidates, profile_version, samples, skipped, warnings]
+      additionalProperties: false
+      properties:
+        seed: { type: string }
+        sample_size: { type: integer, minimum: 1 }
+        candidates: { type: integer, minimum: 0, description: 参与取样的成员数 }
+        profile_version:
+          description: target_id 形式时为解析到的版本；profile 形式时为 null
+          oneOf:
+            - { type: integer, minimum: 1 }
+            - { type: "null" }
+        samples:
+          type: array
+          description: 按取样顺序
+          items: { $ref: "#/components/schemas/PreviewSample" }
+        skipped: { $ref: "#/components/schemas/SkipCounts" }
+        warnings: { $ref: "#/components/schemas/WarningCounts" }
+
+    # ---------- 构建、运行与产物（M3） ----------
+    BuildRef:
+      type: object
+      required: [build_id, seq, label]
+      additionalProperties: false
+      properties:
+        build_id: { $ref: "#/components/schemas/Ulid" }
+        seq: { type: integer, minimum: 1 }
+        label: { type: [string, "null"] }
+    CompileRunStatus:
+      type: string
+      enum: [queued, running, done, failed, cancelled]
+    RunStats:
+      type: object
+      required: [members, processed, ok, patched, skipped, failed, cache_hits, patch_stale, warnings, patch_rate]
+      additionalProperties: false
+      properties:
+        members: { type: integer, minimum: 0, description: 快照条目数（本次运行要处理的资源数） }
+        processed: { type: integer, minimum: 0, description: 已处理的资源数（含跳过与失败） }
+        ok: { type: integer, minimum: 0 }
+        patched: { type: integer, minimum: 0 }
+        skipped: { $ref: "#/components/schemas/SkipCounts" }
+        failed: { type: integer, minimum: 0, description: 失败的资源数（C1 断言失败等实现错误） }
+        cache_hits: { type: integer, minimum: 0 }
+        patch_stale: { type: integer, minimum: 0, description: 修补过期、产物使用编译结果的资源数 }
+        warnings:
+          $ref: "#/components/schemas/WarningCounts"
+          description: 只计 ok 与 patched 的产物
+        patch_rate:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: patched / (ok + patched)；没有产物时为 null
+    CompileRun:
+      type: object
+      required: [run_id, build_id, target_id, target_name, profile_id, profile_version, bindings, compiler_version, resolved_seed, force, status, job_id, stats, created_at, finished_at]
+      additionalProperties: false
+      properties:
+        run_id: { $ref: "#/components/schemas/Ulid" }
+        build_id: { $ref: "#/components/schemas/Ulid" }
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        target_name: { type: string }
+        profile_id: { $ref: "#/components/schemas/Ulid" }
+        profile_version: { type: integer, minimum: 1, description: 本次使用的版本（跟随最新时为创建运行时的当前版本） }
+        bindings: { $ref: "#/components/schemas/Bindings" }
+        compiler_version: { type: string }
+        resolved_seed: { type: [string, "null"], description: tag_order 为 shuffle 时使用的种子 }
+        force: { type: boolean, description: 不读取输出缓存 }
+        status: { $ref: "#/components/schemas/CompileRunStatus" }
+        job_id:
+          description: compile 任务；任务记录被移除后为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        stats: { $ref: "#/components/schemas/RunStats" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        finished_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+    CompileRunCreate:
+      type: object
+      required: [target_id]
+      additionalProperties: false
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        force: { type: boolean, default: false }
+    Build:
+      type: object
+      required: [build_id, dataset_id, seq, label, note, member_count, purged_count, runs, created_at]
+      additionalProperties: false
+      properties:
+        build_id: { $ref: "#/components/schemas/Ulid" }
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        seq: { type: integer, minimum: 1, description: 数据集内递增，不复用 }
+        label: { type: [string, "null"] }
+        note: { type: [string, "null"] }
+        member_count: { type: integer, minimum: 1, description: 快照的成员数 }
+        purged_count: { type: integer, minimum: 0, description: 快照中资源已被清除的数量（产物仍可读，导出时跳过） }
+        runs:
+          type: array
+          description: 按目标名升序
+          items: { $ref: "#/components/schemas/CompileRun" }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+    BuildPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Build" }
+        next_cursor: { type: [string, "null"] }
+    BuildCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        label: { type: [string, "null"], maxLength: 120 }
+        note: { type: [string, "null"], maxLength: 2000 }
+        target_ids:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: 默认为全部目标
+          items: { $ref: "#/components/schemas/Ulid" }
+        force: { type: boolean, default: false, description: 强制重编译：不读取输出缓存 }
+    BuildPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        label: { type: [string, "null"], maxLength: 120 }
+        note: { type: [string, "null"], maxLength: 2000 }
+    OutputStatus:
+      type: string
+      enum: [ok, skipped, patched]
+      description: patched 为产物使用了修补的文本
+    PatchState:
+      type: string
+      enum: [none, applied, stale]
+      description: |
+        none：没有作用于本次运行的修补（资源被跳过时也是 none）；applied：产物使用了修补（status=patched）；
+        stale：修补存在但输入指纹与 base_fingerprint 不同，产物为编译结果
+    OutputSummary:
+      type: object
+      required: [asset_id, title, purged, status, skip_reason, text, patch, warnings]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string, description: 资源已被清除时为空串 }
+        purged: { type: boolean, description: 资源已从回收站清除：冻结的产物仍可读，导出时跳过 }
+        status: { $ref: "#/components/schemas/OutputStatus" }
+        skip_reason:
+          oneOf:
+            - { $ref: "#/components/schemas/SkipReason" }
+            - { type: "null" }
+        text: { type: [string, "null"], description: 最终文本（编译结果或修补）；跳过时为 null }
+        patch: { $ref: "#/components/schemas/PatchState" }
+        warnings:
+          type: array
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/OutputWarning" }
+    OutputPage:
+      type: object
+      required: [items, next_cursor, total]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OutputSummary" }
+        next_cursor: { type: [string, "null"] }
+        total: { type: integer, minimum: 0, description: 满足筛选条件的总数 }
+    OutputDetail:
+      type: object
+      required: [asset_id, title, purged, status, skip_reason, text, compiled_text, patch, warnings, input_fingerprint, cache_hit, trace, patch_record]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string }
+        purged: { type: boolean }
+        status: { $ref: "#/components/schemas/OutputStatus" }
+        skip_reason:
+          oneOf:
+            - { $ref: "#/components/schemas/SkipReason" }
+            - { type: "null" }
+        text: { type: [string, "null"], description: 最终文本（编译结果或修补） }
+        compiled_text: { type: [string, "null"], description: 编译得到的文本（不含修补）；跳过时为 null }
+        patch: { $ref: "#/components/schemas/PatchState" }
+        warnings:
+          type: array
+          uniqueItems: true
+          items: { $ref: "#/components/schemas/OutputWarning" }
+        input_fingerprint: { $ref: "#/components/schemas/Sha256Hex" }
+        cache_hit: { type: boolean, description: 本次运行的结果取自输出缓存 }
+        trace: { $ref: "#/components/schemas/CompileTrace" }
+        patch_record:
+          description: 该目标上该资源当前的修补（可能作用于之后的运行）；没有时为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Patch" }
+            - { type: "null" }
+    MemberChangeKind:
+      type: string
+      enum: [added, removed, revised]
+      description: added 只在本构建的快照中；removed 只在 against 中；revised 两边都有但冻结的修订不同
+    MemberChange:
+      type: object
+      required: [asset_id, title, purged, change, revision, against_revision]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string, description: 资源已被清除时为空串 }
+        purged: { type: boolean }
+        change: { $ref: "#/components/schemas/MemberChangeKind" }
+        revision: { type: [integer, "null"], minimum: 0, description: 本构建冻结的修订；removed 时为 null }
+        against_revision: { type: [integer, "null"], minimum: 0, description: against 冻结的修订；added 时为 null }
+    MemberChangePage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/MemberChange" }
+        next_cursor: { type: [string, "null"] }
+    TargetCompare:
+      type: object
+      required: [target_id, target_name, run_id, against_run_id, added, removed, changed, unchanged, patch_stale]
+      additionalProperties: false
+      description: 计数规则同 listOutputChanges
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        target_name: { type: string }
+        run_id: { $ref: "#/components/schemas/Ulid" }
+        against_run_id: { $ref: "#/components/schemas/Ulid" }
+        added: { type: integer, minimum: 0 }
+        removed: { type: integer, minimum: 0 }
+        changed: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+        patch_stale: { type: integer, minimum: 0, description: 本构建的运行中修补过期的资源数 }
+    CompareSummary:
+      type: object
+      required: [build_id, against, members, targets]
+      additionalProperties: false
+      properties:
+        build_id: { $ref: "#/components/schemas/Ulid" }
+        against: { $ref: "#/components/schemas/BuildRef" }
+        members:
+          type: object
+          required: [added, removed, revised, unchanged]
+          additionalProperties: false
+          properties:
+            added: { type: integer, minimum: 0 }
+            removed: { type: integer, minimum: 0 }
+            revised: { type: integer, minimum: 0 }
+            unchanged: { type: integer, minimum: 0 }
+        targets:
+          type: array
+          description: 两个构建中都有运行的目标，按目标名升序
+          items: { $ref: "#/components/schemas/TargetCompare" }
+    OutputChangeKind:
+      type: string
+      enum: [added, removed, changed]
+    OutputChange:
+      type: object
+      required: [asset_id, title, purged, change, text, against_text]
+      additionalProperties: false
+      properties:
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string }
+        purged: { type: boolean }
+        change: { $ref: "#/components/schemas/OutputChangeKind" }
+        text: { type: [string, "null"], description: 本运行的最终文本 }
+        against_text: { type: [string, "null"], description: against 的最终文本 }
+    OutputChangePage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OutputChange" }
+        next_cursor: { type: [string, "null"] }
+    Patch:
+      type: object
+      required: [target_id, asset_id, title, purged, text, note, base_fingerprint, run_id, stale, updated_at]
+      additionalProperties: false
+      properties:
+        target_id: { $ref: "#/components/schemas/Ulid" }
+        asset_id: { $ref: "#/components/schemas/AssetId" }
+        title: { type: string, description: 资源已被清除时为空串 }
+        purged: { type: boolean }
+        text: { type: string }
+        note: { type: [string, "null"] }
+        base_fingerprint: { $ref: "#/components/schemas/Sha256Hex" }
+        run_id:
+          description: 写入或 rebase 时所基于的运行；运行被删除后为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        stale:
+          type: boolean
+          description: 该目标最近一次编译了该资源的运行中，输入指纹不等于 base_fingerprint
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+    PatchPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Patch" }
+        next_cursor: { type: [string, "null"] }
+    PatchWrite:
+      type: object
+      required: [run_id, text]
+      additionalProperties: false
+      properties:
+        run_id: { $ref: "#/components/schemas/Ulid" }
+        text: { type: string, maxLength: 65536, description: 至多 65 536 字节（UTF-8）；可以为空串 }
+        note: { type: [string, "null"], maxLength: 2000 }
+    PatchRebase:
+      type: object
+      required: [run_id]
+      additionalProperties: false
+      properties:
+        run_id: { $ref: "#/components/schemas/Ulid" }
+    CompileResult:
+      type: object
+      required: [kind, ok, patched, skipped, cache_hits, patch_stale, failed]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: compile }
+        ok: { type: integer, minimum: 0 }
+        patched: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0, description: 各跳过原因之和 }
+        cache_hits: { type: integer, minimum: 0 }
+        patch_stale: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+
+    # ---------- 导出（M3） ----------
+    ExportSpec:
+      description: 导出器与参数；返回时总是补全默认值
+      oneOf:
+        - { $ref: "#/components/schemas/FolderExportParams" }
+        - { $ref: "#/components/schemas/JsonlExportParams" }
+      discriminator:
+        propertyName: exporter
+        mapping:
+          "builtin:folder": "#/components/schemas/FolderExportParams"
+          "builtin:jsonl": "#/components/schemas/JsonlExportParams"
+    FolderExportParams:
+      type: object
+      required: [exporter]
+      additionalProperties: false
+      description: |
+        kohya sd-scripts / ai-toolkit 使用的布局：`<目录>/[<subdir>/]<asset_id>.<扩展名>` 与同名的 caption 文件，按快照顺序，只含 ok 与 patched 的产物。
+        - 图片扩展名按 mime：`.jpg` / `.png` / `.webp`；图片原样复制；
+        - caption 文件的形式随产物格式：文本格式（M3 的 tags）为 `<asset_id><caption_extension>`，UTF-8、无 BOM、末尾不加换行；
+          结构化格式（M4 的 json）为 `<asset_id>.json`，不受 caption_extension 影响；
+        - include_images 为 false 时只写 caption 文件。
+      properties:
+        exporter: { type: string, const: "builtin:folder" }
+        subdir:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 100
+          default: null
+          description: |
+            一个普通的目录名（kohya 的 `10_name` 由用户自己写，核心不解释它）；保存前按 getOriginal 下载文件名规则的第 1–3、5 步清理
+            （`/`、`\` 等换成 `_`），清理后为空时 400
+        caption_extension:
+          type: string
+          enum: [.txt, .caption]
+          default: .txt
+        include_images: { type: boolean, default: true }
+    JsonlExportParams:
+      type: object
+      required: [exporter]
+      additionalProperties: false
+      description: |
+        Hugging Face imagefolder 的布局：`<目录>/<asset_id>.<扩展名>` 与 `<目录>/metadata.jsonl`，
+        每行 `{"file_name": "<asset_id>.<扩展名>", "text": "<caption>"}`，按快照顺序，只含 ok 与 patched 的产物；
+        metadata.jsonl 在最后写出。结构化格式的产物（M4）以对象写入该行。include_images 为 false 时只写 metadata.jsonl。
+      properties:
+        exporter: { type: string, const: "builtin:jsonl" }
+        include_images: { type: boolean, default: true }
+    ExportRoots:
+      type: object
+      required: [roots]
+      additionalProperties: false
+      properties:
+        roots:
+          type: array
+          items:
+            type: object
+            required: [path, label]
+            additionalProperties: false
+            properties:
+              path: { type: string, description: 服务器上的绝对路径 }
+              label: { type: string }
+    ExportCreate:
+      type: object
+      required: [path]
+      additionalProperties: false
+      properties:
+        path: { type: string, minLength: 1, maxLength: 4096, description: 服务器上的绝对路径；不存在或为空目录 }
+        export:
+          $ref: "#/components/schemas/ExportSpec"
+          description: 默认取目标上的设置
+    ExportStatus:
+      type: string
+      enum: [queued, running, done, failed, cancelled]
+    ExportRecord:
+      type: object
+      required: [export_id, dataset, target, build, run_id, export, path, status, job_id, exported, skipped, created_at, finished_at]
+      additionalProperties: false
+      properties:
+        export_id: { $ref: "#/components/schemas/Ulid" }
+        dataset: { $ref: "#/components/schemas/DatasetRef" }
+        target: { $ref: "#/components/schemas/TargetRef" }
+        build: { $ref: "#/components/schemas/BuildRef" }
+        run_id: { $ref: "#/components/schemas/Ulid" }
+        export: { $ref: "#/components/schemas/ExportSpec" }
+        path: { type: string }
+        status: { $ref: "#/components/schemas/ExportStatus" }
+        job_id:
+          description: export 任务；任务记录被移除后为 null
+          oneOf:
+            - { $ref: "#/components/schemas/Ulid" }
+            - { type: "null" }
+        exported: { type: integer, minimum: 0, description: 已写出的产物数 }
+        skipped: { type: integer, minimum: 0, description: 资源已被清除而跳过的产物数 }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        finished_at:
+          oneOf:
+            - { $ref: "#/components/schemas/Timestamp" }
+            - { type: "null" }
+    ExportPage:
+      type: object
+      required: [items, next_cursor]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ExportRecord" }
+        next_cursor: { type: [string, "null"] }
+    ExportResult:
+      type: object
+      required: [kind, exported, skipped, failed]
+      additionalProperties: false
+      properties:
+        kind: { type: string, const: export }
+        exported: { type: integer, minimum: 0 }
+        skipped: { type: integer, minimum: 0, description: 资源已被清除而跳过的产物数 }
+        failed: { type: integer, minimum: 0 }
+
     # ---------- 事件 ----------
     Event:
       oneOf:
@@ -4316,6 +6585,9 @@ components:
         - { $ref: "#/components/schemas/ReviewBatchesChangedEvent" }
         - { $ref: "#/components/schemas/EntitiesChangedEvent" }
         - { $ref: "#/components/schemas/ReferenceVocabulariesChangedEvent" }
+        - { $ref: "#/components/schemas/DatasetsChangedEvent" }
+        - { $ref: "#/components/schemas/BuildsChangedEvent" }
+        - { $ref: "#/components/schemas/ProfilesChangedEvent" }
       discriminator:
         propertyName: type
         mapping:
@@ -4331,6 +6603,9 @@ components:
           review_batches.changed: "#/components/schemas/ReviewBatchesChangedEvent"
           entities.changed: "#/components/schemas/EntitiesChangedEvent"
           reference_vocabularies.changed: "#/components/schemas/ReferenceVocabulariesChangedEvent"
+          datasets.changed: "#/components/schemas/DatasetsChangedEvent"
+          builds.changed: "#/components/schemas/BuildsChangedEvent"
+          profiles.changed: "#/components/schemas/ProfilesChangedEvent"
     JobUpdatedEvent:
       type: object
       required: [type, job]
@@ -4448,3 +6723,44 @@ components:
       description: 参考词库被导入、修改、删除，或模型扫描时登记 / 更新了标签表；客户端让参考词库与建议的缓存失效
       properties:
         type: { type: string, const: reference_vocabularies.changed }
+    DatasetsChangedEvent:
+      type: object
+      required: [type, dataset_ids]
+      additionalProperties: false
+      description: |
+        这些数据集本身、成员、目标、构建（新建、修改、删除）、修补或导出记录变化；引用了某个 profile 的数据集在该 profile 变化时也会收到。
+        运行的进度与产物另有 builds.changed。
+      properties:
+        type: { type: string, const: datasets.changed }
+        dataset_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Ulid" }
+    BuildsChangedEvent:
+      type: object
+      required: [type, dataset_id, build_ids]
+      additionalProperties: false
+      description: |
+        这些构建的运行状态与统计、产物或修补变化（编译任务的进度、补编译、修补的写入、rebase 与丢弃）。
+        编译任务中按批合并，同一任务至多每秒一条；patch_stale 问题变化时另有 issues.changed。
+      properties:
+        type: { type: string, const: builds.changed }
+        dataset_id: { $ref: "#/components/schemas/Ulid" }
+        build_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Ulid" }
+    ProfilesChangedEvent:
+      type: object
+      required: [type, profile_ids]
+      additionalProperties: false
+      description: 这些 profile 新建、改名、保存了新版本或被删除；客户端让 profile 列表与详情的缓存失效（编辑中的配置不被覆盖）
+      properties:
+        type: { type: string, const: profiles.changed }
+        profile_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Ulid" }
