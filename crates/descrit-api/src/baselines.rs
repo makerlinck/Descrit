@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{RawQuery, State};
 use descrit_app::{BaselineCommitRequest, ProposalRejection, nl_language};
 use descrit_domain::{
-    AssetId, BaselineContent, MAX_NL_CHARS, NlVerdict, ProposalId, ProposalStatus,
+    AssetId, BaselineContent, BatchVerdict, MAX_NL_CHARS, NlVerdict, ProposalId, ProposalStatus,
 };
 use descrit_query::{BaselineView, ProposalList, ProposalView, RevisionDetail, RevisionPage};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,8 @@ fn rejections(reject: Vec<RejectBody>) -> ApiResult<Vec<ProposalRejection>> {
 pub struct CommitResultBody {
     changed: bool,
     baseline: BaselineView,
+    /// 本次提交为抽检批次记录的结论（pass / fixed）
+    batch_verdict: Option<BatchVerdict>,
 }
 
 pub async fn commit(
@@ -135,6 +137,7 @@ pub async fn commit(
         Ok(Json(CommitResultBody {
             changed: result.changed,
             baseline: baseline_view(&s, &id)?,
+            batch_verdict: result.batch_verdict,
         }))
     })
     .await

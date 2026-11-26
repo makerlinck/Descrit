@@ -3,18 +3,19 @@
 use std::collections::{HashMap, HashSet};
 
 use descrit_domain::{
-    AssetId, AutofillSettings, BaselineDocument, EntryOp, NlVerdict, ProposalEntry, ProposalId,
-    ProposalKind, ProposalStatus, Rating, RatingScores, ReferenceSize, ReviewState, RevisionAction,
-    TermCategory, TermId, Timestamp, near_key, traits_from_column,
+    AssetId, AutofillSettings, BaselineDocument, EntryOp, EquivalenceGroupId, NlVerdict,
+    ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating, RatingScores,
+    ReferenceCategory, ReferenceSize, ReviewState, RevisionAction, TermCategory, TermId, Timestamp,
+    VocabularyId, near_key, traits_from_column,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaselineView, ProposalList, ProposalView, Queries, QueryError, QueryResult, RatingEntryView,
-    RevisionDetail, RevisionPage, RevisionSummary, SettingsView, TagEntryView, TermBrief,
-    TermMatch, TermPage, TermResolutionItem, TermView, cursor, data_err,
+    BaselineView, EntityRef, ProposalList, ProposalView, Queries, QueryError, QueryResult,
+    RatingEntryView, RevisionDetail, RevisionPage, RevisionSummary, SettingsView, TagEntryView,
+    TermBrief, TermMatch, TermPage, TermResolutionItem, TermView, cursor, data_err, references,
 };
 
 pub const TERM_PAGE_DEFAULT: u32 = 20;
@@ -44,8 +45,13 @@ fn category(s: &str) -> rusqlite::Result<TermCategory> {
     TermCategory::parse(s).ok_or_else(|| conversion(format!("term category {s}")))
 }
 
-/// `term_id, name, category, traits` 四列。
-fn brief_from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<TermBrief> {
+/// `TermBrief` 的列（词条表别名为 `t`）。
+pub(crate) const BRIEF: &str = "t.term_id, t.name, t.category, t.traits, t.deprecated";
+/// `BRIEF` 的列数。
+pub(crate) const BRIEF_LEN: usize = 5;
+
+/// `BRIEF` 的五列。
+pub(crate) fn brief_from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<TermBrief> {
     let cat: String = r.get(at + 2)?;
     let traits: String = r.get(at + 3)?;
     Ok(TermBrief {
@@ -53,22 +59,55 @@ fn brief_from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<TermBrief> {
         name: r.get(at + 1)?,
         category: category(&cat)?,
         traits: traits_from_column(&traits),
+        deprecated: r.get(at + 4)?,
     })
+}
+
+/// 三列 `entity_id, kind, name`（LEFT JOIN entities，没有实体时为 NULL）。
+fn entity_ref(r: &Row<'_>, at: usize) -> rusqlite::Result<Option<EntityRef>> {
+    let id: Option<String> = r.get(at)?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let kind: String = r.get(at + 1)?;
+    let bad = |what: String| {
+        rusqlite::Error::FromSqlConversionFailure(at, rusqlite::types::Type::Text, what.into())
+    };
+    Ok(Some(EntityRef {
+        entity_id: descrit_domain::EntityId::parse(&id).map_err(|e| bad(e.to_string()))?,
+        kind: descrit_domain::EntityKind::parse(&kind)
+            .ok_or_else(|| bad(format!("entity kind {kind}")))?,
+        name: r.get(at + 2)?,
+    }))
+}
+
+/// 可以为 NULL 的等价组 ID 列。
+fn group_id(r: &Row<'_>, at: usize) -> rusqlite::Result<Option<EquivalenceGroupId>> {
+    r.get::<_, Option<String>>(at)?
+        .map(|s| EquivalenceGroupId::parse(&s).map_err(conversion))
+        .transpose()
+}
+
+fn term_brief_by_id(conn: &Connection, id: Option<i64>) -> QueryResult<Option<TermBrief>> {
+    let Some(id) = id else { return Ok(None) };
+    Ok(conn
+        .prepare_cached(&format!("SELECT {BRIEF} FROM terms t WHERE t.term_id = ?1"))?
+        .query_row([id], |r| brief_from_row(r, 0))
+        .optional()?)
 }
 
 fn term_brief_by_name(conn: &Connection, name: &str) -> QueryResult<Option<TermBrief>> {
     Ok(conn
-        .prepare_cached("SELECT term_id, name, category, traits FROM terms WHERE name = ?1")?
+        .prepare_cached(&format!("SELECT {BRIEF} FROM terms t WHERE t.name = ?1"))?
         .query_row([name], |r| brief_from_row(r, 0))
         .optional()?)
 }
 
 fn term_brief_by_alias(conn: &Connection, alias: &str) -> QueryResult<Option<TermBrief>> {
     Ok(conn
-        .prepare_cached(
-            "SELECT t.term_id, t.name, t.category, t.traits FROM term_aliases a JOIN terms t ON t.term_id = a.term_id
-             WHERE a.alias = ?1",
-        )?
+        .prepare_cached(&format!(
+            "SELECT {BRIEF} FROM term_aliases a JOIN terms t ON t.term_id = a.term_id WHERE a.alias = ?1"
+        ))?
         .query_row([alias], |r| brief_from_row(r, 0))
         .optional()?)
 }
@@ -96,60 +135,183 @@ fn category_clause(categories: &[TermCategory], params: &mut Vec<Value>) -> Stri
     )
 }
 
+/// 自动补全与浏览共用的词条条件（`listTerms` 的 in_use、include_deprecated、category）。
+struct TermConditions<'a> {
+    in_use: bool,
+    include_deprecated: bool,
+    categories: &'a [TermCategory],
+}
+
+impl TermConditions<'_> {
+    /// `AND ...` 子句（词条表别名为 `t`）。
+    fn clause(&self, params: &mut Vec<Value>) -> String {
+        let mut sql = category_clause(self.categories, params);
+        if self.in_use {
+            // `+`：不让它驱动 terms_usage 的范围扫描（那样每个索引项都要回表检查近似键或别名）
+            sql.push_str(" AND +t.usage_count > 0");
+        }
+        if !self.include_deprecated {
+            sql.push_str(" AND t.deprecated = 0");
+        }
+        sql
+    }
+}
+
+/// 自动补全的匹配方式（同一词条通过词条名命中排在通过别名、再排在通过等价的参考词条命中之前）。
+const VIA_NAME: i64 = 0;
+const VIA_ALIAS: i64 = 1;
+const VIA_EQUIVALENT: i64 = 2;
+
+/// 补全的等价分支（`UNION ALL …`）：从已启用参考词库（`enabled` 个 vrid 参数）的参考成员出发，近似键的条件
+/// `cond`（列为 `m.near_key`）在成员行上判断——前缀为 `equivalence_members_vrid (vrid, near_key, …)` 覆盖索引上的
+/// 范围，包含只扫描这个索引——命中的才取参考词条与同组的资源库词条。行数以已启用参考词库的成员数为界，不随参考
+/// 词库的规模增长，也不为每个成员回表读参考词条（`--review` 的 1 万个成员时每次约 13 ms）。
+pub(crate) fn equivalent_branch(enabled: usize, cond: &str, filter: &str) -> String {
+    let marks = vec!["?"; enabled].join(", ");
+    format!(
+        " UNION ALL
+         SELECT {BRIEF}, t.usage_count, NULL, rt.name, rt.vrid, rt.source_category, {VIA_EQUIVALENT},
+                e.entity_id, e.kind, e.name, m.group_id
+           FROM equivalence_members m
+           CROSS JOIN reference_terms rt ON rt.reference_term_id = m.reference_term_id
+           CROSS JOIN equivalence_members l ON l.group_id = m.group_id AND l.term_id IS NOT NULL
+           CROSS JOIN terms t ON t.term_id = l.term_id
+           LEFT JOIN entities e ON e.entity_id = t.entity_id
+           WHERE m.vrid IN ({marks}) AND {cond}{filter}"
+    )
+}
+
 /// 自动补全的结果：同一词条只出现一次（取最先命中的那条），收集到 `limit` 项为止。
-struct Matches {
+struct Matches<'a> {
     limit: usize,
     seen: HashSet<i64>,
     out: Vec<TermMatch>,
+    conditions: TermConditions<'a>,
+    /// 已启用的参考词库（等价的参考词条只看它们，映射为 exclude 的不算）
+    enabled: Vec<&'a references::Vocabulary>,
 }
 
-impl Matches {
-    /// 一组匹配（词条名或别名命中），按 usage 降序、name 升序，同一词条通过名称命中排在通过别名命中之前。
-    fn collect(
-        &mut self,
-        conn: &Connection,
-        where_name: &str,
-        where_alias: &str,
-        key_params: &[Value],
-        categories: &[TermCategory],
-    ) -> QueryResult<()> {
+impl Matches<'_> {
+    /// 一组匹配（词条名、别名，或与之等价的参考词条名命中），按 usage 降序、name 升序。`cond` 是近似键上的
+    /// 条件，`{col}` 换成近似键的列；`key_params` 是它的参数。
+    fn collect(&mut self, conn: &Connection, cond: &str, key_params: &[Value]) -> QueryResult<()> {
         let mut params: Vec<Value> = key_params.to_vec();
-        let cat_name = category_clause(categories, &mut params);
+        let filter_name = self.conditions.clause(&mut params);
         params.extend(key_params.iter().cloned());
-        let cat_alias = category_clause(categories, &mut params);
-        let sql = format!(
-            "SELECT t.term_id, t.name, t.category, t.traits, t.usage_count, NULL AS alias
-               FROM terms t WHERE {where_name}{cat_name}
+        let filter_alias = self.conditions.clause(&mut params);
+        let on = |col: &str| cond.replace("{col}", col);
+        let mut sql = format!(
+            "SELECT {BRIEF}, t.usage_count, NULL, NULL, NULL, NULL, {VIA_NAME}, e.entity_id, e.kind, e.name,
+                    g.group_id
+               FROM terms t LEFT JOIN entities e ON e.entity_id = t.entity_id
+               LEFT JOIN equivalence_members g ON g.term_id = t.term_id
+               WHERE {}{filter_name}
              UNION ALL
-             SELECT t.term_id, t.name, t.category, t.traits, t.usage_count, a.alias
-               FROM term_aliases a JOIN terms t ON t.term_id = a.term_id WHERE {where_alias}{cat_alias}
-             ORDER BY 5 DESC, 2 ASC, (6 IS NOT NULL) ASC"
+             SELECT {BRIEF}, t.usage_count, a.alias, NULL, NULL, NULL, {VIA_ALIAS}, e.entity_id, e.kind, e.name,
+                    g.group_id
+               FROM term_aliases a JOIN terms t ON t.term_id = a.term_id
+               LEFT JOIN entities e ON e.entity_id = t.entity_id
+               LEFT JOIN equivalence_members g ON g.term_id = t.term_id WHERE {}{filter_alias}",
+            on("t.near_key"),
+            on("a.near_key"),
         );
+        if !self.enabled.is_empty() {
+            params.extend(self.enabled.iter().map(|v| Value::Integer(v.vrid)));
+            params.extend(key_params.iter().cloned());
+            let filter_equivalent = self.conditions.clause(&mut params);
+            sql.push_str(&equivalent_branch(
+                self.enabled.len(),
+                &on("m.near_key"),
+                &filter_equivalent,
+            ));
+        }
+        sql.push_str(" ORDER BY 6 DESC, 2 ASC, 11 ASC, 7 ASC, 8 ASC");
         let mut st = conn.prepare_cached(&sql)?;
         let mut rows = st.query(params_from_iter(params.iter()))?;
         while self.out.len() < self.limit {
             let Some(r) = rows.next()? else { break };
             let id: i64 = r.get(0)?;
-            if !self.seen.insert(id) {
+            if self.seen.contains(&id) {
                 continue;
             }
+            let equivalent: Option<String> = r.get(BRIEF_LEN + 2)?;
+            if equivalent.is_some() {
+                let vrid: i64 = r.get(BRIEF_LEN + 3)?;
+                let source: String = r.get(BRIEF_LEN + 4)?;
+                let excluded = self
+                    .enabled
+                    .iter()
+                    .find(|v| v.vrid == vrid)
+                    .is_none_or(|v| v.map.get(&source) == ReferenceCategory::Exclude);
+                if excluded {
+                    continue;
+                }
+            }
+            self.seen.insert(id);
             let brief = brief_from_row(r, 0)?;
             self.out.push(TermMatch {
                 term_id: brief.term_id,
                 name: brief.name,
                 category: brief.category,
                 traits: brief.traits,
-                usage: r.get::<_, i64>(4)? as u64,
-                matched_alias: r.get(5)?,
+                deprecated: brief.deprecated,
+                entity: entity_ref(r, BRIEF_LEN + 6)?,
+                usage: r.get::<_, i64>(BRIEF_LEN)? as u64,
+                matched_alias: r.get(BRIEF_LEN + 1)?,
+                matched_equivalent: equivalent,
+                equivalence_group_id: group_id(r, BRIEF_LEN + 9)?,
             });
         }
         Ok(())
     }
 }
 
+/// `listTerms` 的浏览排序。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TermSort {
+    /// 按名称升序
+    #[default]
+    Name,
+    /// 按 usage 降序、名称升序
+    Usage,
+}
+
+impl TermSort {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(Self::Name),
+            "usage" => Some(Self::Usage),
+            _ => None,
+        }
+    }
+}
+
+/// `GET /api/terms` 的参数（契约 `listTerms`）。
+#[derive(Clone, Debug, Default)]
+pub struct TermListQuery<'a> {
+    /// 自动补全的输入；None 时为浏览
+    pub q: Option<&'a str>,
+    /// 只返回 usage > 0 的词条
+    pub in_use: bool,
+    /// 只用于浏览：近似键包含此文本的词条名或别名
+    pub contains: Option<&'a str>,
+    /// 只用于浏览
+    pub sort: TermSort,
+    pub include_deprecated: bool,
+    pub categories: &'a [TermCategory],
+    pub limit: Option<u32>,
+    pub cursor: Option<&'a str>,
+}
+
+/// 浏览的游标：排序、排序键（名称；sort=usage 时另有 usage）与 term_id。
 #[derive(Serialize, Deserialize)]
-struct NameCursor {
-    name: String,
+struct TermCursor {
+    s: TermSort,
+    n: String,
+    #[serde(default)]
+    u: i64,
+    id: i64,
 }
 
 #[derive(Deserialize)]
@@ -194,19 +356,41 @@ fn proposal_row(r: &Row<'_>) -> QueryResult<ProposalRow> {
 /// 每条 IN 查询的名称数（SQLite 的参数上限远大于此）。
 const NAME_BATCH: usize = 500;
 
-/// tags 提议中各条目词条的分类，按名称批量查询（每批 `NAME_BATCH` 个）；不在词表中的名称不出现在结果中。
-fn tag_categories(
-    conn: &Connection,
-    rows: &[ProposalRow],
-) -> QueryResult<HashMap<String, TermCategory>> {
-    let names: Vec<&str> = rows
+/// tags 提议条目读取时的分类：资源库词条的分类（按名称批量查询，每批 `NAME_BATCH` 个），以及不是资源库
+/// 词条的名称在提供方（模型）参考词库中映射后的分类。
+struct TagCategories {
+    library: HashMap<String, TermCategory>,
+    /// model_id → 名称 → 映射后的分类
+    provider: HashMap<String, HashMap<String, TermCategory>>,
+}
+
+impl TagCategories {
+    /// (分类, 是否为资源库词条)；都没有时为 unknown。
+    fn get(&self, provider_version: &str, tag: &str) -> (TermCategory, bool) {
+        if let Some(c) = self.library.get(tag) {
+            return (*c, true);
+        }
+        let c = descrit_domain::provider_version_model(provider_version)
+            .and_then(|m| self.provider.get(m))
+            .and_then(|names| names.get(tag))
+            .copied()
+            .unwrap_or(TermCategory::Unknown);
+        (c, false)
+    }
+}
+
+fn tag_categories(conn: &Connection, rows: &[ProposalRow]) -> QueryResult<TagCategories> {
+    let tag_rows: Vec<&ProposalRow> = rows
         .iter()
         .filter(|r| r.kind == ProposalKind::Tags.as_str())
+        .collect();
+    let names: Vec<&str> = tag_rows
+        .iter()
         .flat_map(|r| r.entries.iter().filter_map(|e| e.tag.as_deref()))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut out = HashMap::with_capacity(names.len());
+    let mut library = HashMap::with_capacity(names.len());
     for batch in names.chunks(NAME_BATCH) {
         let mut st = conn.prepare(&format!(
             "SELECT name, category FROM terms WHERE name IN ({})",
@@ -215,16 +399,37 @@ fn tag_categories(
         let mut q = st.query(params_from_iter(batch.iter()))?;
         while let Some(r) = q.next()? {
             let cat: String = r.get(1)?;
-            out.insert(r.get(0)?, category(&cat)?);
+            library.insert(r.get(0)?, category(&cat)?);
         }
     }
-    Ok(out)
+    let mut by_model: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for r in &tag_rows {
+        let Some(model) = descrit_domain::provider_version_model(&r.provider_version) else {
+            continue;
+        };
+        let missing = by_model.entry(model).or_default();
+        for tag in r.entries.iter().filter_map(|e| e.tag.as_deref()) {
+            if !library.contains_key(tag) {
+                missing.insert(tag);
+            }
+        }
+    }
+    let mut provider = HashMap::new();
+    if by_model.values().any(|m| !m.is_empty()) {
+        let vocabularies = references::vocabularies(conn)?;
+        for (model, missing) in by_model {
+            let names: Vec<&str> = missing.into_iter().collect();
+            provider.insert(
+                model.to_string(),
+                references::provider_categories(conn, &vocabularies, model, &names)?,
+            );
+        }
+    }
+    Ok(TagCategories { library, provider })
 }
 
-fn proposal_view(
-    row: ProposalRow,
-    categories: &HashMap<String, TermCategory>,
-) -> QueryResult<ProposalView> {
+fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<ProposalView> {
     let ProposalRow {
         proposal_id,
         asset_id,
@@ -242,15 +447,13 @@ fn proposal_view(
             let mut views = Vec::with_capacity(entries.len());
             for e in entries {
                 let tag = e.tag.ok_or_else(|| data_err("tag entry without tag"))?;
-                let category = categories
-                    .get(&tag)
-                    .copied()
-                    .unwrap_or(TermCategory::Unknown);
+                let (category, in_library) = categories.get(&provider_version, &tag);
                 views.push(TagEntryView {
                     key: e.key,
                     op: e.op,
                     tag,
                     category,
+                    in_library,
                     confidence: e.confidence,
                     resolution: e.resolution,
                 });
@@ -323,16 +526,20 @@ fn parse_document(body: &str) -> QueryResult<BaselineDocument> {
 }
 
 impl Queries {
-    /// 自动补全（`q`）或按名称浏览（游标分页）。
-    pub fn terms(
-        &self,
-        q: Option<&str>,
-        categories: &[TermCategory],
-        limit: Option<u32>,
-        cursor_str: Option<&str>,
-    ) -> QueryResult<TermPage> {
-        if let Some(q) = q {
-            let limit = check_limit(limit, TERM_PAGE_DEFAULT, TERM_SUGGEST_MAX)? as usize;
+    /// 自动补全（`q`）或浏览（按 sort 排序、游标分页，可以用 contains 筛选）。两种方式默认都不返回已弃用的词条。
+    pub fn terms(&self, p: &TermListQuery<'_>) -> QueryResult<TermPage> {
+        let conditions = TermConditions {
+            in_use: p.in_use,
+            include_deprecated: p.include_deprecated,
+            categories: p.categories,
+        };
+        if let Some(q) = p.q {
+            if p.contains.is_some() {
+                return Err(QueryError::Invalid(
+                    "contains is only for browsing (not with q)".into(),
+                ));
+            }
+            let limit = check_limit(p.limit, TERM_PAGE_DEFAULT, TERM_SUGGEST_MAX)? as usize;
             let key = near_key(q.trim());
             if key.is_empty() {
                 return Ok(TermPage {
@@ -342,28 +549,24 @@ impl Queries {
             }
             let upper = format!("{key}\u{10FFFF}");
             return self.with(|conn| {
+                let vocabularies = references::vocabularies(conn)?;
                 let mut m = Matches {
                     limit,
                     seen: HashSet::new(),
                     out: Vec::new(),
+                    conditions,
+                    enabled: vocabularies.iter().filter(|v| v.enabled).collect(),
                 };
-                // 前缀组：走 near_key 索引的范围扫描（不用 LIKE：`_` 是 LIKE 的通配符）
+                // 前缀组：走近似键索引的范围扫描（不用 LIKE：`_` 是 LIKE 的通配符）
                 m.collect(
                     conn,
-                    "t.near_key >= ? AND t.near_key < ?",
-                    "a.near_key >= ? AND a.near_key < ?",
+                    "{col} >= ? AND {col} < ?",
                     &[Value::from(key.clone()), Value::from(upper.clone())],
-                    categories,
                 )?;
                 if m.out.len() < limit {
-                    // 包含组：不是前缀的包含匹配
-                    m.collect(
-                        conn,
-                        "instr(t.near_key, ?) > 1",
-                        "instr(a.near_key, ?) > 1",
-                        &[Value::from(key)],
-                        categories,
-                    )?;
+                    // 包含组：不是前缀的包含匹配。词条名沿 terms_usage (usage_count DESC, name, near_key) 走，
+                    // 近似键在索引中、不必回表；命中多时凑够 limit 即停
+                    m.collect(conn, "instr({col}, ?) > 1", &[Value::from(key)])?;
                 }
                 Ok(TermPage {
                     items: m.out,
@@ -371,17 +574,76 @@ impl Queries {
                 })
             });
         }
-        let limit = check_limit(limit, TERM_PAGE_DEFAULT, TERM_PAGE_MAX)?;
-        let after: Option<NameCursor> = cursor_str.map(cursor::decode).transpose()?;
+        let limit = check_limit(p.limit, TERM_PAGE_DEFAULT, TERM_PAGE_MAX)?;
+        let after: Option<TermCursor> = p.cursor.map(cursor::decode).transpose()?;
+        if after.as_ref().is_some_and(|c| c.s != p.sort) {
+            return Err(QueryError::Invalid("cursor does not match sort".into()));
+        }
+        let contains = p.contains.map(|c| near_key(c.trim()));
+        if contains.as_deref() == Some("") {
+            return Ok(TermPage {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         self.with(|conn| {
             let mut params = Vec::new();
-            let mut sql = "SELECT t.term_id, t.name, t.category, t.traits, t.usage_count FROM terms t WHERE 1".to_string();
-            if let Some(c) = after {
-                sql.push_str(" AND t.name > ?");
-                params.push(Value::from(c.name));
+            // contains 经别名命中（词条名不含它）时报告命中的别名（只对输出的行求值）
+            let alias = match &contains {
+                Some(key) => {
+                    params.extend([Value::from(key.clone()), Value::from(key.clone())]);
+                    "CASE WHEN instr(t.near_key, ?) > 0 THEN NULL ELSE
+                       (SELECT a.alias FROM term_aliases a WHERE a.term_id = t.term_id
+                          AND instr(a.near_key, ?) > 0 ORDER BY a.alias LIMIT 1) END"
+                }
+                None => "NULL",
+            };
+            let mut sql = format!(
+                "SELECT {BRIEF}, t.usage_count, {alias}, e.entity_id, e.kind, e.name, g.group_id
+                 FROM terms t LEFT JOIN entities e ON e.entity_id = t.entity_id
+                 LEFT JOIN equivalence_members g ON g.term_id = t.term_id WHERE 1"
+            );
+            if let Some(key) = &contains {
+                // 先在近似键的覆盖索引与别名表上找出命中的词条（非关联子查询，只执行一次），沿排序索引走时只查
+                // 是否在其中（`+` 让它不被当作驱动的条件）：不必为每个索引项回表读近似键（5 万词条、没有命中时
+                // 约 16 → 7 ms），命中多时也只是一次索引扫描
+                sql.push_str(
+                    " AND +t.term_id IN (SELECT term_id FROM terms WHERE instr(near_key, ?) > 0
+                       UNION ALL SELECT term_id FROM term_aliases WHERE instr(near_key, ?) > 0)",
+                );
+                params.extend([Value::from(key.clone()), Value::from(key.clone())]);
             }
-            sql.push_str(&category_clause(categories, &mut params));
-            sql.push_str(" ORDER BY t.name LIMIT ?");
+            sql.push_str(&conditions.clause(&mut params));
+            if let Some(c) = &after {
+                // 前一个条件给出索引范围，后一个精确定位到上一页最后一行之后
+                match p.sort {
+                    TermSort::Name => {
+                        sql.push_str(" AND t.name >= ? AND (t.name > ? OR t.term_id > ?)");
+                        params.extend([
+                            Value::from(c.n.clone()),
+                            Value::from(c.n.clone()),
+                            Value::Integer(c.id),
+                        ]);
+                    }
+                    TermSort::Usage => {
+                        sql.push_str(
+                            " AND t.usage_count <= ? AND (t.usage_count < ? OR t.name > ?
+                               OR (t.name = ? AND t.term_id > ?))",
+                        );
+                        params.extend([
+                            Value::Integer(c.u),
+                            Value::Integer(c.u),
+                            Value::from(c.n.clone()),
+                            Value::from(c.n.clone()),
+                            Value::Integer(c.id),
+                        ]);
+                    }
+                }
+            }
+            sql.push_str(match p.sort {
+                TermSort::Name => " ORDER BY t.name, t.term_id LIMIT ?",
+                TermSort::Usage => " ORDER BY t.usage_count DESC, t.name, t.term_id LIMIT ?",
+            });
             params.push(Value::Integer(i64::from(limit) + 1));
             let mut st = conn.prepare_cached(&sql)?;
             let mut items = st
@@ -392,15 +654,23 @@ impl Queries {
                         name: b.name,
                         category: b.category,
                         traits: b.traits,
-                        usage: r.get::<_, i64>(4)? as u64,
-                        matched_alias: None,
+                        deprecated: b.deprecated,
+                        entity: entity_ref(r, BRIEF_LEN + 2)?,
+                        usage: r.get::<_, i64>(BRIEF_LEN)? as u64,
+                        matched_alias: r.get(BRIEF_LEN + 1)?,
+                        matched_equivalent: None,
+                        equivalence_group_id: group_id(r, BRIEF_LEN + 5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let next_cursor = if items.len() > limit as usize {
                 items.truncate(limit as usize);
-                Some(cursor::encode(&NameCursor {
-                    name: items.last().expect("non-empty").name.clone(),
+                let last = items.last().expect("non-empty");
+                Some(cursor::encode(&TermCursor {
+                    s: p.sort,
+                    n: last.name.clone(),
+                    u: last.usage as i64,
+                    id: last.term_id.0,
                 }))
             } else {
                 None
@@ -409,18 +679,25 @@ impl Queries {
         })
     }
 
-    /// 词条详情：别名（按名称升序）、直接蕴含、usage。
+    /// 词条详情：别名（按名称升序）、直接蕴含与被蕴含、弃用与替代、镜像、实体、等价组、usage。
     pub fn term(&self, id: TermId) -> QueryResult<Option<TermView>> {
         self.with(|conn| {
             let row = conn
-                .prepare_cached(
-                    "SELECT term_id, name, category, traits, usage_count FROM terms WHERE term_id = ?1",
-                )?
+                .prepare_cached(&format!(
+                    "SELECT {BRIEF}, t.usage_count, t.replaced_by, t.mirror_of, e.entity_id, e.kind, e.name
+                     FROM terms t LEFT JOIN entities e ON e.entity_id = t.entity_id WHERE t.term_id = ?1"
+                ))?
                 .query_row([id.0], |r| {
-                    Ok((brief_from_row(r, 0)?, r.get::<_, i64>(4)? as u64))
+                    Ok((
+                        brief_from_row(r, 0)?,
+                        r.get::<_, i64>(BRIEF_LEN)? as u64,
+                        r.get::<_, Option<i64>>(BRIEF_LEN + 1)?,
+                        r.get::<_, Option<i64>>(BRIEF_LEN + 2)?,
+                        entity_ref(r, BRIEF_LEN + 3)?,
+                    ))
                 })
                 .optional()?;
-            let Some((brief, usage)) = row else {
+            let Some((brief, usage, replaced_by, mirror_of, entity)) = row else {
                 return Ok(None);
             };
             let aliases = conn
@@ -428,41 +705,68 @@ impl Queries {
                 .query_map([id.0], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             let implies = conn
-                .prepare_cached(
-                    "SELECT t.term_id, t.name, t.category, t.traits FROM term_implications i
-                     JOIN terms t ON t.term_id = i.implied_id WHERE i.term_id = ?1 ORDER BY t.name",
-                )?
+                .prepare_cached(&format!(
+                    "SELECT {BRIEF} FROM term_implications i
+                     JOIN terms t ON t.term_id = i.implied_id WHERE i.term_id = ?1 ORDER BY t.name"
+                ))?
                 .query_map([id.0], |r| brief_from_row(r, 0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let implied_by = conn
+                .prepare_cached(&format!(
+                    "SELECT {BRIEF} FROM term_implications i
+                     JOIN terms t ON t.term_id = i.term_id WHERE i.implied_id = ?1 ORDER BY t.name"
+                ))?
+                .query_map([id.0], |r| brief_from_row(r, 0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let equivalence = match references::group_of_term(conn, id)? {
+                Some(g) => references::equivalence_group(conn, g)?,
+                None => None,
+            };
             Ok(Some(TermView {
                 term_id: brief.term_id,
                 name: brief.name,
                 category: brief.category,
                 traits: brief.traits,
+                deprecated: brief.deprecated,
+                replaced_by: term_brief_by_id(conn, replaced_by)?,
                 aliases,
                 implies,
+                implied_by,
+                mirror_of: term_brief_by_id(conn, mirror_of)?,
+                entity,
+                equivalence,
                 usage,
             }))
         })
     }
 
-    /// 批量解析名称（调用方已校验并去掉首尾空白）：完全匹配、别名、近似重复。
+    /// 批量解析名称（调用方已校验并去掉首尾空白）：完全匹配、别名、已启用参考词库中等价的参考词条与同名的
+    /// 参考词条（名称解析的第 1–3 步与新词条分类的依据，§3.4.5）、近似重复。
     pub fn resolve_terms(&self, names: &[String]) -> QueryResult<Vec<TermResolutionItem>> {
         self.with(|conn| {
+            let vocabularies = references::vocabularies(conn)?;
             let mut out = Vec::with_capacity(names.len());
             for name in names {
                 let exact = term_brief_by_name(conn, name)?;
                 let alias_of = term_brief_by_alias(conn, name)?;
+                let refs = references::enabled_references(conn, &vocabularies, name)?;
+                let mut equivalent_of = None;
+                for r in &refs {
+                    if let Some(t) = references::library_equivalent(conn, r.reference_term_id)? {
+                        equivalent_of = Some(t);
+                        break;
+                    }
+                }
                 let key = near_key(name);
                 let mut near: Vec<TermBrief> = conn
-                    .prepare_cached(
-                        "SELECT t.term_id, t.name, t.category, t.traits FROM terms t
+                    .prepare_cached(&format!(
+                        "SELECT {BRIEF} FROM terms t
                            WHERE t.near_key = ?1 AND t.name <> ?2
                          UNION
-                         SELECT t.term_id, t.name, t.category, t.traits FROM term_aliases a
+                         SELECT {BRIEF} FROM term_aliases a
                            JOIN terms t ON t.term_id = a.term_id WHERE a.near_key = ?1 AND a.alias <> ?2
-                         ORDER BY 2",
-                    )?
+                         ORDER BY 2"
+                    ))?
                     .query_map(params![key, name], |r| brief_from_row(r, 0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let skip: HashSet<TermId> = exact
@@ -476,6 +780,8 @@ impl Queries {
                     name: name.clone(),
                     exact,
                     alias_of,
+                    equivalent_of,
+                    references: refs,
                     near,
                 });
             }
@@ -509,11 +815,11 @@ impl Queries {
             };
             let doc = parse_document(&body)?;
             let terms = conn
-                .prepare_cached(
-                    "SELECT t.term_id, t.name, t.category, t.traits FROM baselines b
+                .prepare_cached(&format!(
+                    "SELECT {BRIEF} FROM baselines b
                      JOIN baseline_terms bt ON bt.rid = b.rid
-                     JOIN terms t ON t.term_id = bt.term_id WHERE b.asset_id = ?1 ORDER BY bt.position",
-                )?
+                     JOIN terms t ON t.term_id = bt.term_id WHERE b.asset_id = ?1 ORDER BY bt.position"
+                ))?
                 .query_map([asset.as_str()], |r| brief_from_row(r, 0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Some(BaselineView {
@@ -527,6 +833,7 @@ impl Queries {
                 terms,
                 nl_language: None::<NlVerdict>,
                 updated_at: updated.as_deref().map(parse_ts).transpose()?,
+                review_batch: crate::batches::baseline_review_batch(conn, asset)?,
             }))
         })
     }
@@ -706,13 +1013,19 @@ impl Queries {
         })
     }
 
-    /// 已导入词表的模型标签表（sha256）。
-    pub fn imported_vocabularies(&self) -> QueryResult<HashSet<String>> {
+    /// 模型标签表登记成的参考词库：model_id → vocabulary_id（模型目录被移走后仍保留）。
+    pub fn model_vocabularies(&self) -> QueryResult<HashMap<String, VocabularyId>> {
         self.with(|conn| {
-            Ok(conn
-                .prepare_cached("SELECT tags_sha256 FROM vocabulary_imports")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<HashSet<String>>>()?)
+            let mut out = HashMap::new();
+            let mut st = conn.prepare_cached(
+                "SELECT model_id, vocabulary_id FROM reference_vocabularies WHERE origin_kind = 'model'",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(1)?;
+                out.insert(r.get(0)?, VocabularyId::parse(&id).map_err(data_err)?);
+            }
+            Ok(out)
         })
     }
 }

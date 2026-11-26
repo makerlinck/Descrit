@@ -837,7 +837,9 @@ async fn annotate_and_test_with_fake_models() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     let (_, models) = s.get("/api/models", "/api/models").await;
     assert_eq!(models["items"][0]["loaded"], true);
-    assert_eq!(models["items"][0]["vocabulary_imported"], false);
+    // 启动时模型标签表已登记为参考词库（不导入资源库词表）
+    let vocabulary = models["items"][0]["reference_vocabulary_id"].clone();
+    assert!(vocabulary.is_string(), "{models}");
 
     // 400 / 404
     let base = |runs: Value| json!({"selection": {"kind": "ids", "ids": [&ids[0]]}, "runs": runs});
@@ -882,7 +884,7 @@ async fn annotate_and_test_with_fake_models() {
     let job = s.wait_job(job["job_id"].as_str().unwrap()).await;
     assert_eq!(
         job["result"],
-        json!({"kind": "annotate", "auto_filled": 6, "proposed": 0, "unchanged": 0, "failed": 0, "new_terms": 0, "imported_terms": 7})
+        json!({"kind": "annotate", "auto_filled": 6, "proposed": 0, "unchanged": 0, "failed": 0, "new_terms": 4})
     );
     let (_, items) = s
         .get(
@@ -892,7 +894,7 @@ async fn annotate_and_test_with_fake_models() {
         .await;
     assert_eq!(items["items"][0]["asset_id"], json!(&ids[0]));
     let (_, models) = s.get("/api/models", "/api/models").await;
-    assert_eq!(models["items"][0]["vocabulary_imported"], true);
+    assert_eq!(models["items"][0]["reference_vocabulary_id"], vocabulary);
     // 事件按契约 Event 校验：任务期间与结束时的基准、提议、词表变化
     let seen = events
         .collect_until(|seen| seen.iter().any(|e| e["type"] == "collections.changed"))

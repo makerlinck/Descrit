@@ -4,21 +4,33 @@ mod annotate;
 mod asset;
 mod baseline;
 mod collection;
+mod download;
+mod entity;
+mod equivalence;
 mod id;
+mod issue;
 mod job;
 mod proposal;
+mod review_batch;
 mod term;
 mod time;
+mod vocabulary;
 
 pub use annotate::*;
 pub use asset::*;
 pub use baseline::*;
 pub use collection::*;
+pub use download::*;
+pub use entity::*;
+pub use equivalence::*;
 pub use id::*;
+pub use issue::*;
 pub use job::*;
 pub use proposal::*;
+pub use review_batch::*;
 pub use term::*;
 pub use time::*;
+pub use vocabulary::*;
 
 /// `Selection.ids` 的上限，也是 `Meta.limits.max_selection_ids`。
 pub const MAX_SELECTION_IDS: usize = 10_000;

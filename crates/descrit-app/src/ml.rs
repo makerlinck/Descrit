@@ -31,7 +31,7 @@ pub trait ImageDecoder: Send + Sync {
     fn decode(&self, src: &Path, media: MediaType) -> Result<RgbaImage, MediaError>;
 }
 
-/// 标签表中进入词表与提议的类别（CSV 类别 0 与 4）；rating 行（9）映射为四项分数，不在这里。
+/// 标签表中参与提议与参考词库的类别（CSV 类别 0 与 4）；rating 行（9）映射为四项分数，不在这里。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TagCategory {
     General,
@@ -55,13 +55,18 @@ pub struct TableTag {
     pub category: TagCategory,
     /// 在模型的 verbatim 名单中（WD14 的颜文字）
     pub verbatim: bool,
+    /// 标签表中的使用次数（`count` 列；没有或无法解析时为 None）
+    pub count: Option<u64>,
 }
 
-/// 模型的标签表：general 与 character 标签，保持文件中的顺序；清理后为空的行已去掉。
+/// 模型的标签表：general 与 character 标签，保持文件中的顺序；清理后为空的行已去掉（同名的行保留，
+/// 与模型输出一一对应）。扫描到模型时登记为参考词库（`App::register_model_references`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TagTable {
-    /// 标签表文件内容的 sha256（小写十六进制），用于识别同一份标签表是否已导入词表
+    /// 标签表文件内容的 sha256（小写十六进制），用于判断登记的参考词库是否需要更新
     pub sha256: String,
+    /// 模型的 verbatim 名单（manifest 的 `verbatim`，如 `wd14-kaomoji`）；`none` 时为 None
+    pub verbatim_list: Option<String>,
     pub tags: Vec<TableTag>,
 }
 
@@ -215,7 +220,7 @@ pub trait Models: Send + Sync {
     fn registry(&self) -> ModelRegistry;
     /// 重新扫描模型目录。已加载、且文件大小与修改时间都没有变化的模型保持加载，其余卸载。
     fn rescan(&self) -> ModelRegistry;
-    /// 读取模型当前的标签表（自动导入词表用，不需要运行库）。
+    /// 读取模型当前的标签表（登记为参考词库用，不需要运行库）。
     fn tag_table(&self, model_id: &str) -> Result<TagTable, ModelError>;
     /// 按需加载并缓存会话：同一模型只加载一次，跨任务复用。
     fn session(&self, model_id: &str) -> Result<LoadedSession, ModelError>;

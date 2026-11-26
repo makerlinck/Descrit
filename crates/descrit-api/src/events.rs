@@ -11,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use descrit_app::Event;
-use descrit_domain::{AssetId, JobId};
+use descrit_domain::{AssetId, BatchId, JobId};
 use descrit_query::JobView;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -45,6 +45,14 @@ enum WireEvent {
     TermsChanged,
     #[serde(rename = "settings.changed")]
     SettingsChanged,
+    #[serde(rename = "reference_vocabularies.changed")]
+    ReferenceVocabulariesChanged,
+    #[serde(rename = "issues.changed")]
+    IssuesChanged,
+    #[serde(rename = "entities.changed")]
+    EntitiesChanged,
+    #[serde(rename = "review_batches.changed")]
+    ReviewBatchesChanged { batch_ids: Vec<BatchId> },
 }
 
 pub async fn subscribe(
@@ -84,6 +92,10 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
         Event::ProposalsChanged(asset_ids) => WireEvent::ProposalsChanged { asset_ids },
         Event::TermsChanged => WireEvent::TermsChanged,
         Event::SettingsChanged => WireEvent::SettingsChanged,
+        Event::ReferenceVocabulariesChanged => WireEvent::ReferenceVocabulariesChanged,
+        Event::IssuesChanged => WireEvent::IssuesChanged,
+        Event::EntitiesChanged => WireEvent::EntitiesChanged,
+        Event::ReviewBatchesChanged(batch_ids) => WireEvent::ReviewBatchesChanged { batch_ids },
     }))
 }
 

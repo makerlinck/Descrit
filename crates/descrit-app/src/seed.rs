@@ -2,28 +2,30 @@
 //!
 //! 基准经 `BaselineCommitter` 写入（与提交用例同一条路径），所以投影、计数与 blob 与真实提交一致。
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use descrit_domain::{
     ACTOR_HUMAN, Asset, AssetId, AssetOrigin, AssetStatus, BaselineContent, BaselineItem,
     CommitKind, IMPORTER_LOCAL, ItemLabel, MediaType, PROVIDER_WD14, Proposal, ProposalEntry,
-    ProposalId, ProposalKind, ProposalStatus, Rating, ReferenceSize, Source, SourceId,
+    ProposalId, ProposalKind, ProposalStatus, Rating, ReferenceSize, ReviewState, Source, SourceId,
     TermCategory, TermId,
 };
 
 use crate::baseline::{BaselineCommitter, init_baseline};
+use crate::issues::IssueChanges;
+use crate::vocabulary::Resolver;
 use crate::{App, AppError, AppResult, Tx};
 
 /// 每个事务写入的行数。
 const BATCH: u64 = 10_000;
 /// 合成词条数与蕴含关系数。
-const SEED_TERMS: usize = 20_000;
+pub(crate) const SEED_TERMS: usize = 20_000;
 const SEED_IMPLICATIONS: usize = 2_000;
 /// 覆盖约一半资源的词条。
 #[cfg(test)]
 const SEED_COMMON_TERM: &str = "seed_t00000";
 
-fn seed_term_name(i: usize) -> String {
+pub(crate) fn seed_term_name(i: usize) -> String {
     format!("seed_t{i:05}")
 }
 
@@ -33,6 +35,17 @@ impl App {
     /// 平均 25 个词条（Zipf 分布，其中一个词条覆盖约 50% 的资源）、0–3 个条目、带分级，10% 的资源有一条待审的
     /// tags 提议。返回写入的资源数。
     pub fn dev_seed(&self, count: u64, baselines: bool) -> AppResult<u64> {
+        self.seed_assets(count, baselines, None)
+    }
+
+    /// [`App::dev_seed`] 的实现；`review` 为 `--review` 在写入资源时的附加部分（未知词条、verified 资源的待审
+    /// 提议，以及收集入批的候选，见 `seed_review`）。
+    pub(crate) fn seed_assets(
+        &self,
+        count: u64,
+        baselines: bool,
+        mut review: Option<&mut ReviewRows>,
+    ) -> AppResult<u64> {
         let now = self.ports.clock.now();
         let nonce = self.ports.ids.ulid().0;
         let mut rng = SplitMix64(nonce as u64 ^ (nonce >> 64) as u64);
@@ -46,6 +59,8 @@ impl App {
             let n = BATCH.min(count - written);
             let mut tx = self.ports.store.begin()?;
             let mut trashed = Vec::new();
+            let mut batch = Vec::with_capacity(n as usize);
+            let mut used = std::collections::BTreeSet::new();
             for i in written..written + n {
                 let r = rng.next();
                 let id = AssetId::parse(&format!("{:032x}{:032x}", nonce, u128::from(i)))
@@ -80,14 +95,34 @@ impl App {
                     original_path: None,
                     fetched_at: imported_at,
                 })?;
+                let mut state = None;
                 if baselines {
-                    self.seed_baseline(tx.as_mut(), &id, size, &terms, &mut rng)?;
+                    let (changed, s) = self.seed_baseline(
+                        tx.as_mut(),
+                        &id,
+                        size,
+                        &terms,
+                        &mut rng,
+                        review.as_deref_mut(),
+                    )?;
+                    used.extend(changed);
+                    state = s;
                 }
                 if r.is_multiple_of(20) {
-                    trashed.push(id);
+                    trashed.push(id.clone());
+                } else if let Some(rows) = review.as_deref_mut()
+                    && state == Some(ReviewState::Draft)
+                {
+                    rows.drafts.push(id.clone());
                 }
+                batch.push(id);
             }
             tx.set_asset_status(&trashed, AssetStatus::Active, AssetStatus::Trashed, now)?;
+            // 与真实路径相同：verified 且有待审提议的 active 资源开 pending_proposals 问题；usage 变化了的
+            // unknown 词条开 unknown_terms 问题（合成词条都有分类，这里只是判断一次）
+            if baselines {
+                self.sync_issues(tx.as_mut(), &IssueChanges::assets(batch).with_terms(used))?;
+            }
             tx.commit()?;
             written += n;
         }
@@ -134,6 +169,7 @@ impl App {
         Ok(names)
     }
 
+    /// 返回 usage 变化了的词条与写入后的审核状态（保持 empty 时为 None）。
     fn seed_baseline(
         &self,
         tx: &mut dyn Tx,
@@ -141,11 +177,12 @@ impl App {
         size: ReferenceSize,
         terms: &[String],
         rng: &mut SplitMix64,
-    ) -> AppResult<()> {
+        review: Option<&mut ReviewRows>,
+    ) -> AppResult<(Vec<TermId>, Option<ReviewState>)> {
         let r = rng.next();
         let state = r % 100;
         if state >= 70 {
-            return Ok(()); // 30% 保持 empty
+            return Ok((Vec::new(), None)); // 30% 保持 empty
         }
         let mut tags: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -162,6 +199,11 @@ impl App {
             if seen.insert(rank) {
                 tags.push(terms[rank].clone());
             }
+        }
+        // --review：未知词条（不在任何参考词库中）依次放进有基准的资源，每个名称被 1–5 个基准使用
+        let review_mode = review.is_some();
+        if let Some(name) = review.and_then(|rows| rows.unknown.pop_front()) {
+            tags.push(name);
         }
         let (hw, hh) = (f64::from(size.width) / 2.0, f64::from(size.height) / 2.0);
         let items = (0..(r >> 24) % 4)
@@ -190,11 +232,26 @@ impl App {
         let current = tx
             .baseline(asset)?
             .ok_or_else(|| AppError::Internal(format!("baseline of {asset}")))?;
-        let prepared = BaselineCommitter::prepare(tx, &current, kind, &content)?;
+        let resolver = Resolver::human(tx)?;
+        let prepared = BaselineCommitter::prepare(tx, &current, kind, &content, &resolver)?;
         let now = self.ports.clock.now();
-        let written = BaselineCommitter::write(tx, &current, &prepared, actor, Vec::new(), now)?;
-        // 10% 的资源有一条待审的 tags 提议
-        if (r >> 36).is_multiple_of(10) {
+        let written = BaselineCommitter::write(
+            tx,
+            &current,
+            &prepared,
+            actor,
+            Vec::new(),
+            now,
+            &resolver,
+            &Default::default(),
+        )?;
+        // 10% 的资源有一条待审的 tags 提议；--review 时 verified 的资源为 30%（产生约 9 000 个 pending_proposals 问题）
+        let proposal = if review_mode && kind == CommitKind::Verify {
+            (r >> 36) % 10 < 3
+        } else {
+            (r >> 36).is_multiple_of(10)
+        };
+        if proposal {
             let entries: Vec<ProposalEntry> = (0..3)
                 .map(|k| {
                     ProposalEntry::add(
@@ -221,15 +278,24 @@ impl App {
                 })?;
             }
         }
-        Ok(())
+        Ok((written.usage_changed, Some(prepared.transition.state)))
     }
 }
 
+/// `--review` 在写入资源时的附加部分（见 `seed_review`）。
+#[derive(Debug, Default)]
+pub(crate) struct ReviewRows {
+    /// 未知词条的用法（每个元素一次），依次放进有基准的资源
+    pub unknown: VecDeque<String>,
+    /// 写入的 active 草稿（批次的成员从中选）
+    pub drafts: Vec<AssetId>,
+}
+
 /// 确定性的伪随机数（只用于生成测试数据）。
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub u64);
 
 impl SplitMix64 {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

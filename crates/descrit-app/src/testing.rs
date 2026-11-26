@@ -8,20 +8,25 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use descrit_domain::{
-    Asset, AssetId, AssetOrigin, AssetStatus, Collection, CollectionId, CollectionKind,
-    ExecutionProvider, ItemResult, ItemStatus, Job, JobError, JobId, JobItem, JobStatus, MediaType,
-    ModelProblem, Proposal, ProposalId, ProposalKind, ProposalStatus, RatingScores, ReferenceSize,
-    ResourceClass, ReviewState, Source, TermCategory, TermId, TermTrait, Timestamp, UploadSession,
-    UploadSessionId, UploadState, item_error_retryable, near_key,
+    Asset, AssetId, AssetOrigin, AssetStatus, BatchId, BatchStatus, BatchVerdict, Collection,
+    CollectionId, CollectionKind, Deprecation, EntityId, EntityKind, EquivalenceGroupId,
+    ExecutionProvider, Issue, IssueId, IssueKind, IssueStatus, IssueSubject, ItemResult,
+    ItemStatus, Job, JobError, JobId, JobItem, JobStatus, MediaType, ModelProblem, Promotion,
+    Proposal, ProposalId, ProposalKind, ProposalStatus, RatingScores, ReferenceSize,
+    ReferenceTermId, ResourceClass, ReviewState, Source, TermCategory, TermId, TermTrait,
+    Timestamp, UploadSession, UploadSessionId, UploadState, VocabularyId, item_error_retryable,
+    near_key,
 };
 
 use crate::{
-    App, BaselineRecord, BaselineWrite, Cas, Clock, Event, EventSink, IdGen, ImageDecoder,
-    ImageInfo, ImportRoot, ItemState, JobWaker, LoadedSession, LocalFiles, ManifestSource,
-    MediaError, ModelError, ModelInfo, ModelRegistry, Models, OpenedFile, Ports, PreparedInput,
-    RevisionRecord, RgbaImage, RuntimeStatus, StagedBlob, Step, Store, StoreError, StoreResult,
-    TableTag, TagCategory, TagTable, TaggerOutput, TaggerSession, TermRecord, Thresholds,
-    Thumbnailer, Tx, UploadStaging,
+    App, BaselineRecord, BaselineState, BaselineWrite, BatchCounters, BatchMemberRecord, Cas,
+    Clock, EntityRecord, EntryCandidate, Event, EventSink, IdGen, ImageDecoder, ImageInfo,
+    ImportRoot, ItemState, JobWaker, LoadedSession, LocalFiles, ManifestSource, MediaError,
+    MemberRef, MemberSet, ModelError, ModelInfo, ModelRegistry, Models, OpenedFile, Ports,
+    PreparedInput, ReferenceTermInput, ReferenceTermRecord, ReferenceVocabularyRecord,
+    ReviewBatchRecord, RevisionRecord, RgbaImage, RuntimeStatus, StagedBlob, Step, Store,
+    StoreError, StoreResult, TableTag, TagCategory, TagTable, TaggerOutput, TaggerSession,
+    TermRecord, Thresholds, Thumbnailer, Tx, UploadStaging,
 };
 
 #[derive(Clone, Debug)]
@@ -42,6 +47,10 @@ pub struct MemBaseline {
     pub updated_at: Option<Timestamp>,
     pub term_ids: Vec<TermId>,
     pub item_terms: Vec<Vec<TermId>>,
+    /// open 的 pending_proposals 问题数（与 SQLite 的触发器一样增量维护，提交时与问题核对）
+    pub open_issues: u64,
+    /// 使它升为 sampled 的批次
+    pub review_batch: Option<BatchId>,
 }
 
 #[derive(Clone, Default)]
@@ -62,7 +71,22 @@ pub struct MemState {
     pub revisions: BTreeMap<(AssetId, u64), RevisionRecord>,
     pub proposals: BTreeMap<ProposalId, Proposal>,
     pub settings: BTreeMap<String, String>,
-    pub vocabulary_imports: BTreeMap<String, String>,
+    pub vocabularies: BTreeMap<VocabularyId, ReferenceVocabularyRecord>,
+    pub reference_terms: BTreeMap<ReferenceTermId, ReferenceTermRecord>,
+    /// 上一个分配的 reference_term_id（与 SQLite 的 AUTOINCREMENT 一样不复用）
+    pub last_reference_term: i64,
+    pub equivalence_groups: BTreeMap<EquivalenceGroupId, Timestamp>,
+    pub equivalence_members: BTreeMap<MemberRef, EquivalenceGroupId>,
+    pub entities: BTreeMap<EntityId, EntityRecord>,
+    pub intrinsics: BTreeSet<(EntityId, TermId)>,
+    pub issues: BTreeMap<IssueId, Issue>,
+    /// (类型, 状态) → 问题数（与 SQLite 的 issue_counts 一样增量维护，提交时与问题核对）
+    pub issue_counts: BTreeMap<(IssueKind, IssueStatus), i64>,
+    /// 抽检批次（`counts` 不存储：读取时按与 SQLite 触发器相同的定义计算）
+    pub batches: BTreeMap<BatchId, ReviewBatchRecord>,
+    pub batch_members: BTreeMap<(BatchId, AssetId), BatchMemberRecord>,
+    /// 注入的存储错误：写入名称为它的参考词库时失败（测试模型标签表的登记互不影响）
+    pub fail_vocabulary: Option<String>,
     // 文件（直接修改）
     pub cas: BTreeMap<AssetId, Vec<u8>>,
     pub cas_tmp: BTreeMap<PathBuf, Vec<u8>>,
@@ -92,10 +116,119 @@ impl Store for MemStore {
     }
 }
 
+impl MemTx {
+    /// 参考词库的名称唯一、每个模型至多一个（与 SQLite 的 UNIQUE 一致）。
+    fn check_vocabulary_unique(&self, v: &ReferenceVocabularyRecord) -> StoreResult<()> {
+        for other in self.s.vocabularies.values().filter(|o| o.id != v.id) {
+            if other.name == v.name {
+                return Err(StoreError(format!(
+                    "UNIQUE reference_vocabularies.name {}",
+                    v.name
+                )));
+            }
+            if v.origin.model_id().is_some() && other.origin.model_id() == v.origin.model_id() {
+                return Err(StoreError(format!(
+                    "UNIQUE reference_vocabularies.model_id {:?}",
+                    v.origin.model_id()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MemTx {
+    /// 同一 kind 中名称唯一（与 SQLite 的 UNIQUE (kind, name) 一致）。
+    fn check_entity_name(&self, entity: &EntityRecord) -> StoreResult<()> {
+        if self
+            .s
+            .entities
+            .values()
+            .any(|e| e.id != entity.id && e.kind == entity.kind && e.name == entity.name)
+        {
+            return Err(StoreError(format!(
+                "UNIQUE entities (kind, name) {} {}",
+                entity.kind.as_str(),
+                entity.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// 与 SQLite 的 CHECK 与部分唯一索引 issues_current 一致。
+    fn check_issue(&self, issue: &Issue) -> StoreResult<()> {
+        issue.check().map_err(StoreError)?;
+        if issue.current
+            && self.s.issues.values().any(|i| {
+                i.id != issue.id && i.current && i.kind == issue.kind && i.subject == issue.subject
+            })
+        {
+            return Err(StoreError(format!(
+                "UNIQUE issues_current ({}, {})",
+                issue.kind.as_str(),
+                issue.subject
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl MemState {
+    /// 问题计数的增量（同 SQLite 的触发器）：issue_counts，以及 open 的 pending_proposals 问题对应资源的
+    /// open_issues（资源没有基准行时不变，与 `UPDATE baselines ... WHERE asset_id = subject` 相同）。
+    fn count_issue(&mut self, issue: &Issue, delta: i64) {
+        *self
+            .issue_counts
+            .entry((issue.kind, issue.status))
+            .or_default() += delta;
+        if issue.kind == IssueKind::PendingProposals
+            && issue.status == IssueStatus::Open
+            && let IssueSubject::Asset(a) = &issue.subject
+            && let Some(b) = self.baselines.get_mut(a)
+        {
+            b.open_issues = b
+                .open_issues
+                .checked_add_signed(delta)
+                .expect("open_issues >= 0");
+        }
+    }
+
+    /// 增量维护的计数与问题本身一致（每次提交时检查，对应 SQLite 的启动检查与 assert_counts_consistent）。
+    fn check_issue_counters(&self) {
+        let mut counts: BTreeMap<(IssueKind, IssueStatus), i64> = BTreeMap::new();
+        let mut open: BTreeMap<&AssetId, u64> = BTreeMap::new();
+        for i in self.issues.values() {
+            *counts.entry((i.kind, i.status)).or_default() += 1;
+            if i.kind == IssueKind::PendingProposals
+                && i.status == IssueStatus::Open
+                && let IssueSubject::Asset(a) = &i.subject
+            {
+                *open.entry(a).or_default() += 1;
+            }
+        }
+        let stored: BTreeMap<_, _> = self
+            .issue_counts
+            .iter()
+            .filter(|(_, n)| **n != 0)
+            .map(|(k, n)| (*k, *n))
+            .collect();
+        assert_eq!(stored, counts, "issue_counts");
+        for (asset, b) in &self.baselines {
+            assert_eq!(
+                b.open_issues,
+                open.get(asset).copied().unwrap_or(0),
+                "open_issues of {asset}"
+            );
+        }
+    }
+}
+
 impl Tx for MemTx {
     fn commit(self: Box<Self>) -> StoreResult<()> {
         let mut g = self.shared.lock().unwrap();
         let s = self.s;
+        s.check_issue_counters();
+        s.check_batches();
         g.assets = s.assets;
         g.sources = s.sources;
         g.collections = s.collections;
@@ -111,7 +244,17 @@ impl Tx for MemTx {
         g.revisions = s.revisions;
         g.proposals = s.proposals;
         g.settings = s.settings;
-        g.vocabulary_imports = s.vocabulary_imports;
+        g.vocabularies = s.vocabularies;
+        g.reference_terms = s.reference_terms;
+        g.last_reference_term = s.last_reference_term;
+        g.equivalence_groups = s.equivalence_groups;
+        g.equivalence_members = s.equivalence_members;
+        g.entities = s.entities;
+        g.intrinsics = s.intrinsics;
+        g.issues = s.issues;
+        g.issue_counts = s.issue_counts;
+        g.batches = s.batches;
+        g.batch_members = s.batch_members;
         Ok(())
     }
 
@@ -173,6 +316,12 @@ impl Tx for MemTx {
     }
 
     fn delete_asset(&mut self, id: &AssetId) -> StoreResult<()> {
+        // 与 SQLite 的 assets_batch_members_delete 触发器一致：成员行保留并脱离资源
+        for m in self.s.batch_members.values_mut() {
+            if &m.asset == id {
+                m.detached = true;
+            }
+        }
         self.s.assets.remove(id);
         self.s.sources.retain(|s| &s.asset_id != id);
         self.s.members.retain(|(_, a)| a != id);
@@ -508,6 +657,10 @@ impl Tx for MemTx {
                 name: name.to_string(),
                 category,
                 traits,
+                deprecated: false,
+                replaced_by: None,
+                mirror_of: None,
+                entity: None,
             },
         );
         Ok(id)
@@ -563,33 +716,606 @@ impl Tx for MemTx {
         Ok(())
     }
 
-    fn implied_closure(&mut self, starts: &[TermId]) -> StoreResult<HashSet<TermId>> {
-        let mut seen: HashSet<TermId> = starts.iter().copied().collect();
-        let mut stack: Vec<TermId> = starts.to_vec();
-        while let Some(t) = stack.pop() {
-            for (_, implied) in self.s.implications.iter().filter(|(from, _)| *from == t) {
-                if seen.insert(*implied) {
-                    stack.push(*implied);
+    fn implied_terms(&mut self, term: TermId) -> StoreResult<Vec<TermId>> {
+        Ok(self
+            .s
+            .implications
+            .iter()
+            .filter(|(from, _)| *from == term)
+            .map(|(_, to)| *to)
+            .collect())
+    }
+
+    fn set_term_deprecation(&mut self, id: TermId, deprecation: Deprecation) -> StoreResult<()> {
+        // 与 SQLite 的外键与 CHECK 相同
+        if let Some(r) = deprecation.replaced_by {
+            if !self.s.terms.contains_key(&r) {
+                return Err(StoreError(format!("FOREIGN KEY: term {r} does not exist")));
+            }
+            if r == id || !deprecation.deprecated {
+                return Err(StoreError(format!(
+                    "CHECK constraint failed: replaced_by of term {id}"
+                )));
+            }
+        }
+        if let Some(t) = self.s.terms.get_mut(&id) {
+            t.deprecated = deprecation.deprecated;
+            t.replaced_by = deprecation.replaced_by;
+        }
+        Ok(())
+    }
+
+    fn terms_replaced_by(&mut self, id: TermId) -> StoreResult<Vec<TermId>> {
+        Ok(self
+            .s
+            .terms
+            .values()
+            .filter(|t| t.replaced_by == Some(id))
+            .map(|t| t.id)
+            .collect())
+    }
+
+    fn set_term_mirror(&mut self, id: TermId, mirror_of: Option<TermId>) -> StoreResult<()> {
+        // 与 SQLite 的外键、CHECK 与部分唯一索引 terms_mirror 相同
+        if let Some(m) = mirror_of {
+            if !self.s.terms.contains_key(&m) {
+                return Err(StoreError(format!("FOREIGN KEY: term {m} does not exist")));
+            }
+            if m == id {
+                return Err(StoreError(format!(
+                    "CHECK constraint failed: mirror_of of term {id}"
+                )));
+            }
+            if self
+                .s
+                .terms
+                .values()
+                .any(|t| t.id != id && t.mirror_of == Some(m))
+            {
+                return Err(StoreError(format!("UNIQUE terms.mirror_of {m}")));
+            }
+        }
+        if let Some(t) = self.s.terms.get_mut(&id) {
+            t.mirror_of = mirror_of;
+        }
+        Ok(())
+    }
+
+    fn unknown_terms(&mut self) -> StoreResult<Vec<TermRecord>> {
+        Ok(self
+            .s
+            .terms
+            .values()
+            .filter(|t| t.category == TermCategory::Unknown)
+            .cloned()
+            .collect())
+    }
+
+    fn term_usage(&mut self, id: TermId) -> StoreResult<u64> {
+        Ok(self
+            .s
+            .baselines
+            .values()
+            .filter(|b| b.term_ids.contains(&id))
+            .count() as u64)
+    }
+
+    fn reference_vocabularies(&mut self) -> StoreResult<Vec<ReferenceVocabularyRecord>> {
+        let mut v: Vec<_> = self.s.vocabularies.values().cloned().collect();
+        v.sort_by_key(|x| (x.priority, x.id));
+        Ok(v)
+    }
+
+    fn reference_vocabulary(
+        &mut self,
+        id: VocabularyId,
+    ) -> StoreResult<Option<ReferenceVocabularyRecord>> {
+        Ok(self.s.vocabularies.get(&id).cloned())
+    }
+
+    fn insert_reference_vocabulary(&mut self, v: &ReferenceVocabularyRecord) -> StoreResult<()> {
+        if self.s.fail_vocabulary.as_deref() == Some(v.name.as_str()) {
+            return Err(StoreError(format!("injected failure for {}", v.name)));
+        }
+        // 与 SQLite 相同：ID 与名称唯一，每个模型至多一个
+        if self.s.vocabularies.contains_key(&v.id) {
+            return Err(StoreError(format!("UNIQUE vocabulary_id {}", v.id)));
+        }
+        self.check_vocabulary_unique(v)?;
+        self.s.vocabularies.insert(v.id, v.clone());
+        Ok(())
+    }
+
+    fn update_reference_vocabulary(&mut self, v: &ReferenceVocabularyRecord) -> StoreResult<()> {
+        if self.s.fail_vocabulary.as_deref() == Some(v.name.as_str()) {
+            return Err(StoreError(format!("injected failure for {}", v.name)));
+        }
+        let Some(old) = self.s.vocabularies.get(&v.id) else {
+            return Err(StoreError(format!(
+                "reference vocabulary {} does not exist",
+                v.id
+            )));
+        };
+        // 来源不可修改（SQLite 的 UPDATE 不写这些列）
+        let merged = ReferenceVocabularyRecord {
+            origin: old.origin.clone(),
+            created_at: old.created_at,
+            ..v.clone()
+        };
+        self.check_vocabulary_unique(&merged)?;
+        self.s.vocabularies.insert(v.id, merged);
+        Ok(())
+    }
+
+    fn delete_reference_vocabulary(&mut self, id: VocabularyId) -> StoreResult<()> {
+        if !self.s.vocabularies.contains_key(&id) {
+            return Err(StoreError(format!(
+                "reference vocabulary {id} does not exist"
+            )));
+        }
+        let ids: Vec<ReferenceTermId> = self
+            .s
+            .reference_terms
+            .values()
+            .filter(|t| t.vocabulary == id)
+            .map(|t| t.id)
+            .collect();
+        self.delete_reference_terms(&ids)?;
+        self.s.vocabularies.remove(&id);
+        Ok(())
+    }
+
+    fn insert_reference_terms(
+        &mut self,
+        vocabulary: VocabularyId,
+        terms: &[ReferenceTermInput],
+    ) -> StoreResult<()> {
+        if !self.s.vocabularies.contains_key(&vocabulary) {
+            return Err(StoreError(format!(
+                "reference vocabulary {vocabulary} does not exist"
+            )));
+        }
+        // 与 SQLite 相同：次数按 64 位有符号整数存储，超出时不写入任何行
+        if let Some(c) = terms
+            .iter()
+            .filter_map(|t| t.count)
+            .find(|c| i64::try_from(*c).is_err())
+        {
+            return Err(StoreError(format!(
+                "reference term count {c} is out of range"
+            )));
+        }
+        let mut names: HashSet<String> = self
+            .s
+            .reference_terms
+            .values()
+            .filter(|t| t.vocabulary == vocabulary)
+            .map(|t| t.name.clone())
+            .collect();
+        for t in terms {
+            if !names.insert(t.name.clone()) {
+                return Err(StoreError(format!(
+                    "UNIQUE reference_terms.vrid, reference_terms.name: {}",
+                    t.name
+                )));
+            }
+            self.s.last_reference_term += 1;
+            let id = ReferenceTermId(self.s.last_reference_term);
+            self.s.reference_terms.insert(
+                id,
+                ReferenceTermRecord {
+                    id,
+                    vocabulary,
+                    name: t.name.clone(),
+                    source_category: t.source_category.clone(),
+                    count: t.count,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn reference_terms_of(
+        &mut self,
+        vocabulary: VocabularyId,
+    ) -> StoreResult<Vec<ReferenceTermRecord>> {
+        Ok(self
+            .s
+            .reference_terms
+            .values()
+            .filter(|t| t.vocabulary == vocabulary)
+            .cloned()
+            .collect())
+    }
+
+    fn reference_term(&mut self, id: ReferenceTermId) -> StoreResult<Option<ReferenceTermRecord>> {
+        Ok(self.s.reference_terms.get(&id).cloned())
+    }
+
+    fn update_reference_term(
+        &mut self,
+        id: ReferenceTermId,
+        source_category: &str,
+        count: Option<u64>,
+    ) -> StoreResult<()> {
+        if let Some(c) = count.filter(|c| i64::try_from(*c).is_err()) {
+            return Err(StoreError(format!(
+                "reference term count {c} is out of range"
+            )));
+        }
+        if let Some(t) = self.s.reference_terms.get_mut(&id) {
+            t.source_category = source_category.to_string();
+            t.count = count;
+        }
+        Ok(())
+    }
+
+    fn delete_reference_terms(&mut self, ids: &[ReferenceTermId]) -> StoreResult<()> {
+        // 外键：被等价成员引用的参考词条不能删除
+        if let Some(id) = ids.iter().find(|id| {
+            self.s
+                .equivalence_members
+                .contains_key(&MemberRef::Reference(**id))
+        }) {
+            return Err(StoreError(format!(
+                "FOREIGN KEY constraint failed: reference term {id} is an equivalence member"
+            )));
+        }
+        for id in ids {
+            self.s.reference_terms.remove(id);
+        }
+        Ok(())
+    }
+
+    fn reference_terms_named(
+        &mut self,
+        name: &str,
+        vocabularies: &[VocabularyId],
+    ) -> StoreResult<Vec<ReferenceTermRecord>> {
+        Ok(self
+            .s
+            .reference_terms
+            .values()
+            .filter(|t| t.name == name && vocabularies.contains(&t.vocabulary))
+            .cloned()
+            .collect())
+    }
+
+    fn unknown_term_references(
+        &mut self,
+        vocabularies: &[VocabularyId],
+    ) -> StoreResult<Vec<(TermId, ReferenceTermRecord)>> {
+        let mut out = Vec::new();
+        for t in self.s.terms.values() {
+            if t.category != TermCategory::Unknown {
+                continue;
+            }
+            for r in self.s.reference_terms.values() {
+                if r.name == t.name && vocabularies.contains(&r.vocabulary) {
+                    out.push((t.id, r.clone()));
                 }
             }
         }
-        Ok(seen)
+        Ok(out)
     }
 
-    fn vocabulary_imported(&mut self, tags_sha256: &str) -> StoreResult<bool> {
-        Ok(self.s.vocabulary_imports.contains_key(tags_sha256))
-    }
-
-    fn record_vocabulary_import(
+    fn equivalence_group_of(
         &mut self,
-        tags_sha256: &str,
-        model_id: &str,
-        _at: Timestamp,
+        member: MemberRef,
+    ) -> StoreResult<Option<EquivalenceGroupId>> {
+        Ok(self.s.equivalence_members.get(&member).copied())
+    }
+
+    fn equivalence_members(&mut self, group: EquivalenceGroupId) -> StoreResult<Vec<MemberRef>> {
+        Ok(self
+            .s
+            .equivalence_members
+            .iter()
+            .filter(|(_, g)| **g == group)
+            .map(|(m, _)| *m)
+            .collect())
+    }
+
+    fn insert_equivalence_group(
+        &mut self,
+        group: EquivalenceGroupId,
+        at: Timestamp,
     ) -> StoreResult<()> {
-        self.s
-            .vocabulary_imports
-            .insert(tags_sha256.to_string(), model_id.to_string());
+        if self.s.equivalence_groups.insert(group, at).is_some() {
+            return Err(StoreError(format!(
+                "UNIQUE equivalence_groups.group_id {group}"
+            )));
+        }
         Ok(())
+    }
+
+    fn insert_equivalence_member(
+        &mut self,
+        group: EquivalenceGroupId,
+        member: MemberRef,
+    ) -> StoreResult<()> {
+        if !self.s.equivalence_groups.contains_key(&group) {
+            return Err(StoreError(format!(
+                "FOREIGN KEY: group {group} does not exist"
+            )));
+        }
+        if self.s.equivalence_members.contains_key(&member) {
+            return Err(StoreError(format!(
+                "UNIQUE: {member:?} is already in a group"
+            )));
+        }
+        match member {
+            MemberRef::Library(t) if !self.s.terms.contains_key(&t) => {
+                return Err(StoreError(format!("FOREIGN KEY: term {t} does not exist")));
+            }
+            MemberRef::Library(_) => {}
+            MemberRef::Reference(r) => {
+                let Some(vocabulary) = self.s.reference_terms.get(&r).map(|x| x.vocabulary) else {
+                    return Err(StoreError(format!(
+                        "equivalence member {member:?} does not exist"
+                    )));
+                };
+                // 部分唯一索引 (group_id, vrid)：每个参考词库在一组中至多一个成员
+                let taken = self.s.equivalence_members.iter().any(|(m, g)| {
+                    *g == group
+                        && matches!(m, MemberRef::Reference(x)
+                            if self.s.reference_terms[x].vocabulary == vocabulary)
+                });
+                if taken {
+                    return Err(StoreError(format!(
+                        "UNIQUE equivalence_members.group_id, equivalence_members.vrid: {vocabulary}"
+                    )));
+                }
+            }
+        }
+        self.s.equivalence_members.insert(member, group);
+        Ok(())
+    }
+
+    fn delete_equivalence_member(&mut self, member: MemberRef) -> StoreResult<bool> {
+        Ok(self.s.equivalence_members.remove(&member).is_some())
+    }
+
+    fn touch_equivalence_group(
+        &mut self,
+        group: EquivalenceGroupId,
+        at: Timestamp,
+    ) -> StoreResult<()> {
+        if let Some(t) = self.s.equivalence_groups.get_mut(&group) {
+            *t = at;
+        }
+        Ok(())
+    }
+
+    fn delete_equivalence_group(&mut self, group: EquivalenceGroupId) -> StoreResult<()> {
+        if self.s.equivalence_members.values().any(|g| *g == group) {
+            return Err(StoreError(format!(
+                "FOREIGN KEY constraint failed: group {group} still has members"
+            )));
+        }
+        self.s.equivalence_groups.remove(&group);
+        Ok(())
+    }
+
+    fn library_equivalents(&mut self, reference: ReferenceTermId) -> StoreResult<Vec<TermRecord>> {
+        let Some(group) = self
+            .s
+            .equivalence_members
+            .get(&MemberRef::Reference(reference))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<TermRecord> = self
+            .s
+            .equivalence_members
+            .iter()
+            .filter_map(|(m, g)| match m {
+                MemberRef::Library(t) if g == group => self.s.terms.get(t).cloned(),
+                _ => None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    fn equivalence_members_in(
+        &mut self,
+        vocabulary: VocabularyId,
+    ) -> StoreResult<Vec<ReferenceTermId>> {
+        Ok(self
+            .s
+            .equivalence_members
+            .keys()
+            .filter_map(|m| match m {
+                MemberRef::Reference(r)
+                    if self.s.reference_terms.get(r).map(|x| x.vocabulary) == Some(vocabulary) =>
+                {
+                    Some(*r)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn entity(&mut self, id: EntityId) -> StoreResult<Option<EntityRecord>> {
+        Ok(self.s.entities.get(&id).cloned())
+    }
+
+    fn entity_named(&mut self, kind: EntityKind, name: &str) -> StoreResult<Option<EntityRecord>> {
+        Ok(self
+            .s
+            .entities
+            .values()
+            .find(|e| e.kind == kind && e.name == name)
+            .cloned())
+    }
+
+    fn insert_entity(&mut self, entity: &EntityRecord) -> StoreResult<()> {
+        if self.s.entities.contains_key(&entity.id) {
+            return Err(StoreError(format!(
+                "UNIQUE entities.entity_id {}",
+                entity.id
+            )));
+        }
+        self.check_entity_name(entity)?;
+        self.s.entities.insert(entity.id, entity.clone());
+        Ok(())
+    }
+
+    fn update_entity(&mut self, entity: &EntityRecord) -> StoreResult<()> {
+        self.check_entity_name(entity)?;
+        if let Some(e) = self.s.entities.get_mut(&entity.id) {
+            e.name = entity.name.clone();
+            e.note = entity.note.clone();
+            e.updated_at = entity.updated_at;
+        }
+        Ok(())
+    }
+
+    fn delete_entity(&mut self, id: EntityId) -> StoreResult<()> {
+        // 与 SQLite 的外键相同：仍被身份词条或固有属性引用时失败
+        if self.s.terms.values().any(|t| t.entity == Some(id))
+            || self.s.intrinsics.iter().any(|(e, _)| *e == id)
+        {
+            return Err(StoreError(format!(
+                "FOREIGN KEY constraint failed: entity {id} is still referenced"
+            )));
+        }
+        self.s.entities.remove(&id);
+        Ok(())
+    }
+
+    fn entity_terms(&mut self, id: EntityId) -> StoreResult<Vec<TermId>> {
+        Ok(self
+            .s
+            .terms
+            .values()
+            .filter(|t| t.entity == Some(id))
+            .map(|t| t.id)
+            .collect())
+    }
+
+    fn set_term_entity(&mut self, term: TermId, entity: Option<EntityId>) -> StoreResult<()> {
+        if let Some(e) = entity
+            && !self.s.entities.contains_key(&e)
+        {
+            return Err(StoreError(format!(
+                "FOREIGN KEY: entity {e} does not exist"
+            )));
+        }
+        if let Some(t) = self.s.terms.get_mut(&term) {
+            t.entity = entity;
+        }
+        Ok(())
+    }
+
+    fn entity_intrinsics(&mut self, id: EntityId) -> StoreResult<Vec<TermId>> {
+        Ok(self
+            .s
+            .intrinsics
+            .iter()
+            .filter(|(e, _)| *e == id)
+            .map(|(_, t)| *t)
+            .collect())
+    }
+
+    fn set_entity_intrinsics(&mut self, id: EntityId, terms: &[TermId]) -> StoreResult<()> {
+        // 与 SQLite 的外键与主键相同
+        if !terms.is_empty() && !self.s.entities.contains_key(&id) {
+            return Err(StoreError(format!(
+                "FOREIGN KEY: entity {id} does not exist"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for t in terms {
+            if !self.s.terms.contains_key(t) {
+                return Err(StoreError(format!("FOREIGN KEY: term {t} does not exist")));
+            }
+            if !seen.insert(*t) {
+                return Err(StoreError(format!("UNIQUE entity_intrinsics ({id}, {t})")));
+            }
+        }
+        self.s.intrinsics.retain(|(e, _)| *e != id);
+        self.s.intrinsics.extend(terms.iter().map(|t| (id, *t)));
+        Ok(())
+    }
+
+    fn issue(&mut self, id: IssueId) -> StoreResult<Option<Issue>> {
+        Ok(self.s.issues.get(&id).cloned())
+    }
+
+    fn current_issue(
+        &mut self,
+        kind: IssueKind,
+        subject: &IssueSubject,
+    ) -> StoreResult<Option<Issue>> {
+        Ok(self
+            .s
+            .issues
+            .values()
+            .find(|i| i.current && i.kind == kind && &i.subject == subject)
+            .cloned())
+    }
+
+    fn insert_issue(&mut self, issue: &Issue) -> StoreResult<()> {
+        if self.s.issues.contains_key(&issue.id) {
+            return Err(StoreError(format!("UNIQUE issues.issue_id {}", issue.id)));
+        }
+        self.check_issue(issue)?;
+        self.s.count_issue(issue, 1);
+        self.s.issues.insert(issue.id, issue.clone());
+        Ok(())
+    }
+
+    fn update_issue(&mut self, issue: &Issue) -> StoreResult<()> {
+        let Some(old) = self.s.issues.get(&issue.id).cloned() else {
+            return Ok(());
+        };
+        // 与 SQLite 的 UPDATE 相同：类型、主题、快照与创建时间不变
+        let next = Issue {
+            status: issue.status,
+            current: issue.current,
+            resolved_by: issue.resolved_by,
+            updated_at: issue.updated_at,
+            closed_at: issue.closed_at,
+            ..old.clone()
+        };
+        self.check_issue(&next)?;
+        self.s.count_issue(&old, -1);
+        self.s.count_issue(&next, 1);
+        self.s.issues.insert(issue.id, next);
+        Ok(())
+    }
+
+    fn issues_with_status(
+        &mut self,
+        kinds: &[IssueKind],
+        status: IssueStatus,
+    ) -> StoreResult<Vec<Issue>> {
+        let mut out: Vec<Issue> = self
+            .s
+            .issues
+            .values()
+            .filter(|i| i.status == status && (kinds.is_empty() || kinds.contains(&i.kind)))
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| (i.created_at, i.id));
+        Ok(out)
+    }
+
+    fn delete_issues_of(&mut self, kind: IssueKind, subject: &IssueSubject) -> StoreResult<u64> {
+        let ids: Vec<IssueId> = self
+            .s
+            .issues
+            .values()
+            .filter(|i| i.kind == kind && &i.subject == subject)
+            .map(|i| i.id)
+            .collect();
+        for id in &ids {
+            let old = self.s.issues.remove(id).expect("listed");
+            self.s.count_issue(&old, -1);
+        }
+        Ok(ids.len() as u64)
     }
 
     fn insert_baseline(&mut self, asset: &AssetId, content_hash: &str) -> StoreResult<()> {
@@ -609,6 +1335,8 @@ impl Tx for MemTx {
                 updated_at: None,
                 term_ids: Vec::new(),
                 item_terms: Vec::new(),
+                open_issues: 0,
+                review_batch: None,
             },
         );
         Ok(())
@@ -631,6 +1359,8 @@ impl Tx for MemTx {
             protected: b.protected,
             content_hash: b.content_hash.clone(),
             updated_at: b.updated_at,
+            open_batch: self.s.open_batch_of(asset),
+            review_batch: b.review_batch,
         }))
     }
 
@@ -667,6 +1397,15 @@ impl Tx for MemTx {
 
     fn write_baseline(&mut self, w: &BaselineWrite) -> StoreResult<()> {
         assert!(self.s.blobs.contains_key(&w.content_hash), "blob first");
+        // 与 SQLite 一样只改基准的列：open_issues 由问题维护；review_batch 只在新状态仍是 sampled 时保留
+        let old = self.s.baselines.get(&w.asset_id);
+        let open_issues = old.map_or(0, |b| b.open_issues);
+        let review_batch = old
+            .and_then(|b| b.review_batch)
+            .filter(|_| w.review_state == ReviewState::Sampled);
+        if w.protected && w.review_state != ReviewState::Draft {
+            return Err(StoreError("CHECK protected only for draft".into()));
+        }
         self.s.baselines.insert(
             w.asset_id.clone(),
             MemBaseline {
@@ -677,9 +1416,232 @@ impl Tx for MemTx {
                 updated_at: Some(w.updated_at),
                 term_ids: w.term_ids.clone(),
                 item_terms: w.item_terms.clone(),
+                open_issues,
+                review_batch,
             },
         );
         Ok(())
+    }
+
+    fn set_baseline_state(&mut self, st: &BaselineState) -> StoreResult<()> {
+        // 与 SQLite 的 CHECK 与外键一致
+        if st.protected && st.review_state != ReviewState::Draft {
+            return Err(StoreError("CHECK protected only for draft".into()));
+        }
+        if st.review_batch.is_some() && st.review_state != ReviewState::Sampled {
+            return Err(StoreError("CHECK review_batch_id only for sampled".into()));
+        }
+        if let Some(b) = st.review_batch
+            && !self.s.batches.contains_key(&b)
+        {
+            return Err(StoreError(format!("FOREIGN KEY review_batch_id {b}")));
+        }
+        let b = self
+            .s
+            .baselines
+            .get_mut(&st.asset_id)
+            .ok_or_else(|| StoreError(format!("baseline of {} does not exist", st.asset_id)))?;
+        b.revision = st.revision;
+        b.review_state = st.review_state;
+        b.protected = st.protected;
+        b.review_batch = st.review_batch;
+        b.updated_at = Some(st.updated_at);
+        Ok(())
+    }
+
+    fn entry_candidates(&mut self, ids: &[AssetId]) -> StoreResult<Vec<EntryCandidate>> {
+        let open = self.s.open_memberships();
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                let b = self.s.baselines.get(id)?;
+                let (_, status) = self.s.assets.get(id)?;
+                Some(EntryCandidate {
+                    asset_id: id.clone(),
+                    status: *status,
+                    review_state: b.review_state,
+                    revision: b.revision,
+                    content_hash: b.content_hash.clone(),
+                    protected: b.protected,
+                    open_batch: open.get(id).copied(),
+                })
+            })
+            .collect())
+    }
+
+    fn insert_review_batch(&mut self, batch: &ReviewBatchRecord) -> StoreResult<()> {
+        if self.s.batches.contains_key(&batch.id) {
+            return Err(StoreError(format!("UNIQUE review_batches {}", batch.id)));
+        }
+        if batch.decided_at.is_some() != batch.decided_excluded.is_some()
+            || batch.decided_excluded.is_some_and(|n| n > 0)
+        {
+            return Err(StoreError(format!(
+                "CHECK decided_excluded of review batch {}",
+                batch.id
+            )));
+        }
+        self.s.batches.insert(
+            batch.id,
+            ReviewBatchRecord {
+                counts: BatchCounters::default(),
+                ..batch.clone()
+            },
+        );
+        Ok(())
+    }
+
+    fn review_batch(&mut self, id: BatchId) -> StoreResult<Option<ReviewBatchRecord>> {
+        Ok(self.s.batches.get(&id).map(|b| ReviewBatchRecord {
+            counts: self.s.batch_counters(id),
+            ..b.clone()
+        }))
+    }
+
+    fn update_review_batch(&mut self, batch: &ReviewBatchRecord) -> StoreResult<()> {
+        if !self.s.batches.contains_key(&batch.id) {
+            return Err(StoreError(format!(
+                "review batch {} does not exist",
+                batch.id
+            )));
+        }
+        // 与 SQLite 的 CHECK 相同：decided_excluded 恰好在 decided_at 有值时有值，且不超过 pending
+        if batch.decided_at.is_some() != batch.decided_excluded.is_some()
+            || batch
+                .decided_excluded
+                .is_some_and(|n| n > self.s.batch_counters(batch.id).pending)
+        {
+            return Err(StoreError(format!(
+                "CHECK decided_excluded of review batch {}",
+                batch.id
+            )));
+        }
+        let b = self.s.batches.get_mut(&batch.id).expect("checked above");
+        b.status = batch.status;
+        b.job_id = batch.job_id;
+        b.decided_at = batch.decided_at;
+        b.closed_at = batch.closed_at;
+        b.decided_excluded = batch.decided_excluded;
+        Ok(())
+    }
+
+    fn insert_batch_members(&mut self, members: &[BatchMemberRecord]) -> StoreResult<()> {
+        // 与 SQLite 的保存点一致：出错时这次调用什么都不写
+        let saved = self.s.batch_members.clone();
+        let result = self.insert_members(members);
+        if result.is_err() {
+            self.s.batch_members = saved;
+        }
+        result
+    }
+
+    fn batch_member(
+        &mut self,
+        batch: BatchId,
+        asset: &AssetId,
+    ) -> StoreResult<Option<BatchMemberRecord>> {
+        Ok(self.s.batch_members.get(&(batch, asset.clone())).cloned())
+    }
+
+    fn update_batch_member(&mut self, member: &BatchMemberRecord) -> StoreResult<()> {
+        check_member(member)?;
+        let m = self
+            .s
+            .batch_members
+            .get_mut(&(member.batch, member.asset.clone()))
+            .ok_or_else(|| {
+                StoreError(format!(
+                    "batch member ({}, {}) does not exist",
+                    member.batch, member.asset
+                ))
+            })?;
+        // 与 SQLite 的 batch_members_detached 触发器一致：脱离的成员只能把升级结果从无改为 skipped
+        if m.detached
+            && (member.verdict != m.verdict
+                || member.verdict_revision != m.verdict_revision
+                || member.defect != m.defect
+                || member.entry_revision != m.entry_revision
+                || member.entry_hash != m.entry_hash
+                || (member.promotion != m.promotion
+                    && !(m.promotion.is_none() && member.promotion == Some(Promotion::Skipped))))
+        {
+            return Err(StoreError(format!(
+                "batch member ({}, {}) is detached (its asset was purged)",
+                member.batch, member.asset
+            )));
+        }
+        m.entry_revision = member.entry_revision;
+        m.entry_hash = member.entry_hash.clone();
+        m.verdict = member.verdict;
+        m.verdict_revision = member.verdict_revision;
+        m.promotion = member.promotion;
+        m.defect = member.defect;
+        Ok(())
+    }
+
+    fn pending_memberships(&mut self, asset: &AssetId) -> StoreResult<Vec<BatchId>> {
+        Ok(self
+            .s
+            .batch_members
+            .values()
+            .filter(|m| {
+                &m.asset == asset
+                    && !m.detached
+                    && m.verdict == Some(BatchVerdict::Pending)
+                    && self.s.batches[&m.batch].decided_at.is_none()
+            })
+            .map(|m| m.batch)
+            .collect())
+    }
+
+    fn batch_task_members(
+        &mut self,
+        batch: BatchId,
+        set: MemberSet,
+    ) -> StoreResult<Vec<(AssetId, String)>> {
+        Ok(self
+            .s
+            .batch_members
+            .range((batch, AssetId::from_digest(&[0; 32]))..)
+            .take_while(|((b, _), _)| *b == batch)
+            .map(|(_, m)| m)
+            .filter(|m| match set {
+                MemberSet::Unpromoted => !m.sampled && m.promotion.is_none(),
+                MemberSet::Promoted => m.promotion == Some(Promotion::Promoted),
+            })
+            .map(|m| {
+                // 脱离的成员不取再导入的资源的标题（与 SQLite 相同）
+                let title = self
+                    .s
+                    .assets
+                    .get(&m.asset)
+                    .filter(|_| !m.detached)
+                    .map(|(a, _)| a.title.clone())
+                    .unwrap_or_default();
+                (m.asset.clone(), title)
+            })
+            .collect())
+    }
+
+    fn baseline_term_ids(&mut self, asset: &AssetId) -> StoreResult<Vec<TermId>> {
+        let mut ids = self
+            .s
+            .baselines
+            .get(asset)
+            .map(|b| b.term_ids.clone())
+            .unwrap_or_default();
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn assets_with_terms(&mut self, terms: &[TermId]) -> StoreResult<Vec<(AssetId, String)>> {
+        Ok(self
+            .s
+            .baselines
+            .iter()
+            .filter(|(_, b)| b.term_ids.iter().any(|t| terms.contains(t)))
+            .map(|(id, _)| (id.clone(), self.s.assets[id].0.title.clone()))
+            .collect())
     }
 
     fn proposal(&mut self, id: ProposalId) -> StoreResult<Option<Proposal>> {
@@ -696,6 +1658,15 @@ impl Tx for MemTx {
             .collect();
         out.sort_by_key(|p| (p.created_at, p.id));
         Ok(out)
+    }
+
+    fn pending_proposal_count(&mut self, asset: &AssetId) -> StoreResult<u64> {
+        Ok(self
+            .s
+            .proposals
+            .values()
+            .filter(|p| &p.asset_id == asset && p.status == ProposalStatus::Pending)
+            .count() as u64)
     }
 
     fn latest_proposal(
@@ -735,6 +1706,190 @@ impl Tx for MemTx {
             .settings
             .insert(key.to_string(), value_json.to_string());
         Ok(())
+    }
+}
+
+impl MemTx {
+    fn insert_members(&mut self, members: &[BatchMemberRecord]) -> StoreResult<()> {
+        // (批次, 名次) 唯一：先取出这些批次已有的名次
+        let batches: HashSet<BatchId> = members.iter().map(|m| m.batch).collect();
+        let open = self.s.open_memberships();
+        let mut ranks: HashSet<(BatchId, u64)> = self
+            .s
+            .batch_members
+            .values()
+            .filter(|m| batches.contains(&m.batch))
+            .map(|m| (m.batch, m.sample_rank))
+            .collect();
+        for m in members {
+            check_member(m)?;
+            if m.detached {
+                return Err(StoreError(
+                    "a new review batch member cannot be detached".into(),
+                ));
+            }
+            if !self.s.batches.contains_key(&m.batch) {
+                return Err(StoreError(format!("FOREIGN KEY batch {}", m.batch)));
+            }
+            if self
+                .s
+                .batch_members
+                .contains_key(&(m.batch, m.asset.clone()))
+            {
+                return Err(StoreError(format!(
+                    "UNIQUE review_batch_members ({}, {})",
+                    m.batch, m.asset
+                )));
+            }
+            if !ranks.insert((m.batch, m.sample_rank)) {
+                return Err(StoreError(format!(
+                    "UNIQUE review_batch_members_rank ({}, {})",
+                    m.batch, m.sample_rank
+                )));
+            }
+            if !self.s.baselines.contains_key(&m.asset) {
+                return Err(StoreError(format!(
+                    "batch member {}: the asset has no baseline",
+                    m.asset
+                )));
+            }
+            // 与 SQLite 的 batch_members_one_open 触发器一致
+            if self.s.batches[&m.batch].status == BatchStatus::Open
+                && open.get(&m.asset).is_some_and(|o| *o != m.batch)
+            {
+                return Err(StoreError(
+                    "the asset is already a member of another open review batch".into(),
+                ));
+            }
+            self.s
+                .batch_members
+                .insert((m.batch, m.asset.clone()), m.clone());
+        }
+        Ok(())
+    }
+}
+
+/// 与 SQLite 中 review_batch_members 的 CHECK 一致。
+fn check_member(m: &BatchMemberRecord) -> StoreResult<()> {
+    let ok = m.sampled == m.verdict.is_some()
+        && (m.verdict_revision.is_none()
+            || matches!(m.verdict, Some(BatchVerdict::Pass | BatchVerdict::Fixed)))
+        && (!m.sampled || m.promotion.is_none());
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError(format!(
+            "CHECK review_batch_members ({}, {})",
+            m.batch, m.asset
+        )))
+    }
+}
+
+impl MemState {
+    /// 批次的计数：与 SQLite 的触发器相同的定义（见 `BatchCounters`），按成员、基准与资源计算。
+    fn batch_counters(&self, id: BatchId) -> BatchCounters {
+        let mut c = BatchCounters::default();
+        for m in self
+            .batch_members
+            .range((id, AssetId::from_digest(&[0; 32]))..)
+            .take_while(|((b, _), _)| *b == id)
+            .map(|(_, m)| m)
+        {
+            c.members += 1;
+            c.sampled += u64::from(m.sampled);
+            match m.verdict {
+                Some(BatchVerdict::Pending) => {
+                    c.pending += 1;
+                    let active = !m.detached
+                        && self
+                            .assets
+                            .get(&m.asset)
+                            .is_some_and(|(_, st)| *st == AssetStatus::Active);
+                    c.excluded += u64::from(!active);
+                }
+                Some(BatchVerdict::Pass) => c.pass += 1,
+                Some(BatchVerdict::Fixed) => c.fixed += 1,
+                None => {}
+            }
+            match m.promotion {
+                Some(Promotion::Promoted) => c.promoted += 1,
+                Some(Promotion::Revoked) => {
+                    c.promoted += 1;
+                    c.revoked += 1;
+                }
+                Some(Promotion::Skipped) => c.skipped += 1,
+                None => {}
+            }
+            c.defects += u64::from(m.defect);
+        }
+        c.still_sampled = self
+            .baselines
+            .values()
+            .filter(|b| b.review_batch == Some(id))
+            .count() as u64;
+        c
+    }
+
+    /// 资源作为成员所在的 open 批次（由没有脱离的成员行与批次状态得出，与 SQLite 的 `OPEN_BATCH_OF` 相同）。
+    fn open_batch_of(&self, asset: &AssetId) -> Option<BatchId> {
+        self.batch_members
+            .values()
+            .find(|m| {
+                &m.asset == asset
+                    && !m.detached
+                    && self.batches[&m.batch].status == BatchStatus::Open
+            })
+            .map(|m| m.batch)
+    }
+
+    /// 全部资源所在的 open 批次。
+    fn open_memberships(&self) -> HashMap<AssetId, BatchId> {
+        self.batch_members
+            .values()
+            .filter(|m| !m.detached && self.batches[&m.batch].status == BatchStatus::Open)
+            .map(|m| (m.asset.clone(), m.batch))
+            .collect()
+    }
+
+    /// 批次的不变量（每次提交时检查，对应 SQLite 的 CHECK、外键与启动检查）：同一资源至多是一个 open 批次的
+    /// 成员（脱离的行不算），没有脱离的成员行的资源存在，review_batch 只在 sampled 时、指向存在的批次，且不指向
+    /// 脱离的成员行。
+    fn check_batches(&self) {
+        let mut open: HashMap<&AssetId, BatchId> = HashMap::new();
+        for m in self.batch_members.values() {
+            assert!(
+                m.detached || self.assets.contains_key(&m.asset),
+                "batch member ({}, {}) no longer exists but is not detached",
+                m.batch,
+                m.asset
+            );
+            if !m.detached
+                && self.batches[&m.batch].status == BatchStatus::Open
+                && let Some(other) = open.insert(&m.asset, m.batch)
+            {
+                panic!(
+                    "{} is a member of two open batches ({other}, {})",
+                    m.asset, m.batch
+                );
+            }
+        }
+        for (asset, b) in &self.baselines {
+            if let Some(id) = b.review_batch {
+                assert_eq!(
+                    b.review_state,
+                    ReviewState::Sampled,
+                    "review_batch of {asset}"
+                );
+                assert!(self.batches.contains_key(&id), "review_batch of {asset}");
+                assert!(
+                    !self
+                        .batch_members
+                        .get(&(id, asset.clone()))
+                        .is_some_and(|m| m.detached),
+                    "review_batch of {asset} points at a detached member row"
+                );
+            }
+        }
     }
 }
 
@@ -1078,12 +2233,15 @@ pub struct FakeModel {
 pub fn fake_model(id: &str, tags: &[(&str, TagCategory, f32)], rating: RatingScores) -> FakeModel {
     let table = TagTable {
         sha256: format!("{:0>64}", id.len()),
+        verbatim_list: Some(descrit_domain::VERBATIM_WD14_KAOMOJI.into()),
         tags: tags
             .iter()
-            .map(|(name, category, _)| TableTag {
+            .enumerate()
+            .map(|(i, (name, category, _))| TableTag {
                 name: name.to_string(),
                 category: *category,
                 verbatim: descrit_domain::WD14_KAOMOJI.contains(name),
+                count: Some(1000 - i as u64),
             })
             .collect(),
     };
@@ -1360,14 +2518,18 @@ impl Harness {
             path: PathBuf::from("/roots"),
             label: "roots".into(),
         }];
-        Self {
+        let h = Self {
             app: Arc::new(App::new(ports, roots)),
             models,
             shared,
             clock,
             events,
             waker,
-        }
+        };
+        // 与服务启动时相同：扫描到的模型标签表登记为参考词库
+        h.app.register_model_references().unwrap();
+        h.clear_events();
+        h
     }
 
     pub fn clear_events(&self) {
@@ -1475,6 +2637,8 @@ impl Harness {
                 updated_at: None,
                 term_ids: Vec::new(),
                 item_terms: Vec::new(),
+                open_issues: 0,
+                review_batch: None,
             },
         );
         id
@@ -1507,4 +2671,1119 @@ pub fn png_bytes(n: u8) -> Vec<u8> {
     let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
     v.extend_from_slice(&[n; 8]);
     v
+}
+
+/// 空的内存存储（端口一致性测试用）。
+pub fn mem_store() -> Arc<dyn Store> {
+    Arc::new(MemStore(Arc::default()))
+}
+
+/// 参考词库与等价成员的端口一致性：同一组操作在内存实现与 SQLite 上的结果（包括违反约束时的错误）相同。
+/// descrit-store 的测试用 SQLite 调用它，本 crate 的测试用内存实现调用它。
+pub fn reference_port_conformance(store: &dyn Store) {
+    use descrit_domain::{CategoryMap, CategoryPreset, ReferenceFormat, VocabularyOrigin};
+    let t = Timestamp::from_unix_millis(1_795_581_060_000);
+    let vocab =
+        |n: u128, name: &str, origin: VocabularyOrigin, priority: u32| ReferenceVocabularyRecord {
+            id: VocabularyId(ulid::Ulid(n)),
+            name: name.into(),
+            origin,
+            enabled: true,
+            priority,
+            category_map: CategoryMap::from_preset(CategoryPreset::Booru, ["0", "4"]),
+            tags_sha256: None,
+            verbatim_list: None,
+            note: None,
+            term_count: 0,
+            source_counts: BTreeMap::new(),
+            created_at: t,
+            updated_at: t,
+        };
+    let input = |name: &str, src: &str, count: Option<u64>| ReferenceTermInput {
+        name: name.into(),
+        source_category: src.into(),
+        count,
+    };
+    let model = |id: &str| VocabularyOrigin::Model {
+        model_id: id.into(),
+    };
+    let file = VocabularyOrigin::File {
+        file_name: Some("tags.csv".into()),
+        format: ReferenceFormat::Csv,
+    };
+    let a = vocab(1, "wd", model("m"), 0);
+    let b = vocab(2, "csv", file.clone(), 1);
+    let mut tx = store.begin().unwrap();
+    tx.insert_reference_vocabulary(&a).unwrap();
+    tx.insert_reference_vocabulary(&b).unwrap();
+    assert!(
+        tx.insert_reference_vocabulary(&vocab(3, "wd", file.clone(), 2))
+            .is_err(),
+        "名称唯一"
+    );
+    assert!(
+        tx.insert_reference_vocabulary(&vocab(3, "wd2", model("m"), 2))
+            .is_err(),
+        "每个模型一个"
+    );
+    assert!(
+        tx.insert_reference_vocabulary(&vocab(1, "other", file, 2))
+            .is_err(),
+        "ID 唯一"
+    );
+    let mut renamed = b.clone();
+    renamed.name = "wd".into();
+    assert!(
+        tx.update_reference_vocabulary(&renamed).is_err(),
+        "改名后重名"
+    );
+    renamed.name = "csv2".into();
+    renamed.priority = 5;
+    tx.update_reference_vocabulary(&renamed).unwrap();
+    let listed = tx.reference_vocabularies().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|v| (v.name.as_str(), v.priority))
+            .collect::<Vec<_>>(),
+        [("wd", 0), ("csv2", 5)],
+        "按 priority 升序"
+    );
+    assert_eq!(tx.reference_vocabulary(a.id).unwrap().unwrap(), a);
+
+    // 次数按 64 位有符号整数存储：超出时存储错误、不写入任何行（评审修复 4）
+    assert!(
+        tx.insert_reference_terms(
+            a.id,
+            &[
+                input("ok", "0", Some(1)),
+                input("big", "0", Some(i64::MAX as u64 + 1))
+            ]
+        )
+        .is_err(),
+        "次数超出 i64"
+    );
+    assert!(tx.reference_terms_of(a.id).unwrap().is_empty());
+    tx.insert_reference_terms(a.id, &[input("x", "0", Some(5)), input("y", "4", None)])
+        .unwrap();
+    tx.insert_reference_terms(b.id, &[input("x", "1", None)])
+        .unwrap();
+    assert!(
+        tx.insert_reference_terms(a.id, &[input("x", "0", None)])
+            .is_err(),
+        "(词库, 名称) 唯一"
+    );
+    let of_a = tx.reference_terms_of(a.id).unwrap();
+    assert_eq!(
+        of_a.iter()
+            .map(|r| (r.name.as_str(), r.source_category.as_str(), r.count))
+            .collect::<Vec<_>>(),
+        [("x", "0", Some(5)), ("y", "4", None)]
+    );
+    let (ax, ay) = (of_a[0].id, of_a[1].id);
+    let bx = tx.reference_terms_of(b.id).unwrap()[0].id;
+    let mut named: Vec<ReferenceTermId> = tx
+        .reference_terms_named("x", &[a.id, b.id])
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    named.sort();
+    assert_eq!(named, [ax, bx]);
+    assert_eq!(tx.reference_terms_named("x", &[b.id]).unwrap().len(), 1);
+    assert!(tx.reference_terms_named("x", &[]).unwrap().is_empty());
+    tx.update_reference_term(ay, "0", Some(9)).unwrap();
+    assert_eq!(
+        tx.reference_terms_named("y", &[a.id]).unwrap()[0],
+        ReferenceTermRecord {
+            id: ay,
+            vocabulary: a.id,
+            name: "y".into(),
+            source_category: "0".into(),
+            count: Some(9)
+        }
+    );
+    assert!(tx.update_reference_term(ay, "4", Some(u64::MAX)).is_err());
+    assert_eq!(
+        tx.reference_terms_named("y", &[a.id]).unwrap()[0].count,
+        Some(9),
+        "不变"
+    );
+
+    let x = tx.insert_term("x", TermCategory::Unknown, &[]).unwrap();
+    let z = tx.insert_term("z", TermCategory::General, &[]).unwrap();
+    tx.insert_term("y", TermCategory::Unknown, &[]).unwrap();
+    assert_eq!(
+        tx.unknown_terms()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+    let mut unknown: Vec<(TermId, ReferenceTermId)> = tx
+        .unknown_term_references(&[b.id])
+        .unwrap()
+        .into_iter()
+        .map(|(t, r)| (t, r.id))
+        .collect();
+    unknown.sort();
+    assert_eq!(unknown, [(x, bx)]);
+    assert_eq!(tx.unknown_term_references(&[a.id, b.id]).unwrap().len(), 3);
+
+    // 等价成员
+    let g = EquivalenceGroupId(ulid::Ulid(10));
+    let g2 = EquivalenceGroupId(ulid::Ulid(11));
+    tx.insert_equivalence_group(g, t).unwrap();
+    tx.insert_equivalence_group(g2, t).unwrap();
+    assert!(tx.insert_equivalence_group(g, t).is_err());
+    tx.insert_equivalence_member(g, MemberRef::Library(z))
+        .unwrap();
+    tx.insert_equivalence_member(g, MemberRef::Reference(ax))
+        .unwrap();
+    assert!(
+        tx.insert_equivalence_member(g, MemberRef::Reference(ay))
+            .is_err(),
+        "每个参考词库在一组中至多一个成员"
+    );
+    tx.insert_equivalence_member(g2, MemberRef::Reference(ay))
+        .unwrap();
+    assert!(
+        tx.insert_equivalence_member(g2, MemberRef::Library(z))
+            .is_err(),
+        "一个词条至多在一个组中"
+    );
+    assert!(
+        tx.insert_equivalence_member(g2, MemberRef::Reference(ReferenceTermId(999)))
+            .is_err()
+    );
+    tx.insert_equivalence_member(g, MemberRef::Library(x))
+        .unwrap();
+    tx.insert_equivalence_member(g, MemberRef::Reference(bx))
+        .unwrap();
+    assert_eq!(
+        tx.equivalence_members(g).unwrap(),
+        [
+            MemberRef::Library(x),
+            MemberRef::Library(z),
+            MemberRef::Reference(ax),
+            MemberRef::Reference(bx)
+        ]
+    );
+    assert_eq!(
+        tx.equivalence_group_of(MemberRef::Reference(bx)).unwrap(),
+        Some(g)
+    );
+    assert_eq!(
+        tx.equivalence_group_of(MemberRef::Library(TermId(99)))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.library_equivalents(ax)
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "z"]
+    );
+    assert!(tx.library_equivalents(ay).unwrap().is_empty());
+    let mut members_a = tx.equivalence_members_in(a.id).unwrap();
+    members_a.sort();
+    assert_eq!(members_a, [ax, ay]);
+
+    // 外键：被等价成员引用的词条与它所在的参考词库不能删除；有成员的组不能删除
+    assert!(tx.delete_reference_terms(&[ax]).is_err());
+    assert!(tx.delete_reference_vocabulary(a.id).is_err());
+    assert!(tx.delete_equivalence_group(g2).is_err());
+    assert!(
+        tx.delete_equivalence_member(MemberRef::Reference(ay))
+            .unwrap()
+    );
+    assert!(
+        !tx.delete_equivalence_member(MemberRef::Reference(ay))
+            .unwrap()
+    );
+    tx.delete_equivalence_group(g2).unwrap();
+    assert!(
+        tx.delete_equivalence_member(MemberRef::Reference(ax))
+            .unwrap()
+    );
+    tx.delete_reference_terms(&[ay]).unwrap();
+    // ID 不复用：删掉最大的 ID 之后新插入的词条拿到更大的 ID
+    let last = tx.reference_terms_of(b.id).unwrap()[0].id;
+    tx.delete_reference_terms(&[ay]).unwrap();
+    tx.insert_reference_terms(a.id, &[input("w", "", None)])
+        .unwrap();
+    let w = tx.reference_terms_named("w", &[a.id]).unwrap()[0].id;
+    assert!(w > last && w > ay, "{w} > {last}");
+    tx.delete_reference_vocabulary(a.id).unwrap();
+    assert!(tx.reference_vocabulary(a.id).unwrap().is_none());
+    assert!(tx.reference_terms_named("w", &[a.id]).unwrap().is_empty());
+    assert_eq!(tx.reference_vocabularies().unwrap().len(), 1);
+    tx.commit().unwrap();
+}
+
+/// 词条的弃用、镜像、直接蕴含与等价组时间的端口一致性：同一组操作在内存实现与 SQLite 上的结果（包括违反约束时
+/// 的错误）相同。descrit-store 的测试用 SQLite 调用它，本 crate 的测试用内存实现调用它。
+pub fn term_port_conformance(store: &dyn Store) {
+    let mut tx = store.begin().unwrap();
+    let a = tx.insert_term("a", TermCategory::General, &[]).unwrap();
+    let b = tx.insert_term("b", TermCategory::General, &[]).unwrap();
+    let c = tx.insert_term("c", TermCategory::General, &[]).unwrap();
+    let fresh = tx.term(a).unwrap().unwrap();
+    assert_eq!(
+        (
+            fresh.deprecated,
+            fresh.replaced_by,
+            fresh.mirror_of,
+            fresh.entity
+        ),
+        (false, None, None, None)
+    );
+    let dep = |replaced_by: Option<TermId>| Deprecation {
+        deprecated: true,
+        replaced_by,
+    };
+    // 弃用与替代：外键与 CHECK
+    tx.set_term_deprecation(a, dep(Some(b))).unwrap();
+    let t = tx.term(a).unwrap().unwrap();
+    assert_eq!(t.deprecation(), dep(Some(b)));
+    assert_eq!(tx.terms_replaced_by(b).unwrap(), [a]);
+    assert!(tx.terms_replaced_by(a).unwrap().is_empty());
+    assert!(
+        tx.set_term_deprecation(c, dep(Some(TermId(999)))).is_err(),
+        "替代词条不存在"
+    );
+    assert!(
+        tx.set_term_deprecation(c, dep(Some(c))).is_err(),
+        "替代为自身"
+    );
+    assert!(
+        tx.set_term_deprecation(
+            c,
+            Deprecation {
+                deprecated: false,
+                replaced_by: Some(b)
+            }
+        )
+        .is_err(),
+        "没有弃用却有替代"
+    );
+    tx.set_term_deprecation(a, Deprecation::default()).unwrap();
+    assert_eq!(
+        tx.term(a).unwrap().unwrap().deprecation(),
+        Deprecation::default()
+    );
+    assert!(tx.terms_replaced_by(b).unwrap().is_empty());
+    // 镜像：外键、CHECK 与一对一
+    tx.set_term_mirror(a, Some(b)).unwrap();
+    tx.set_term_mirror(b, Some(a)).unwrap();
+    assert_eq!(tx.term(b).unwrap().unwrap().mirror_of, Some(a));
+    assert!(tx.set_term_mirror(c, Some(b)).is_err(), "b 已是 a 的镜像");
+    assert!(tx.set_term_mirror(c, Some(c)).is_err(), "镜像为自身");
+    assert!(tx.set_term_mirror(c, Some(TermId(999))).is_err(), "不存在");
+    tx.set_term_mirror(a, None).unwrap();
+    tx.set_term_mirror(c, Some(b)).unwrap();
+    assert_eq!(tx.term(c).unwrap().unwrap().mirror_of, Some(b));
+    // 直接蕴含
+    tx.set_implications(a, &[c, b]).unwrap();
+    assert_eq!(tx.implied_terms(a).unwrap(), [b, c]);
+    assert!(tx.implied_terms(b).unwrap().is_empty());
+    // 参考词条按 ID 读取；组的修改时间（不存在的组不报错）
+    let v = ReferenceVocabularyRecord {
+        id: VocabularyId(ulid::Ulid(7)),
+        name: "v".into(),
+        origin: descrit_domain::VocabularyOrigin::File {
+            file_name: None,
+            format: descrit_domain::ReferenceFormat::Lines,
+        },
+        enabled: true,
+        priority: 0,
+        category_map: Default::default(),
+        tags_sha256: None,
+        verbatim_list: None,
+        note: None,
+        term_count: 0,
+        source_counts: BTreeMap::new(),
+        created_at: Timestamp::from_unix_millis(0),
+        updated_at: Timestamp::from_unix_millis(0),
+    };
+    tx.insert_reference_vocabulary(&v).unwrap();
+    tx.insert_reference_terms(
+        v.id,
+        &[ReferenceTermInput {
+            name: "x".into(),
+            source_category: String::new(),
+            count: Some(3),
+        }],
+    )
+    .unwrap();
+    let x = tx.reference_terms_named("x", &[v.id]).unwrap()[0].clone();
+    assert_eq!(tx.reference_term(x.id).unwrap(), Some(x.clone()));
+    assert_eq!(
+        tx.reference_term(ReferenceTermId(x.id.0 + 100)).unwrap(),
+        None
+    );
+    let g = EquivalenceGroupId(ulid::Ulid(8));
+    tx.insert_equivalence_group(g, Timestamp::from_unix_millis(0))
+        .unwrap();
+    tx.touch_equivalence_group(g, Timestamp::from_unix_millis(5))
+        .unwrap();
+    tx.touch_equivalence_group(
+        EquivalenceGroupId(ulid::Ulid(9)),
+        Timestamp::from_unix_millis(5),
+    )
+    .unwrap();
+    tx.insert_equivalence_member(g, MemberRef::Library(a))
+        .unwrap();
+    tx.insert_equivalence_member(g, MemberRef::Reference(x.id))
+        .unwrap();
+    assert_eq!(
+        tx.library_equivalents(x.id)
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        [a]
+    );
+    tx.commit().unwrap();
+}
+
+/// 实体与问题的端口一致性：同一组操作在内存实现与 SQLite 上的结果（包括违反约束时的错误）相同。只检查成功
+/// 之后的状态（失败的写入由调用方回滚整个事务）。计数（issue_counts、open_issues）在内存实现中于提交时核对，
+/// 在 SQLite 上由调用方另外用 SQL 核对。
+pub fn entity_issue_port_conformance(store: &dyn Store) {
+    let t = Timestamp::from_unix_millis;
+    let mut tx = store.begin().unwrap();
+    let alice = tx
+        .insert_term("alice", TermCategory::Character, &[])
+        .unwrap();
+    let bob = tx.insert_term("bob", TermCategory::Character, &[]).unwrap();
+    let hat = tx.insert_term("hat", TermCategory::General, &[]).unwrap();
+    let entity = |n: u128, kind: EntityKind, name: &str| EntityRecord {
+        id: EntityId(ulid::Ulid(n)),
+        kind,
+        name: name.into(),
+        note: Some("n".into()),
+        created_at: t(1),
+        updated_at: t(1),
+    };
+    // 实体：同一 kind 中名称唯一，不同 kind 可以同名
+    let e = entity(1, EntityKind::Character, "Alice");
+    tx.insert_entity(&e).unwrap();
+    assert!(tx.insert_entity(&e).is_err(), "ID 重复");
+    assert!(
+        tx.insert_entity(&entity(2, EntityKind::Character, "Alice"))
+            .is_err(),
+        "同一 kind 同名"
+    );
+    tx.insert_entity(&entity(3, EntityKind::Object, "Alice"))
+        .unwrap();
+    let mut b = entity(4, EntityKind::Character, "Bob");
+    tx.insert_entity(&b).unwrap();
+    b.name = "Alice".into();
+    assert!(tx.update_entity(&b).is_err(), "改名与同一 kind 的实体冲突");
+    b.name = "Bobby".into();
+    b.note = None;
+    b.updated_at = t(5);
+    tx.update_entity(&b).unwrap();
+    assert_eq!(tx.entity(b.id).unwrap(), Some(b.clone()));
+    assert_eq!(
+        tx.entity_named(EntityKind::Character, "Alice").unwrap(),
+        Some(e.clone())
+    );
+    assert_eq!(tx.entity_named(EntityKind::Artist, "Alice").unwrap(), None);
+    assert_eq!(tx.entity(EntityId(ulid::Ulid(99))).unwrap(), None);
+    // 身份词条：外键
+    tx.set_term_entity(alice, Some(e.id)).unwrap();
+    assert!(
+        tx.set_term_entity(bob, Some(EntityId(ulid::Ulid(99))))
+            .is_err(),
+        "实体不存在"
+    );
+    assert_eq!(tx.term(alice).unwrap().unwrap().entity, Some(e.id));
+    assert_eq!(tx.entity_terms(e.id).unwrap(), [alice]);
+    assert!(tx.entity_terms(b.id).unwrap().is_empty());
+    // 固有属性：整体替换，外键与主键
+    tx.set_entity_intrinsics(e.id, &[hat, bob]).unwrap();
+    assert_eq!(tx.entity_intrinsics(e.id).unwrap(), [bob, hat]);
+    tx.set_entity_intrinsics(e.id, &[hat]).unwrap();
+    assert_eq!(tx.entity_intrinsics(e.id).unwrap(), [hat]);
+    assert!(tx.set_entity_intrinsics(e.id, &[bob, bob]).is_err(), "重复");
+    assert!(
+        tx.set_entity_intrinsics(e.id, &[TermId(999)]).is_err(),
+        "词条不存在"
+    );
+    assert!(
+        tx.set_entity_intrinsics(EntityId(ulid::Ulid(99)), &[hat])
+            .is_err(),
+        "实体不存在"
+    );
+    // 删除：仍被引用时失败（外键）
+    tx.set_entity_intrinsics(e.id, &[hat]).unwrap();
+    assert!(tx.delete_entity(e.id).is_err(), "仍有身份词条与固有属性");
+    tx.set_term_entity(alice, None).unwrap();
+    assert!(tx.delete_entity(e.id).is_err(), "仍有固有属性");
+    tx.set_entity_intrinsics(e.id, &[]).unwrap();
+    tx.delete_entity(e.id).unwrap();
+    assert_eq!(tx.entity(e.id).unwrap(), None);
+    assert_eq!(tx.term(alice).unwrap().unwrap().entity, None);
+
+    // 问题：资源要有基准行（open_issues 由 open 的 pending_proposals 问题维护）
+    let asset = Asset {
+        id: AssetId::parse(&"c".repeat(64)).unwrap(),
+        media: MediaType::Png,
+        byte_size: 1,
+        width: 1,
+        height: 1,
+        origin: AssetOrigin::Imported,
+        title: "c".into(),
+        imported_at: t(0),
+    };
+    tx.insert_asset(&asset).unwrap();
+    tx.insert_blob("h", "{}").unwrap();
+    tx.insert_baseline(&asset.id, "h").unwrap();
+    let on_asset = IssueSubject::Asset(asset.id.clone());
+    let on_term = IssueSubject::Term(alice);
+    let first = Issue::open(
+        IssueId(ulid::Ulid(10)),
+        IssueKind::PendingProposals,
+        on_asset.clone(),
+        None,
+        t(10),
+    );
+    tx.insert_issue(&first).unwrap();
+    assert_eq!(tx.issue(first.id).unwrap(), Some(first.clone()));
+    assert_eq!(
+        tx.current_issue(IssueKind::PendingProposals, &on_asset)
+            .unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        tx.current_issue(IssueKind::UnknownTerms, &on_asset)
+            .unwrap(),
+        None,
+        "按类型区分"
+    );
+    let second = Issue::open(
+        IssueId(ulid::Ulid(11)),
+        IssueKind::PendingProposals,
+        on_asset.clone(),
+        None,
+        t(11),
+    );
+    assert!(
+        tx.insert_issue(&second).is_err(),
+        "同一主题至多一个 current"
+    );
+    let mut wrong = second.clone();
+    wrong.subject = on_term.clone();
+    assert!(tx.insert_issue(&wrong).is_err(), "主题与类型不对应");
+    let mut bad = second.clone();
+    bad.current = false;
+    assert!(tx.insert_issue(&bad).is_err(), "open 一定是 current");
+    let mut snapshot = Issue::open(
+        IssueId(ulid::Ulid(12)),
+        IssueKind::UnknownTerms,
+        on_term.clone(),
+        Some(r#"{"x":1}"#.into()),
+        t(12),
+    );
+    tx.insert_issue(&snapshot).unwrap();
+    // 忽略后条件消失：不再是 current，同一主题可以开新的问题
+    let mut dismissed = first.clone();
+    assert!(dismissed.dismiss(t(20)));
+    tx.update_issue(&dismissed).unwrap();
+    assert_eq!(
+        tx.issues_with_status(&[], IssueStatus::Dismissed).unwrap(),
+        [dismissed.clone()]
+    );
+    assert!(dismissed.condition_gone(t(21)));
+    tx.update_issue(&dismissed).unwrap();
+    assert_eq!(
+        tx.current_issue(IssueKind::PendingProposals, &on_asset)
+            .unwrap(),
+        None
+    );
+    tx.insert_issue(&second).unwrap();
+    let mut revived = dismissed.clone();
+    revived.current = true;
+    assert!(tx.update_issue(&revived).is_err(), "已有别的 current 问题");
+    revived.status = IssueStatus::Open;
+    revived.closed_at = None;
+    assert!(tx.update_issue(&revived).is_err(), "同上");
+    // update 只改状态列：快照与创建时间不变
+    assert!(snapshot.condition_gone(t(30)));
+    let mut sent = snapshot.clone();
+    sent.ref_json = None;
+    sent.created_at = t(99);
+    tx.update_issue(&sent).unwrap();
+    assert_eq!(tx.issue(snapshot.id).unwrap(), Some(snapshot.clone()));
+    // 列表：按状态与类型，created_at、issue_id 升序
+    assert_eq!(
+        tx.issues_with_status(&[], IssueStatus::Open).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(
+        tx.issues_with_status(&[IssueKind::UnknownTerms], IssueStatus::Resolved)
+            .unwrap(),
+        [snapshot.clone()]
+    );
+    assert!(
+        tx.issues_with_status(&[IssueKind::BatchFailed], IssueStatus::Resolved)
+            .unwrap()
+            .is_empty()
+    );
+    // 删除该主题的全部问题（不论状态）
+    assert_eq!(
+        tx.delete_issues_of(IssueKind::PendingProposals, &on_asset)
+            .unwrap(),
+        2
+    );
+    assert_eq!(tx.issue(first.id).unwrap(), None);
+    assert_eq!(
+        tx.delete_issues_of(IssueKind::PendingProposals, &on_asset)
+            .unwrap(),
+        0
+    );
+    // 留下一个 open 的 pending_proposals 问题，调用方核对计数
+    tx.insert_issue(&Issue::open(
+        IssueId(ulid::Ulid(13)),
+        IssueKind::PendingProposals,
+        on_asset,
+        None,
+        t(40),
+    ))
+    .unwrap();
+    // 条件需要的读取
+    assert_eq!(tx.pending_proposal_count(&asset.id).unwrap(), 0);
+    assert!(tx.baseline_term_ids(&asset.id).unwrap().is_empty());
+    assert_eq!(tx.term_usage(alice).unwrap(), 0);
+    assert_eq!(tx.term_usage(TermId(999)).unwrap(), 0);
+    tx.commit().unwrap();
+}
+
+/// 抽检批次的端口一致性：同一组操作在 SQLite（descrit-store）与内存实现上得到相同的结果与错误。计数由存储层
+/// 维护（SQLite 的触发器、内存实现的计算），这里逐步核对；同一资源同时至多在一个 open 批次中。
+pub fn batch_port_conformance(store: &dyn Store) {
+    use descrit_domain::BaselineContent;
+
+    let t = Timestamp::from_unix_millis;
+    let id = |c: char| AssetId::parse(&c.to_string().repeat(64)).unwrap();
+    let (a1, a2, a3, a4, a5) = (id('1'), id('2'), id('3'), id('4'), id('5'));
+    let mut tx = store.begin().unwrap();
+    // 导入并自动填充为修订 1 的草稿（清除之后再导入同一个文件时同样如此）
+    let import = |tx: &mut Box<dyn Tx + '_>, a: &AssetId| {
+        tx.insert_blob("h0", "{}").unwrap();
+        tx.insert_blob("h1", "{\"x\":1}").unwrap();
+        tx.insert_asset(&Asset {
+            id: a.clone(),
+            media: MediaType::Png,
+            byte_size: 1,
+            width: 1,
+            height: 1,
+            origin: AssetOrigin::Imported,
+            title: format!("t{}", &a.as_str()[..1]),
+            imported_at: t(0),
+        })
+        .unwrap();
+        tx.insert_baseline(a, "h0").unwrap();
+        tx.write_baseline(&BaselineWrite {
+            asset_id: a.clone(),
+            revision: 1,
+            review_state: ReviewState::Draft,
+            protected: a == &a3,
+            content_hash: "h1".into(),
+            content: BaselineContent::default(),
+            term_ids: Vec::new(),
+            item_terms: Vec::new(),
+            updated_at: t(1),
+        })
+        .unwrap();
+    };
+    for a in [&a1, &a2, &a3, &a4, &a5] {
+        import(&mut tx, a);
+    }
+    let candidates = tx
+        .entry_candidates(&[a3.clone(), id('9'), a1.clone()])
+        .unwrap();
+    assert_eq!(
+        candidates,
+        [
+            EntryCandidate {
+                asset_id: a3.clone(),
+                status: AssetStatus::Active,
+                review_state: ReviewState::Draft,
+                revision: 1,
+                content_hash: "h1".into(),
+                protected: true,
+                open_batch: None,
+            },
+            EntryCandidate {
+                asset_id: a1.clone(),
+                status: AssetStatus::Active,
+                review_state: ReviewState::Draft,
+                revision: 1,
+                content_hash: "h1".into(),
+                protected: false,
+                open_batch: None,
+            },
+        ],
+        "保持给定顺序，不存在的跳过"
+    );
+
+    let batch = |n: u128| ReviewBatchRecord {
+        id: BatchId(ulid::Ulid(n)),
+        title: format!("b{n}"),
+        sample_rate: 0.5,
+        sample_seed: "seed".into(),
+        pass_threshold: 0.9,
+        defect_threshold: 0.1,
+        status: BatchStatus::Open,
+        counts: BatchCounters {
+            members: 99, // 写入时忽略
+            ..BatchCounters::default()
+        },
+        decided_excluded: None,
+        job_id: None,
+        created_at: t(2),
+        decided_at: None,
+        closed_at: None,
+    };
+    let b1 = batch(1);
+    tx.insert_review_batch(&b1).unwrap();
+    assert!(tx.insert_review_batch(&b1).is_err(), "ID 重复");
+    let stored = tx.review_batch(b1.id).unwrap().unwrap();
+    assert_eq!(stored.counts, BatchCounters::default(), "计数从 0 开始");
+    assert_eq!(stored.title, "b1");
+    assert_eq!(tx.review_batch(BatchId(ulid::Ulid(77))).unwrap(), None);
+
+    let member = |b: BatchId, a: &AssetId, rank: u64, sampled: bool| BatchMemberRecord {
+        batch: b,
+        asset: a.clone(),
+        entry_revision: 1,
+        entry_hash: "h1".into(),
+        entry_protected: a == &a3,
+        sampled,
+        sample_rank: rank,
+        verdict: sampled.then_some(BatchVerdict::Pending),
+        verdict_revision: None,
+        promotion: None,
+        defect: false,
+        detached: false,
+    };
+    tx.insert_batch_members(&[
+        member(b1.id, &a1, 0, true),
+        member(b1.id, &a2, 1, false),
+        member(b1.id, &a3, 2, false),
+        member(b1.id, &a4, 3, true),
+    ])
+    .unwrap();
+    let counts = |tx: &mut Box<dyn Tx + '_>| tx.review_batch(b1.id).unwrap().unwrap().counts;
+    assert_eq!(
+        counts(&mut tx),
+        BatchCounters {
+            members: 4,
+            sampled: 2,
+            pending: 2,
+            ..BatchCounters::default()
+        }
+    );
+    assert_eq!(tx.baseline(&a1).unwrap().unwrap().open_batch, Some(b1.id));
+    assert_eq!(
+        tx.batch_member(b1.id, &a3).unwrap(),
+        Some(member(b1.id, &a3, 2, false))
+    );
+    assert_eq!(tx.batch_member(b1.id, &a5).unwrap(), None);
+    // 约束
+    let b2 = batch(2);
+    tx.insert_review_batch(&b2).unwrap();
+    assert!(
+        tx.insert_batch_members(&[member(b2.id, &a1, 0, true)])
+            .is_err(),
+        "同一资源同时至多在一个 open 批次中"
+    );
+    assert!(
+        tx.insert_batch_members(&[member(b1.id, &a1, 9, true)])
+            .is_err(),
+        "(批次, 资源) 重复"
+    );
+    assert!(
+        tx.insert_batch_members(&[member(b1.id, &a5, 0, false)])
+            .is_err(),
+        "(批次, 名次) 重复"
+    );
+    assert!(
+        tx.insert_batch_members(&[member(b2.id, &a5, 0, false), member(b2.id, &a4, 0, false)])
+            .is_err(),
+        "同一次写入中 (批次, 名次) 重复"
+    );
+    assert!(
+        tx.insert_batch_members(&[member(b2.id, &a5, 0, false), member(b2.id, &a1, 1, false)])
+            .is_err(),
+        "第二个成员已在另一个 open 批次中：整次写入都不生效"
+    );
+    assert_eq!(tx.batch_member(b2.id, &a5).unwrap(), None);
+    assert_eq!(tx.review_batch(b2.id).unwrap().unwrap().counts.members, 0);
+    assert!(
+        tx.insert_batch_members(&[member(b2.id, &id('9'), 0, false)])
+            .is_err(),
+        "资源没有基准行"
+    );
+    let mut bad = member(b2.id, &a5, 0, true);
+    bad.verdict = None;
+    assert!(
+        tx.insert_batch_members(&[bad]).is_err(),
+        "抽中的成员必须有结论"
+    );
+    let mut bad = member(b2.id, &a5, 0, true);
+    bad.promotion = Some(Promotion::Skipped);
+    assert!(
+        tx.insert_batch_members(&[bad]).is_err(),
+        "抽中的成员没有升级结果"
+    );
+    let mut bad = member(b2.id, &a5, 0, true);
+    bad.verdict_revision = Some(2);
+    assert!(
+        tx.insert_batch_members(&[bad]).is_err(),
+        "pending 没有结论修订"
+    );
+    assert_eq!(tx.baseline(&a5).unwrap().unwrap().open_batch, None);
+    assert_eq!(
+        tx.entry_candidates(std::slice::from_ref(&a1)).unwrap()[0].open_batch,
+        Some(b1.id)
+    );
+
+    // 结论
+    let mut m1 = member(b1.id, &a1, 0, true);
+    m1.verdict = Some(BatchVerdict::Pass);
+    m1.verdict_revision = Some(2);
+    tx.update_batch_member(&m1).unwrap();
+    assert_eq!(tx.batch_member(b1.id, &a1).unwrap(), Some(m1.clone()));
+    let c = counts(&mut tx);
+    assert_eq!((c.pending, c.pass, c.fixed), (1, 1, 0));
+    assert!(
+        tx.update_batch_member(&member(b1.id, &a5, 0, false))
+            .is_err(),
+        "成员不存在"
+    );
+    // excluded：抽中、pending 的成员进出回收站，清除后仍计入
+    assert_eq!(tx.pending_memberships(&a4).unwrap(), [b1.id]);
+    assert!(tx.pending_memberships(&a1).unwrap().is_empty(), "已有结论");
+    tx.set_asset_status(
+        std::slice::from_ref(&a4),
+        AssetStatus::Active,
+        AssetStatus::Trashed,
+        t(3),
+    )
+    .unwrap();
+    assert_eq!(counts(&mut tx).excluded, 1);
+    tx.set_asset_status(
+        std::slice::from_ref(&a4),
+        AssetStatus::Trashed,
+        AssetStatus::Active,
+        t(3),
+    )
+    .unwrap();
+    assert_eq!(counts(&mut tx).excluded, 0);
+    tx.set_asset_status(
+        std::slice::from_ref(&a4),
+        AssetStatus::Active,
+        AssetStatus::Trashed,
+        t(3),
+    )
+    .unwrap();
+    // 结论在资源不是 active 时改变（不会经人工提交发生，只核对计数的定义）
+    let mut m4 = member(b1.id, &a4, 3, true);
+    m4.verdict = Some(BatchVerdict::Fixed);
+    tx.update_batch_member(&m4).unwrap();
+    assert_eq!((counts(&mut tx).excluded, counts(&mut tx).fixed), (0, 1));
+    m4.verdict = Some(BatchVerdict::Pending);
+    tx.update_batch_member(&m4).unwrap();
+    assert_eq!(counts(&mut tx).excluded, 1);
+
+    // 状态写入与 still_sampled
+    let state = |a: &AssetId, rev: u64, st: ReviewState, protected: bool, b: Option<BatchId>| {
+        BaselineState {
+            asset_id: a.clone(),
+            revision: rev,
+            review_state: st,
+            protected,
+            review_batch: b,
+            updated_at: t(4),
+        }
+    };
+    tx.set_baseline_state(&state(&a2, 2, ReviewState::Sampled, false, Some(b1.id)))
+        .unwrap();
+    let r = tx.baseline(&a2).unwrap().unwrap();
+    assert_eq!(
+        (r.revision, r.review_state, r.protected, r.review_batch),
+        (2, ReviewState::Sampled, false, Some(b1.id))
+    );
+    assert_eq!(r.updated_at, Some(t(4)));
+    assert_eq!(counts(&mut tx).still_sampled, 1);
+    assert!(
+        tx.set_baseline_state(&state(&a3, 2, ReviewState::Draft, false, Some(b1.id)))
+            .is_err(),
+        "review_batch 只在 sampled 时"
+    );
+    assert!(
+        tx.set_baseline_state(&state(&a3, 2, ReviewState::Sampled, true, None))
+            .is_err(),
+        "protected 只在 draft 时"
+    );
+    assert!(
+        tx.set_baseline_state(&state(
+            &a3,
+            2,
+            ReviewState::Sampled,
+            false,
+            Some(BatchId(ulid::Ulid(77)))
+        ))
+        .is_err(),
+        "批次不存在"
+    );
+    let write = |a: &AssetId, rev: u64, st: ReviewState| BaselineWrite {
+        asset_id: a.clone(),
+        revision: rev,
+        review_state: st,
+        protected: false,
+        content_hash: "h1".into(),
+        content: BaselineContent::default(),
+        term_ids: Vec::new(),
+        item_terms: Vec::new(),
+        updated_at: t(5),
+    };
+    tx.write_baseline(&write(&a2, 3, ReviewState::Sampled))
+        .unwrap();
+    assert_eq!(
+        tx.baseline(&a2).unwrap().unwrap().review_batch,
+        Some(b1.id),
+        "仍是 sampled 时保留"
+    );
+    tx.write_baseline(&write(&a2, 4, ReviewState::Verified))
+        .unwrap();
+    assert_eq!(tx.baseline(&a2).unwrap().unwrap().review_batch, None);
+    assert_eq!(counts(&mut tx).still_sampled, 0);
+    assert_eq!(
+        tx.baseline(&a2).unwrap().unwrap().open_batch,
+        Some(b1.id),
+        "写入不改 open_batch"
+    );
+
+    // 升级结果与缺陷
+    let mut m2 = member(b1.id, &a2, 1, false);
+    m2.promotion = Some(Promotion::Promoted);
+    m2.defect = true;
+    tx.update_batch_member(&m2).unwrap();
+    let mut m3 = member(b1.id, &a3, 2, false);
+    m3.promotion = Some(Promotion::Skipped);
+    tx.update_batch_member(&m3).unwrap();
+    assert_eq!(
+        tx.batch_task_members(b1.id, MemberSet::Promoted).unwrap(),
+        [(a2.clone(), "t2".to_string())]
+    );
+    assert!(
+        tx.batch_task_members(b1.id, MemberSet::Unpromoted)
+            .unwrap()
+            .is_empty()
+    );
+    m2.promotion = Some(Promotion::Revoked);
+    tx.update_batch_member(&m2).unwrap();
+    let c = counts(&mut tx);
+    assert_eq!(
+        (c.promoted, c.skipped, c.revoked, c.defects),
+        (1, 1, 1, 1),
+        "promoted 含之后被撤销的"
+    );
+    m3.promotion = None;
+    tx.update_batch_member(&m3).unwrap();
+    assert_eq!(
+        tx.batch_task_members(b1.id, MemberSet::Unpromoted).unwrap(),
+        [(a3.clone(), "t3".to_string())]
+    );
+    // 清除 sampled 的资源：still_sampled 减少
+    tx.set_baseline_state(&state(&a5, 2, ReviewState::Sampled, false, Some(b2.id)))
+        .unwrap();
+    assert_eq!(
+        tx.review_batch(b2.id)
+            .unwrap()
+            .unwrap()
+            .counts
+            .still_sampled,
+        1
+    );
+    tx.set_asset_status(
+        std::slice::from_ref(&a5),
+        AssetStatus::Active,
+        AssetStatus::Trashed,
+        t(6),
+    )
+    .unwrap();
+    tx.delete_asset(&a5).unwrap();
+    assert_eq!(
+        tx.review_batch(b2.id)
+            .unwrap()
+            .unwrap()
+            .counts
+            .still_sampled,
+        0
+    );
+
+    // 批次离开 open：成员随之不再占用名额；状态与时间的更新不改计数
+    let before = counts(&mut tx);
+    assert_eq!(tx.pending_memberships(&a4).unwrap(), [b1.id]);
+    let mut decided = tx.review_batch(b1.id).unwrap().unwrap();
+    decided.status = BatchStatus::Passed;
+    decided.job_id = Some(JobId(ulid::Ulid(5)));
+    decided.decided_at = Some(t(7));
+    decided.closed_at = Some(t(8));
+    decided.counts = BatchCounters::default();
+    // decided_excluded 恰好在 decided_at 有值时有值，且不超过 pending（CHECK）
+    assert!(
+        tx.update_review_batch(&decided).is_err(),
+        "决定了却没有冻结的 excluded"
+    );
+    decided.decided_excluded = Some(before.pending + 1);
+    assert!(tx.update_review_batch(&decided).is_err(), "超过 pending");
+    let mut undecided = decided.clone();
+    undecided.decided_at = None;
+    undecided.decided_excluded = Some(0);
+    assert!(tx.update_review_batch(&undecided).is_err(), "没有决定");
+    decided.decided_excluded = Some(before.excluded);
+    tx.update_review_batch(&decided).unwrap();
+    let after = tx.review_batch(b1.id).unwrap().unwrap();
+    assert_eq!(
+        (
+            after.status,
+            after.job_id,
+            after.decided_at,
+            after.closed_at,
+            after.decided_excluded
+        ),
+        (
+            BatchStatus::Passed,
+            Some(JobId(ulid::Ulid(5))),
+            Some(t(7)),
+            Some(t(8)),
+            Some(before.excluded)
+        )
+    );
+    assert_eq!(after.counts, before);
+    assert!(
+        tx.pending_memberships(&a4).unwrap().is_empty(),
+        "已决定的批次不再列出（展示的 excluded 不再变化）"
+    );
+    assert_eq!(tx.baseline(&a1).unwrap().unwrap().open_batch, None);
+    assert!(tx.update_review_batch(&batch(77)).is_err(), "批次不存在");
+    // 名额释放后可以加入另一个 open 批次
+    tx.insert_batch_members(&[member(b2.id, &a1, 0, false)])
+        .unwrap();
+    assert_eq!(tx.baseline(&a1).unwrap().unwrap().open_batch, Some(b2.id));
+
+    // 清除：成员行保留并脱离资源，按清除时的样子计数（抽中、pending 的计入 excluded）
+    tx.delete_asset(&a4).unwrap();
+    let c = counts(&mut tx);
+    assert_eq!(
+        (c.excluded, c.members),
+        (1, 4),
+        "成员行保留，仍计入 excluded"
+    );
+    let d4 = tx.batch_member(b1.id, &a4).unwrap().unwrap();
+    assert_eq!(
+        d4,
+        BatchMemberRecord {
+            detached: true,
+            ..m4.clone()
+        }
+    );
+    // 同一个文件再导入（同一个 asset_id、同样的修订）：脱离的行不是它的成员关系
+    import(&mut tx, &a4);
+    assert_eq!(tx.baseline(&a4).unwrap().unwrap().open_batch, None);
+    assert!(tx.pending_memberships(&a4).unwrap().is_empty());
+    assert_eq!(
+        counts(&mut tx).excluded,
+        1,
+        "资源又是 active，脱离的行仍计入"
+    );
+    tx.set_asset_status(
+        std::slice::from_ref(&a4),
+        AssetStatus::Active,
+        AssetStatus::Trashed,
+        t(9),
+    )
+    .unwrap();
+    tx.set_asset_status(
+        std::slice::from_ref(&a4),
+        AssetStatus::Trashed,
+        AssetStatus::Active,
+        t(9),
+    )
+    .unwrap();
+    assert_eq!(counts(&mut tx).excluded, 1, "进出回收站不改变脱离的行");
+    // 脱离的行不记录结论与缺陷，不能重新接上（`detached` 不经 update 写入）
+    for change in [
+        BatchMemberRecord {
+            verdict: Some(BatchVerdict::Pass),
+            verdict_revision: Some(2),
+            ..d4.clone()
+        },
+        BatchMemberRecord {
+            defect: true,
+            ..d4.clone()
+        },
+        BatchMemberRecord {
+            entry_revision: 2,
+            ..d4.clone()
+        },
+    ] {
+        assert!(tx.update_batch_member(&change).is_err(), "{change:?}");
+    }
+    tx.update_batch_member(&BatchMemberRecord {
+        detached: false,
+        ..d4.clone()
+    })
+    .unwrap();
+    assert_eq!(tx.batch_member(b1.id, &a4).unwrap(), Some(d4.clone()));
+    // 再导入的资源可以加入 open 批次；新成员不能是脱离的
+    assert!(
+        tx.insert_batch_members(&[BatchMemberRecord {
+            detached: true,
+            ..member(b2.id, &a4, 5, true)
+        }])
+        .is_err(),
+        "新成员不能是脱离的"
+    );
+    tx.insert_batch_members(&[member(b2.id, &a4, 5, true)])
+        .unwrap();
+    assert_eq!(tx.baseline(&a4).unwrap().unwrap().open_batch, Some(b2.id));
+    assert_eq!(tx.pending_memberships(&a4).unwrap(), [b2.id]);
+    assert_eq!(tx.review_batch(b2.id).unwrap().unwrap().counts.excluded, 0);
+    assert_eq!(counts(&mut tx).excluded, 1);
+    // 未抽中、还没有升级结果的成员被清除后再导入：仍是任务项（标题为空），只能记为 skipped
+    tx.delete_asset(&a3).unwrap();
+    import(&mut tx, &a3);
+    assert_eq!(
+        tx.batch_task_members(b1.id, MemberSet::Unpromoted).unwrap(),
+        [(a3.clone(), String::new())]
+    );
+    let d3 = tx.batch_member(b1.id, &a3).unwrap().unwrap();
+    assert!(d3.detached);
+    assert!(
+        tx.update_batch_member(&BatchMemberRecord {
+            promotion: Some(Promotion::Promoted),
+            ..d3.clone()
+        })
+        .is_err(),
+        "脱离的成员不升级"
+    );
+    let skipped = BatchMemberRecord {
+        promotion: Some(Promotion::Skipped),
+        ..d3.clone()
+    };
+    tx.update_batch_member(&skipped).unwrap();
+    assert_eq!(counts(&mut tx).skipped, 1);
+    assert!(tx.update_batch_member(&d3).is_err(), "skipped 之后不再改变");
+    tx.commit().unwrap();
 }

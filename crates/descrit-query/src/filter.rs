@@ -1,14 +1,56 @@
 //! 把 `AssetFilter` 翻译成 SQL 条件（资源表别名为 `a`，基准表别名为 `b`）。
+//!
+//! 词条条件（`tags_include` / `tags_exclude`）按等价与蕴含关系展开（`expand_term`）。总数的计算按条件选做法：
+//! - 只有状态类条件：对统计表 `library_counts` 求和；
+//! - 只有 status 与一个单一词条的 tags_include，或只有 status 与 tags_exclude：从词条一侧计数（`TermCount`）；
+//! - status、词条、基准上的条件（审核状态、protected、分级、待审提议、问题）与抽检批次的其它组合：每个条件读出
+//!   一个按 rid 排序的资源列表，在内存中归并（`RidCount`）——只做顺序的索引扫描，不逐行探查；
+//! - 其它：按资源逐行计数。
 
 use std::collections::BTreeSet;
 
 use descrit_domain::{
-    AssetFilter, AssetStatus, CollectionId, CollectionKind, search_fold, validate_term_name,
+    AssetBatchFilter, AssetFilter, AssetStatus, CollectionId, CollectionKind, search_fold,
+    validate_term_name,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::{QueryResult, data_err};
+
+/// 页面查询中词条条件改为逐行探查（`EXISTS`）的密度：含有这些词条的资源数（usage 之和）至少占全部资源的
+/// 1 / DENSE_DIVISOR。沿排序索引取一页时，命中密集的条件很快凑够一页，逐行探查 (rid, term_id) 主键只需几百次；
+/// 而 `rid IN (子查询)` 每次都要先把全部命中的资源建成临时索引（5 万个资源约 12 ms）。命中稀疏时相反。
+const DENSE_DIVISOR: i64 = 10;
+/// 逐行探查时每行要查的词条数上限（展开后的词条更多时仍用 `IN`）。
+const DENSE_MAX_TERMS: usize = 16;
+
+/// 一个词条条件展开后的词条，以及估计命中数用的 usage。
+#[derive(Debug, Clone)]
+pub struct TermSet {
+    /// 展开后的全部词条（页面查询用：usage 为 0 的词条也在其中，并发写入时不会漏掉刚用上的词条）
+    ids: BTreeSet<i64>,
+    /// 其中 usage > 0 的词条及其 usage（计数用）
+    used: Vec<(i64, i64)>,
+    /// 页面查询用逐行探查
+    dense: bool,
+}
+
+impl TermSet {
+    fn new(conn: &Connection, ids: BTreeSet<i64>, total_assets: i64) -> QueryResult<Self> {
+        let marks = vec!["?"; ids.len()].join(", ");
+        let used: Vec<(i64, i64)> = conn
+            .prepare(&format!(
+                "SELECT term_id, usage_count FROM terms WHERE term_id IN ({marks}) AND usage_count > 0
+                 ORDER BY term_id"
+            ))?
+            .query_map(params_from_iter(ids.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let usage: i64 = used.iter().map(|(_, u)| u).sum();
+        let dense = ids.len() <= DENSE_MAX_TERMS && usage * DENSE_DIVISOR >= total_assets.max(1);
+        Ok(Self { ids, used, dense })
+    }
+}
 
 /// 一组以 AND 连接的条件及其参数（按出现顺序绑定 `?`）。
 #[derive(Default, Debug)]
@@ -18,36 +60,47 @@ pub struct Where {
     /// 有条件引用了基准表 `b`
     pub baseline: bool,
     /// 请求本身的 tags_exclude（展开后的词条）：放在最后，计数时改为「总数 − 命中数」
-    excluded: Option<BTreeSet<i64>>,
+    excluded: Option<TermSet>,
     /// `clauses`（不含 `excluded`）只涉及资源状态、审核状态、protected 与待审提议时，与之等价的
     /// 统计表 `library_counts` 上的条件与参数：计数直接对该表求和。之后再加入任何条件都会清除它
     counts: Option<(String, Vec<Value>)>,
     /// 条件只有 status 与词条时从词条一侧计数（见 `TermCount`）；之后再加入任何条件都会清除它
     term_count: Option<TermCount>,
+    /// 条件只有 status、词条与基准上的条件时按资源列表归并计数（见 `RidCount`）；之后再加入任何条件都会清除它
+    rid_count: Option<RidCount>,
 }
 
 /// 只有 status 与词条条件时的计数方式。
 #[derive(Debug)]
 enum TermCount {
-    /// status 加一个 tags_include（展开后的词条）：总数就是含有这些词条之一的资源数
-    Include(AssetStatus, BTreeSet<i64>),
+    /// status 加一个 tags_include（展开后只有一个用到的词条）：总数就是含有这个词条的资源数
+    Include(AssetStatus, Vec<(i64, i64)>),
     /// status 加 tags_exclude：总数读统计表，命中数从词条一侧计数
     Exclude(AssetStatus),
 }
 
 #[derive(Debug)]
 struct Clause {
+    /// 计数、展开选择等访问全部匹配行的语句用的形式
     sql: String,
+    /// 页面查询（沿排序索引取够一页即停）用的形式；None 时与 `sql` 相同
+    page_sql: Option<String>,
     /// `a.status = ?`：所有排序索引都以 status 开头
     status: bool,
 }
 
 impl Where {
-    pub fn push(&mut self, clause: impl Into<String>, params: impl IntoIterator<Item = Value>) {
+    fn invalidate(&mut self) {
         self.counts = None;
         self.term_count = None;
+        self.rid_count = None;
+    }
+
+    pub fn push(&mut self, clause: impl Into<String>, params: impl IntoIterator<Item = Value>) {
+        self.invalidate();
         self.clauses.push(Clause {
             sql: clause.into(),
+            page_sql: None,
             status: false,
         });
         self.params.extend(params);
@@ -63,11 +116,23 @@ impl Where {
         self.push(clause, params);
     }
 
+    /// 资源（不）含有 `set` 中任一词条。
+    fn push_terms(&mut self, set: &TermSet, negate: bool) {
+        self.invalidate();
+        let (sql, page_sql, params) = term_clause(set, negate);
+        self.clauses.push(Clause {
+            sql,
+            page_sql,
+            status: false,
+        });
+        self.params.extend(params);
+    }
+
     pub fn push_status(&mut self, status: AssetStatus) {
-        self.counts = None;
-        self.term_count = None;
+        self.invalidate();
         self.clauses.push(Clause {
             sql: "a.status = ?".into(),
+            page_sql: None,
             status: true,
         });
         self.params.push(Value::from(status.as_str().to_string()));
@@ -75,21 +140,29 @@ impl Where {
 
     /// 按排序取一页：沿以 status 开头的排序索引走，取够一页就停。
     pub fn sql(&self) -> String {
-        self.with_excluded(self.render(false))
+        self.with_excluded(self.render(false, true), true)
     }
 
-    /// 与 `sql()` / `scan_sql()` 对应的参数。
+    /// 与 `sql()` / `scan_sql()` 对应的参数（两种形式的参数相同）。
     pub fn params(&self) -> Vec<Value> {
         let mut out = self.params.clone();
-        if let Some(ids) = &self.excluded {
-            out.extend(tag_clause(ids, true).1);
+        if let Some(set) = &self.excluded {
+            out.extend(term_clause(set, true).2);
         }
         out
     }
 
-    fn with_excluded(&self, sql: String) -> String {
+    fn with_excluded(&self, sql: String, page: bool) -> String {
         match &self.excluded {
-            Some(ids) => format!("{sql} AND {}", tag_clause(ids, true).0),
+            Some(set) => {
+                let (scan, page_form, _) = term_clause(set, true);
+                let clause = if page {
+                    page_form.unwrap_or(scan)
+                } else {
+                    scan
+                };
+                format!("{sql} AND {clause}")
+            }
             None => sql,
         }
     }
@@ -99,10 +172,13 @@ impl Where {
     ///
     /// 除排除条件外只有状态类条件时，「总数」直接读统计表，与资源数无关。
     pub fn count(&self, conn: &Connection) -> QueryResult<u64> {
-        if let Some(TermCount::Include(status, ids)) = &self.term_count {
-            return Ok(count_with_terms(conn, *status, ids)?.max(0) as u64);
+        if let Some(plan) = &self.rid_count {
+            return plan.count(conn);
         }
-        let base = self.render(self.clauses.iter().any(|c| !c.status));
+        if let Some(TermCount::Include(status, used)) = &self.term_count {
+            return Ok(count_with_terms(conn, *status, used)?.max(0) as u64);
+        }
+        let base = self.render(self.clauses.iter().any(|c| !c.status), false);
         let total: i64 = match &self.counts {
             Some((clause, params)) => conn
                 .prepare_cached(&format!(
@@ -119,13 +195,13 @@ impl Where {
         if total < 0 {
             return Err(data_err(format!("negative count {total}")));
         }
-        let Some(ids) = &self.excluded else {
+        let Some(set) = &self.excluded else {
             return Ok(total as u64);
         };
         let hit: i64 = match &self.term_count {
-            Some(TermCount::Exclude(status)) => count_with_terms(conn, *status, ids)?,
+            Some(TermCount::Exclude(status)) => count_with_terms(conn, *status, &set.used)?,
             _ => {
-                let (clause, ids) = tag_clause(ids, false);
+                let (clause, _, ids) = term_clause(set, false);
                 let mut params = self.params.clone();
                 params.extend(ids);
                 conn.prepare_cached(&format!(
@@ -144,7 +220,10 @@ impl Where {
     /// 写成 `+a.status` 让 SQLite 改为顺序扫描表（10 万行：约 14ms，回表约 130ms）。
     /// 集合成员条件（`a.asset_id IN (...)`）仍可走主键。
     pub fn scan_sql(&self) -> String {
-        self.with_excluded(self.render(self.clauses.iter().any(|c| !c.status)))
+        self.with_excluded(
+            self.render(self.clauses.iter().any(|c| !c.status), false),
+            false,
+        )
     }
 
     /// 计数与展开选择时的 FROM 子句：只有条件引用了基准时才连接基准表。连接时先按整数键顺序扫描基准表、
@@ -157,17 +236,21 @@ impl Where {
         }
     }
 
-    fn render(&self, unindexed_status: bool) -> String {
+    fn render(&self, unindexed_status: bool, page: bool) -> String {
         if self.clauses.is_empty() {
             return "1".to_string();
         }
         self.clauses
             .iter()
             .map(|c| {
+                let sql = match (&c.page_sql, page) {
+                    (Some(p), true) => p,
+                    _ => &c.sql,
+                };
                 if c.status && unindexed_status {
-                    format!("+{}", c.sql)
+                    format!("+{sql}")
                 } else {
-                    c.sql.clone()
+                    sql.clone()
                 }
             })
             .collect::<Vec<_>>()
@@ -177,47 +260,317 @@ impl Where {
 
 /// 请求筛选：status 缺省为 active。
 pub fn request_filter(conn: &Connection, filter: &AssetFilter) -> QueryResult<Where> {
+    let total_assets: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(n), 0) FROM library_counts")?
+        .query_row([], |r| r.get(0))?;
     let mut w = Where::default();
-    w.push_status(filter.status.unwrap_or(AssetStatus::Active));
-    let excluded = push_conditions(conn, filter, &mut Vec::new(), &mut w)?;
-    w.excluded = excluded;
+    let status = filter.status.unwrap_or(AssetStatus::Active);
+    w.push_status(status);
+    let sets = push_conditions(conn, filter, &mut Vec::new(), &mut w, total_assets)?;
+    w.excluded = sets.excluded.clone();
     // 排除条件不在 clauses 中（计数时另外减去），统计表上的条件同样不含它
     w.counts = counts_clause(&AssetFilter {
         tags_exclude: None,
         ..filter.clone()
     });
-    w.term_count = term_count(conn, filter, w.excluded.is_some())?;
+    let plan = count_plan(filter, status, &sets);
+    match plan {
+        CountPlan::Rows => {}
+        CountPlan::Term(t) => w.term_count = Some(t),
+        CountPlan::Rids(r) => w.rid_count = Some(r),
+    }
     Ok(w)
 }
 
-/// 筛选只含 status 与词条条件（一个 tags_include，或只有 tags_exclude）时，按词条一侧计数的方式。
-fn term_count(
-    conn: &Connection,
-    f: &AssetFilter,
-    has_excluded: bool,
-) -> QueryResult<Option<TermCount>> {
+/// 词条条件展开后的结果（`push_conditions` 的返回值）。
+#[derive(Debug, Default)]
+struct TermSets {
+    /// 每个 tags_include 一项；None 表示名称无法解析（不命中任何资源）
+    includes: Vec<Option<TermSet>>,
+    /// tags_exclude 展开后的并集；没有可以解析的名称时为 None
+    excluded: Option<TermSet>,
+}
+
+enum CountPlan {
+    /// 按资源逐行计数（或统计表）
+    Rows,
+    Term(TermCount),
+    Rids(RidCount),
+}
+
+/// 计数的做法（见模块说明）。
+fn count_plan(f: &AssetFilter, status: AssetStatus, sets: &TermSets) -> CountPlan {
+    let covered = AssetFilter {
+        status: f.status,
+        tags_include: f.tags_include.clone(),
+        tags_exclude: f.tags_exclude.clone(),
+        review_states: f.review_states.clone(),
+        protected: f.protected,
+        ratings: f.ratings.clone(),
+        has_pending_proposals: f.has_pending_proposals,
+        has_issues: f.has_issues,
+        review_batch: f.review_batch.clone(),
+        ..AssetFilter::default()
+    };
+    if covered != *f {
+        return CountPlan::Rows;
+    }
     let bare = AssetFilter {
         status: f.status,
         tags_include: f.tags_include.clone(),
         tags_exclude: f.tags_exclude.clone(),
         ..AssetFilter::default()
     };
-    if bare != *f {
-        return Ok(None);
+    let conds = baseline_conditions(f);
+    let has_excluded = sets.excluded.is_some();
+    if bare == *f {
+        match sets.includes.as_slice() {
+            // 展开后只有一个用到的词条时 COUNT(*) 走索引最便宜；多个时 COUNT(DISTINCT) 要去重十几万行，改为归并
+            [] if sets.excluded.as_ref().is_some_and(|e| e.used.len() <= 1) => {
+                return CountPlan::Term(TermCount::Exclude(status));
+            }
+            [] => return CountPlan::Rows,                      // 统计表
+            [None] if !has_excluded => return CountPlan::Rows, // 条件为 0，按资源计数同样便宜
+            [Some(set)] if !has_excluded && set.used.len() <= 1 => {
+                return CountPlan::Term(TermCount::Include(status, set.used.clone()));
+            }
+            _ => {}
+        }
+    } else if sets.includes.is_empty()
+        && !has_excluded
+        && f.ratings.as_ref().is_none_or(Vec::is_empty)
+        && f.review_batch.is_none()
+    {
+        return CountPlan::Rows; // 统计表
     }
-    let status = f.status.unwrap_or(AssetStatus::Active);
-    let include = f.tags_include.as_deref().unwrap_or_default();
-    Ok(match include {
-        [] if has_excluded => Some(TermCount::Exclude(status)),
-        [name] if !has_excluded => match resolve_name(conn, name)? {
-            Some(id) => Some(TermCount::Include(status, implying_closure(conn, id)?)),
-            None => None, // 条件为 0，按资源计数同样便宜
+    let batch = match &f.review_batch {
+        Some(b) => match batch_members_clause(b) {
+            Some(clause) => Some(clause),
+            None => return CountPlan::Rows, // 条件为 0，按资源计数同样便宜
         },
-        _ => None,
+        None => None,
+    };
+    CountPlan::Rids(RidCount {
+        status,
+        includes: sets.includes.clone(),
+        excluded: sets.excluded.clone(),
+        conditions: conds,
+        batch,
     })
 }
 
-/// 状态为 `status`、含有 `ids` 中任一词条的资源数。两种做法按规模选：
+/// 基准上的条件（审核状态、protected、分级、待审提议、问题），用于 `RidCount` 读出资源列表；没有时为 None。
+fn baseline_conditions(f: &AssetFilter) -> Option<(String, Vec<Value>)> {
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+    if let Some(states) = f.review_states.as_ref().filter(|s| !s.is_empty()) {
+        clauses.push(format!(
+            "b.review_state IN ({})",
+            vec!["?"; states.len()].join(", ")
+        ));
+        params.extend(states.iter().map(|s| Value::from(s.as_str().to_string())));
+    }
+    if let Some(protected) = f.protected {
+        clauses.push("b.protected = ?".into());
+        params.push(Value::Integer(i64::from(protected)));
+    }
+    if let Some(ratings) = f.ratings.as_ref().filter(|r| !r.is_empty()) {
+        clauses.push(format!(
+            "b.rating IN ({})",
+            vec!["?"; ratings.len()].join(", ")
+        ));
+        params.extend(ratings.iter().map(|r| Value::from(r.as_str().to_string())));
+    }
+    if let Some(pending) = f.has_pending_proposals {
+        clauses.push(
+            if pending {
+                "b.pending_proposals > 0"
+            } else {
+                "b.pending_proposals = 0"
+            }
+            .into(),
+        );
+    }
+    if let Some(issues) = f.has_issues {
+        clauses.push(
+            if issues {
+                "b.open_issues > 0"
+            } else {
+                "b.open_issues = 0"
+            }
+            .into(),
+        );
+    }
+    (!clauses.is_empty()).then(|| (clauses.join(" AND "), params))
+}
+
+/// 按资源列表归并计数：每个 tags_include、基准上的条件各读出一个按 rid 排序的资源列表（顺序的索引或表扫描），
+/// 取交集；status 为 active 时减去不是 active 的资源（回收站通常很小），其它状态时与该状态的资源取交集；
+/// 最后减去含有排除词条的资源。代价与各列表的长度之和成正比（10 万资源中 5 万个命中的词条约 5 ms），
+/// 不随条件的组合变成逐行探查。
+#[derive(Debug)]
+struct RidCount {
+    status: AssetStatus,
+    includes: Vec<Option<TermSet>>,
+    excluded: Option<TermSet>,
+    conditions: Option<(String, Vec<Value>)>,
+    /// 批次成员的条件（`batch_members_clause`）：成员按 asset_id 连接资源取 rid，再排序
+    batch: Option<(String, Vec<Value>)>,
+}
+
+/// 读出一列 rid（语句的第一列）。
+fn rid_list(conn: &Connection, sql: &str, params: &[Value]) -> QueryResult<Vec<i64>> {
+    let mut st = conn.prepare_cached(sql)?;
+    let mut rows = st.query(params_from_iter(params.iter()))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(r.get(0)?);
+    }
+    Ok(out)
+}
+
+/// 含有这些词条之一的资源（按 rid 升序、不重复）。投影 `baseline_terms` 的 (term_id, rid) 索引让每个词条的
+/// rid 本来有序；多个词条时排序去重。
+fn term_rids(conn: &Connection, used: &[(i64, i64)]) -> QueryResult<Vec<i64>> {
+    let ids: Vec<Value> = used.iter().map(|(i, _)| Value::Integer(*i)).collect();
+    let marks = vec!["?"; ids.len()].join(", ");
+    let mut out = rid_list(
+        conn,
+        &format!("SELECT rid FROM baseline_terms WHERE term_id IN ({marks})"),
+        &ids,
+    )?;
+    if used.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// 有序列表的交集。
+fn intersect(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::with_capacity(a.len().min(b.len()));
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 有序列表的差集 a − b。
+fn minus(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let mut j = 0;
+    let mut out = Vec::with_capacity(a.len());
+    for x in a {
+        while j < b.len() && b[j] < *x {
+            j += 1;
+        }
+        if j >= b.len() || b[j] != *x {
+            out.push(*x);
+        }
+    }
+    out
+}
+
+impl RidCount {
+    /// 只留下状态为 `self.status` 的资源：active 时减去不是 active 的（回收站通常很小），其它状态时与该状态的
+    /// 资源取交集。
+    fn with_status(
+        &self,
+        conn: &Connection,
+        acc: Vec<i64>,
+        status: &Value,
+    ) -> QueryResult<Vec<i64>> {
+        // 列出其它状态而不写 `<> 'active'`：后者不能走以 status 开头的索引
+        Ok(if self.status == AssetStatus::Active {
+            let other = rid_list(
+                conn,
+                "SELECT rid FROM assets WHERE status IN ('trashed', 'purged') ORDER BY rid",
+                &[],
+            )?;
+            minus(&acc, &other)
+        } else {
+            let same = rid_list(
+                conn,
+                "SELECT rid FROM assets WHERE status = ? ORDER BY rid",
+                std::slice::from_ref(status),
+            )?;
+            intersect(&acc, &same)
+        })
+    }
+
+    fn count(&self, conn: &Connection) -> QueryResult<u64> {
+        let mut lists: Vec<Vec<i64>> = Vec::new();
+        for set in &self.includes {
+            match set {
+                Some(set) if !set.used.is_empty() => lists.push(term_rids(conn, &set.used)?),
+                // 无法解析的名称、或展开后的词条都没有资源使用
+                _ => return Ok(0),
+            }
+        }
+        if let Some((clause, params)) = &self.conditions {
+            lists.push(rid_list(
+                conn,
+                &format!("SELECT b.rid FROM baselines b WHERE {clause} ORDER BY b.rid"),
+                params,
+            )?);
+        }
+        if let Some((clause, params)) = &self.batch {
+            lists.push(rid_list(
+                conn,
+                &format!(
+                    "SELECT a.rid FROM review_batch_members m CROSS JOIN assets a ON a.asset_id = m.asset_id
+                      WHERE {clause} ORDER BY a.rid"
+                ),
+                params,
+            )?);
+        }
+        let status = Value::from(self.status.as_str().to_string());
+        if lists.is_empty() {
+            // 只有 status 与 tags_exclude：总数读统计表，减去含有排除词条、状态相同的资源数
+            let total: i64 = conn
+                .prepare_cached("SELECT COALESCE(SUM(n), 0) FROM library_counts WHERE status = ?")?
+                .query_row([&status], |r| r.get(0))?;
+            let hit = match self.excluded.as_ref().filter(|s| !s.used.is_empty()) {
+                Some(set) => self
+                    .with_status(conn, term_rids(conn, &set.used)?, &status)?
+                    .len(),
+                None => 0,
+            };
+            return Ok((total.max(0) as u64).saturating_sub(hit as u64));
+        }
+        let mut acc = match lists.len() {
+            0 => unreachable!("handled above"),
+            _ => {
+                lists.sort_by_key(Vec::len);
+                let mut acc = lists.swap_remove(0);
+                for l in &lists {
+                    if acc.is_empty() {
+                        break;
+                    }
+                    acc = intersect(&acc, l);
+                }
+                if acc.is_empty() {
+                    return Ok(0);
+                }
+                self.with_status(conn, acc, &status)?
+            }
+        };
+        if let Some(set) = self.excluded.as_ref().filter(|s| !s.used.is_empty()) {
+            acc = minus(&acc, &term_rids(conn, &set.used)?);
+        }
+        Ok(acc.len() as u64)
+    }
+}
+
+/// 状态为 `status`、含有 `used` 中任一词条的资源数（`used` 为 usage > 0 的词条及其 usage）。两种做法按规模选：
 /// - 命中少（各词条 usage 之和不超过要排除的那部分资源数）：逐个命中的资源取资源行检查 status；
 /// - 命中多：从词条一侧计数（投影 `baseline_terms` 按 (term_id, rid) 有索引），不必为每个命中的资源取一次
 ///   资源行。active 时为「全部 − 不是 active 的」（回收站通常很小），其它状态只在该状态的资源中计数。
@@ -226,16 +579,8 @@ fn term_count(
 fn count_with_terms(
     conn: &Connection,
     status: AssetStatus,
-    ids: &BTreeSet<i64>,
+    used: &[(i64, i64)],
 ) -> QueryResult<i64> {
-    // 没有资源使用的词条（usage_count = 0，例如刚建的蕴含词条）不参与；usage 之和是命中数的上界
-    let marks = vec!["?"; ids.len()].join(", ");
-    let used: Vec<(i64, i64)> = conn
-        .prepare(&format!(
-            "SELECT term_id, usage_count FROM terms WHERE term_id IN ({marks}) AND usage_count > 0"
-        ))?
-        .query_map(params_from_iter(ids.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
     if used.is_empty() {
         return Ok(0);
     }
@@ -294,7 +639,8 @@ fn count_with_terms(
     }
 }
 
-/// 筛选只含 status、review_states、protected、has_pending_proposals 时，`library_counts` 上的等价条件。
+/// 筛选只含 status、review_states、protected、has_pending_proposals、has_issues 时，`library_counts` 上的
+/// 等价条件。
 /// 其它任何条件（包括空数组）都返回 None，由 `Where::count` 按资源计数。
 fn counts_clause(f: &AssetFilter) -> Option<(String, Vec<Value>)> {
     let covered = AssetFilter {
@@ -302,6 +648,7 @@ fn counts_clause(f: &AssetFilter) -> Option<(String, Vec<Value>)> {
         review_states: f.review_states.clone(),
         protected: f.protected,
         has_pending_proposals: f.has_pending_proposals,
+        has_issues: f.has_issues,
         ..AssetFilter::default()
     };
     if covered != *f {
@@ -325,6 +672,10 @@ fn counts_clause(f: &AssetFilter) -> Option<(String, Vec<Value>)> {
         clauses.push("pending = ?".into());
         params.push(Value::Integer(i64::from(pending)));
     }
+    if let Some(issues) = f.has_issues {
+        clauses.push("issues = ?".into());
+        params.push(Value::Integer(i64::from(issues)));
+    }
     Some((clauses.join(" AND "), params))
 }
 
@@ -334,13 +685,13 @@ fn saved_filter(
     filter: &AssetFilter,
     visited: &mut Vec<CollectionId>,
     w: &mut Where,
+    total_assets: i64,
 ) -> QueryResult<()> {
     if let Some(status) = filter.status {
         w.push_status(status);
     }
-    if let Some(excluded) = push_conditions(conn, filter, visited, w)? {
-        let (sql, params) = tag_clause(&excluded, true);
-        w.push(sql, params);
+    if let Some(excluded) = push_conditions(conn, filter, visited, w, total_assets)?.excluded {
+        w.push_terms(&excluded, true);
     }
     Ok(())
 }
@@ -351,6 +702,19 @@ pub fn push_collection(
     id: CollectionId,
     visited: &mut Vec<CollectionId>,
     w: &mut Where,
+) -> QueryResult<()> {
+    let total_assets: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(n), 0) FROM library_counts")?
+        .query_row([], |r| r.get(0))?;
+    collection_clause(conn, id, visited, w, total_assets)
+}
+
+fn collection_clause(
+    conn: &Connection,
+    id: CollectionId,
+    visited: &mut Vec<CollectionId>,
+    w: &mut Where,
+    total_assets: i64,
 ) -> QueryResult<()> {
     let row: Option<(String, Option<String>)> = conn
         .prepare_cached("SELECT kind, query_json FROM collections WHERE collection_id = ?1")?
@@ -373,7 +737,7 @@ pub fn push_collection(
             visited.push(id);
             let saved: AssetFilter =
                 serde_json::from_str(query_json.as_deref().unwrap_or("{}")).map_err(data_err)?;
-            saved_filter(conn, &saved, visited, w)?;
+            saved_filter(conn, &saved, visited, w, total_assets)?;
         }
         None => return Err(data_err(format!("collection kind {kind}"))),
     }
@@ -395,44 +759,75 @@ pub fn resolve_name(conn: &Connection, raw: &str) -> QueryResult<Option<i64>> {
     Ok(id)
 }
 
-/// 按蕴含关系展开：{T} ∪ {X | X 直接或间接蕴含 T}。
-pub fn implying_closure(conn: &Connection, term: i64) -> QueryResult<BTreeSet<i64>> {
-    let mut st =
+/// 筛选的展开（契约 `AssetFilter.tags_include`）：与 `term` 等价（同一等价组）的全部资源库词条，以及（直接或
+/// 间接）蕴含它们的词条；蕴含关系在等价类之间计算——X 蕴含 Y 视为 X 所在的类蕴含 Y 所在的类，所以每加入一个
+/// 词条都连同它所在类的资源库词条一起加入。
+pub fn expand_term(conn: &Connection, term: i64) -> QueryResult<BTreeSet<i64>> {
+    let mut implying =
         conn.prepare_cached("SELECT term_id FROM term_implications WHERE implied_id = ?1")?;
-    let mut seen = BTreeSet::from([term]);
-    let mut stack = vec![term];
+    let mut class = conn.prepare_cached(
+        "SELECT l.term_id FROM equivalence_members m
+         JOIN equivalence_members l ON l.group_id = m.group_id AND l.term_id IS NOT NULL
+         WHERE m.term_id = ?1",
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut stack = Vec::new();
+    let mut add = |t: i64, seen: &mut BTreeSet<i64>, stack: &mut Vec<i64>| -> QueryResult<()> {
+        if !seen.insert(t) {
+            return Ok(());
+        }
+        stack.push(t);
+        for m in class.query_map([t], |r| r.get::<_, i64>(0))? {
+            let m = m?;
+            if seen.insert(m) {
+                stack.push(m);
+            }
+        }
+        Ok(())
+    };
+    add(term, &mut seen, &mut stack)?;
     while let Some(t) = stack.pop() {
-        let next = st
+        let next = implying
             .query_map([t], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for n in next {
-            if seen.insert(n) {
-                stack.push(n);
-            }
+            add(n, &mut seen, &mut stack)?;
         }
     }
     Ok(seen)
 }
 
-/// `a.rid [NOT] IN (含有这些词条之一的资源)`：非关联子查询只执行一次，按整数键匹配。
-pub fn tag_clause(ids: &BTreeSet<i64>, negate: bool) -> (String, Vec<Value>) {
-    let marks = vec!["?"; ids.len()].join(", ");
+/// 资源（不）含有 `set` 中任一词条：计数与展开选择用 `a.rid [NOT] IN (非关联子查询)`（只执行一次，按整数键
+/// 匹配）；页面查询在命中密集时改为逐行探查 (rid, term_id) 主键。两种形式的参数相同。
+fn term_clause(set: &TermSet, negate: bool) -> (String, Option<String>, Vec<Value>) {
+    let marks = vec!["?"; set.ids.len()].join(", ");
     let op = if negate { "NOT IN" } else { "IN" };
+    let scan =
+        format!("a.rid {op} (SELECT bt.rid FROM baseline_terms bt WHERE bt.term_id IN ({marks}))");
+    let page = set.dense.then(|| {
+        let not = if negate { "NOT " } else { "" };
+        format!(
+            "{not}EXISTS (SELECT 1 FROM baseline_terms x WHERE x.rid = a.rid AND x.term_id IN ({marks}))"
+        )
+    });
     (
-        format!("a.rid {op} (SELECT bt.rid FROM baseline_terms bt WHERE bt.term_id IN ({marks}))"),
-        ids.iter().map(|i| Value::Integer(*i)).collect(),
+        scan,
+        page,
+        set.ids.iter().map(|i| Value::Integer(*i)).collect(),
     )
 }
 
-/// 推入除 tags_exclude 之外的条件；返回 tags_exclude 展开后的词条（没有时为 None），由调用方放在最后。
+/// 推入除 tags_exclude 之外的条件（词条条件放在最后）；返回各词条条件展开后的结果，tags_exclude 由调用方放在
+/// 最后。
 fn push_conditions(
     conn: &Connection,
     f: &AssetFilter,
     visited: &mut Vec<CollectionId>,
     w: &mut Where,
-) -> QueryResult<Option<BTreeSet<i64>>> {
+    total_assets: i64,
+) -> QueryResult<TermSets> {
     if let Some(id) = f.collection_id {
-        push_collection(conn, id, visited, w)?;
+        collection_clause(conn, id, visited, w, total_assets)?;
     }
     if let Some(text) = f.text.as_deref().filter(|t| !t.is_empty()) {
         let pattern = Value::from(like_pattern(&search_fold(text)));
@@ -479,21 +874,24 @@ fn push_conditions(
             [],
         );
     }
-    // 每个包含条件都必须命中（按蕴含展开）；无法解析的名称不命中任何资源
-    for name in f.tags_include.iter().flatten() {
-        match resolve_name(conn, name)? {
-            Some(id) => {
-                let (sql, params) = tag_clause(&implying_closure(conn, id)?, false);
-                w.push(sql, params);
-            }
-            None => w.push("0", []),
-        }
+    if let Some(issues) = f.has_issues {
+        // 部分索引 baselines_issues 只含有 open 问题的资源
+        let op = if issues { "IN" } else { "NOT IN" };
+        w.push(
+            format!("a.rid {op} (SELECT p.rid FROM baselines p WHERE p.open_issues > 0)"),
+            [],
+        );
     }
-    // 任一排除条件命中的资源被排除；无法解析的名称不排除任何资源
-    let mut excluded = BTreeSet::new();
-    for name in f.tags_exclude.iter().flatten() {
-        if let Some(id) = resolve_name(conn, name)? {
-            excluded.extend(implying_closure(conn, id)?);
+    if let Some(batch) = &f.review_batch {
+        // 批次的成员（沿成员表的筛选索引，非关联子查询只执行一次）；批次不存在时不命中任何资源
+        match batch_members_clause(batch) {
+            Some((clause, params)) => w.push(
+                format!(
+                    "a.asset_id IN (SELECT m.asset_id FROM review_batch_members m WHERE {clause})"
+                ),
+                params,
+            ),
+            None => w.push("0", []),
         }
     }
     if let Some(after) = f.imported_after {
@@ -508,7 +906,64 @@ fn push_conditions(
     if let Some(min) = f.min_height {
         w.push("a.height >= ?", [Value::from(i64::from(min))]);
     }
-    Ok((!excluded.is_empty()).then_some(excluded))
+    // 每个包含条件都必须命中（按等价与蕴含展开）；无法解析的名称不命中任何资源。逐行探查的（密集的）放在
+    // 最后：前面的条件先排除的行不必探查
+    let mut sets = TermSets::default();
+    for name in f.tags_include.iter().flatten() {
+        let set = match resolve_name(conn, name)? {
+            Some(id) => Some(TermSet::new(conn, expand_term(conn, id)?, total_assets)?),
+            None => None,
+        };
+        sets.includes.push(set);
+    }
+    if sets.includes.iter().any(Option::is_none) {
+        w.push("0", []);
+    }
+    let mut ordered: Vec<&TermSet> = sets.includes.iter().flatten().collect();
+    ordered.sort_by_key(|s| s.dense);
+    for set in ordered {
+        w.push_terms(set, false);
+    }
+    // 任一排除条件命中的资源被排除；无法解析的名称不排除任何资源
+    let mut excluded = BTreeSet::new();
+    for name in f.tags_exclude.iter().flatten() {
+        if let Some(id) = resolve_name(conn, name)? {
+            excluded.extend(expand_term(conn, id)?);
+        }
+    }
+    if !excluded.is_empty() {
+        sets.excluded = Some(TermSet::new(conn, excluded, total_assets)?);
+    }
+    Ok(sets)
+}
+
+/// `AssetFilter.review_batch` 的成员条件（成员表 `review_batch_members m` 上，沿它的筛选索引）与参数；不可能命中
+/// 时（只要未抽中的成员、却又限定了结论）为 None。脱离的成员行（资源被清除过）不算：同一个文件再导入的资源从未
+/// 加入这个批次。
+fn batch_members_clause(batch: &AssetBatchFilter) -> Option<(String, Vec<Value>)> {
+    let mut sql = "m.batch_id = ? AND m.purged = 0".to_string();
+    let mut params = vec![Value::from(batch.batch_id.to_string())];
+    if batch.verdicts.is_empty() {
+        if let Some(sampled) = batch.sampled {
+            sql.push_str(" AND m.sampled = ?");
+            params.push(Value::Integer(i64::from(sampled)));
+        }
+    } else {
+        if batch.sampled == Some(false) {
+            return None;
+        }
+        sql.push_str(&format!(
+            " AND m.sampled = 1 AND m.verdict IN ({})",
+            vec!["?"; batch.verdicts.len()].join(", ")
+        ));
+        params.extend(
+            batch
+                .verdicts
+                .iter()
+                .map(|v| Value::from(v.as_str().to_string())),
+        );
+    }
+    Some((sql, params))
 }
 
 /// 包含匹配的 LIKE 模式（转义通配符）；调用方先对搜索词做 search_fold。

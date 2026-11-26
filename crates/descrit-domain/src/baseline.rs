@@ -373,13 +373,16 @@ pub enum RevisionAction {
     Revert,
     Clear,
     BatchPass,
-    BatchFail,
+    /// 抽检批次撤销后回到 draft
+    BatchRevoke,
+    /// 「统一资源库中的词条记录」把等价词条改写为代表词条（状态不变）
+    TermUnify,
     Derive,
     Rederive,
 }
 
 impl RevisionAction {
-    pub const ALL: [RevisionAction; 10] = [
+    pub const ALL: [RevisionAction; 11] = [
         Self::AutoFill,
         Self::Verify,
         Self::Edit,
@@ -387,7 +390,8 @@ impl RevisionAction {
         Self::Revert,
         Self::Clear,
         Self::BatchPass,
-        Self::BatchFail,
+        Self::BatchRevoke,
+        Self::TermUnify,
         Self::Derive,
         Self::Rederive,
     ];
@@ -401,7 +405,8 @@ impl RevisionAction {
             Self::Revert => "revert",
             Self::Clear => "clear",
             Self::BatchPass => "batch_pass",
-            Self::BatchFail => "batch_fail",
+            Self::BatchRevoke => "batch_revoke",
+            Self::TermUnify => "term_unify",
             Self::Derive => "derive",
             Self::Rederive => "rederive",
         }
@@ -420,6 +425,9 @@ pub enum CommitKind {
     Revert,
     Clear,
     AutoFill,
+    /// 「统一资源库中的词条记录」：由用户发起，把等价词条改写为代表词条；审核状态与 protected 不变
+    /// （`term_unify`）。不经过人工提交的用例，不记录批次结论，不算事后缺陷
+    Unify,
 }
 
 /// 提交后的状态与记录的动作。
@@ -467,6 +475,12 @@ pub fn transition(
                 action: RevisionAction::AutoFill,
             }
         }
+        // 统一只把词条换成同组的代表词条，不会使内容变空；状态与 protected 不变
+        CommitKind::Unify => Transition {
+            state,
+            protected,
+            action: RevisionAction::TermUnify,
+        },
         _ if empty => cleared,
         CommitKind::Clear => cleared,
         CommitKind::Verify => Transition {
@@ -735,5 +749,19 @@ mod tests {
             t(AutoFill, Draft, false, true).unwrap(),
             (Empty, false, RevisionAction::AutoFill)
         );
+        // 统一：每种状态（含 protected 的草稿与 sampled）都保持状态与 protected
+        for (s, p) in [
+            (Draft, false),
+            (Draft, true),
+            (Derived, false),
+            (Sampled, false),
+            (Verified, false),
+        ] {
+            assert_eq!(
+                t(Unify, s, p, false).unwrap(),
+                (s, p, RevisionAction::TermUnify),
+                "{s:?} {p}"
+            );
+        }
     }
 }

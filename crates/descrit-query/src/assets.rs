@@ -18,7 +18,8 @@ use crate::{
 };
 
 const SUMMARY_COLUMNS: &str = "a.asset_id, a.mime, a.width, a.height, a.byte_size, a.title, a.origin, a.status, a.imported_at, a.trashed_at, \
-     b.review_state, b.protected, b.revision, b.rating, b.tag_count, b.pending_proposals, b.tags_preview";
+     b.review_state, b.protected, b.revision, b.rating, b.tag_count, b.pending_proposals, b.tags_preview, \
+     b.open_issues";
 
 /// 资源与基准（每个资源都有一行基准，按整数键连接）。
 const SUMMARY_FROM: &str = "assets a JOIN baselines b ON b.rid = a.rid";
@@ -120,7 +121,7 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AssetSummary> {
         tag_count: row.get::<_, i64>(14)? as u64,
         tags_preview: serde_json::from_str(&preview).map_err(conversion)?,
         pending_proposals: row.get::<_, i64>(15)? as u64,
-        issue_count: 0,
+        issue_count: row.get::<_, i64>(17)? as u64,
     })
 }
 
@@ -144,7 +145,7 @@ impl Queries {
                 with_pending_proposals: 0,
             };
             let mut st = conn.prepare_cached(
-                "SELECT status, review_state, protected, pending, n FROM library_counts WHERE n <> 0",
+                "SELECT status, review_state, protected, pending, issues, n FROM library_counts WHERE n <> 0",
             )?;
             let mut rows = st.query([])?;
             while let Some(row) = rows.next()? {
@@ -152,7 +153,8 @@ impl Queries {
                 let state: String = row.get(1)?;
                 let protected: bool = row.get(2)?;
                 let pending: bool = row.get(3)?;
-                let n: i64 = row.get(4)?;
+                let issues: bool = row.get(4)?;
+                let n: i64 = row.get(5)?;
                 let n = u64::try_from(n).map_err(|_| {
                     data_err(format!("library count {status}/{state} is negative: {n}"))
                 })?;
@@ -178,6 +180,9 @@ impl Queries {
                 }
                 if pending {
                     stats.with_pending_proposals += n;
+                }
+                if issues {
+                    stats.with_issues += n;
                 }
             }
             Ok(stats)
@@ -324,6 +329,22 @@ impl Queries {
     }
 
     /// 资源的媒体格式（不存在时为 None），供媒体接口使用。
+    /// 下载原图要用的格式与标题（含回收站中的资源）。
+    pub fn asset_media_and_title(&self, id: &AssetId) -> QueryResult<Option<(MediaType, String)>> {
+        self.with(|conn| {
+            let row: Option<(String, String)> = conn
+                .prepare_cached("SELECT mime, title FROM assets WHERE asset_id = ?1")?
+                .query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            row.map(|(m, title)| {
+                MediaType::from_mime(&m)
+                    .map(|media| (media, title))
+                    .ok_or_else(|| data_err(format!("mime {m}")))
+            })
+            .transpose()
+        })
+    }
+
     pub fn asset_media(&self, id: &AssetId) -> QueryResult<Option<MediaType>> {
         self.with(|conn| {
             let mime: Option<String> = conn

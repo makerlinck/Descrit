@@ -178,6 +178,7 @@ fn patch_aliases_traits_and_implications() {
         add_aliases: add.iter().map(|s| s.to_string()).collect(),
         remove_aliases: remove.iter().map(|s| s.to_string()).collect(),
         implies,
+        ..TermPatch::default()
     };
     h.app
         .patch_term(long, patch(&["longhair"], &["missing"], None))
@@ -225,63 +226,6 @@ fn patch_aliases_traits_and_implications() {
         .patch_term(long, patch(&[], &["longhair"], None))
         .unwrap();
     assert!(!h.state().aliases.contains_key("longhair"));
-}
-
-/// 模型标签表只在首个标注任务开始时自动导入；同一标签表只导入一次；标签表变化后再次导入。
-#[test]
-fn tag_table_is_imported_once_when_the_first_annotate_job_starts() {
-    let h = Harness::new();
-    let a = h.seed_asset(1);
-    // 导入之前，提交中的词表外名称建为 unknown
-    h.app
-        .commit_baseline(&a, verify(0, tags(&["alice"])))
-        .unwrap();
-    assert_eq!(
-        h.state().terms[&h.term_id("alice").unwrap()].category,
-        TermCategory::Unknown
-    );
-    // 修改设置不触发导入
-    no_autofill(&h);
-    assert_eq!(h.state().terms.len(), 1);
-    let first = annotate(&h, std::slice::from_ref(&a), run(None, None));
-    assert_eq!(h.state().terms.len(), 1, "提交任务时不导入");
-    h.run_all();
-    let JobResult::Annotate { imported_terms, .. } = result(&h, first) else {
-        panic!()
-    };
-    // 7 个标签：6 个新建 + alice 由 unknown 改为 character
-    assert_eq!(imported_terms, 7);
-    let s = h.state();
-    let alice = &s.terms[&h.term_id("alice").unwrap()];
-    assert_eq!(alice.category, TermCategory::Character);
-    let kaomoji = &s.terms[&h.term_id("^_^").unwrap()];
-    assert_eq!(kaomoji.traits, vec![TermTrait::Verbatim]);
-    assert_eq!(s.vocabulary_imports.len(), 1);
-
-    let second = annotate(&h, std::slice::from_ref(&a), run(None, None));
-    h.run_all();
-    let JobResult::Annotate { imported_terms, .. } = result(&h, second) else {
-        panic!()
-    };
-    assert_eq!(imported_terms, 0, "同一标签表只导入一次");
-
-    // 标签表变化（sha256 不同）后再次导入：已有的名称不改动
-    h.models.update(|m| {
-        let model = m.models.get_mut(TEST_MODEL).unwrap();
-        model.table.sha256 = "f".repeat(64);
-        model.table.tags.push(crate::TableTag {
-            name: "new_tag".into(),
-            category: TagCategory::General,
-            verbatim: false,
-        });
-        model.scores.push(0.0);
-    });
-    let third = annotate(&h, std::slice::from_ref(&a), run(None, None));
-    h.run_all();
-    let JobResult::Annotate { imported_terms, .. } = result(&h, third) else {
-        panic!()
-    };
-    assert_eq!(imported_terms, 1);
 }
 
 // ---------- B4 基准提交 ----------
@@ -406,7 +350,7 @@ fn normalization_conflicts_and_unknown_terms() {
         )
         .unwrap();
     h.clear_events();
-    let mut c = tags(&["  longhair ", "long_hair", "smile", "smile"]);
+    let mut c = tags(&["  longhair ", "long_hair", "grin", "grin"]);
     c.nl = Some("   ".into());
     c.items = vec![BaselineItem {
         id: "it_1".into(),
@@ -417,15 +361,15 @@ fn normalization_conflicts_and_unknown_terms() {
     }];
     h.app.commit_baseline(&a, verify(0, c)).unwrap();
     let (b, content) = baseline(&h, &a);
-    assert_eq!(content.tags, vec!["long_hair", "smile"]);
+    assert_eq!(content.tags, vec!["long_hair", "grin"]);
     assert_eq!(content.nl, None);
     assert_eq!(content.items[0].terms, vec!["long_hair"]);
     assert_eq!(content.items[0].bbox[3], 2.0);
-    let smile = h.term_id("smile").unwrap();
+    let smile = h.term_id("grin").unwrap();
     assert_eq!(
         h.state().terms[&smile].category,
         TermCategory::Unknown,
-        "词表外名称建为 unknown"
+        "既不在资源库词表、也不在已启用的参考词库中的名称建为 unknown"
     );
     assert_eq!(b.term_ids, vec![hair, smile]);
     assert_eq!((h.usage(hair), h.usage(smile)), (1, 1));
@@ -851,8 +795,7 @@ fn one_auto_fill_revision_per_asset_and_counts() {
             proposed: 0,
             unchanged: 0,
             failed: 0,
-            new_terms: 0,
-            imported_terms: 7
+            new_terms: 4,
         }
     );
     // 再跑一次：替换后内容不变，不写修订、不建提议
@@ -904,7 +847,7 @@ fn cancel_resume_retry_and_trashed_assets() {
         result(&h, job),
         JobResult::Annotate {
             auto_filled: 8,
-            imported_terms: 7,
+            new_terms: 4,
             ..
         }
     ));

@@ -32,6 +32,12 @@ pub fn valid_model_id(s: &str) -> bool {
         })
 }
 
+/// 提议的 `provider_version`（`<model_id>@<model.onnx 的 sha256 前 12 位>`）中的 model_id；格式不符时为 None。
+pub fn provider_version_model(version: &str) -> Option<&str> {
+    let (model, _) = version.split_once('@')?;
+    valid_model_id(model).then_some(model)
+}
+
 /// 各类型的自动填充主来源（契约 `AutofillSettings`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +168,17 @@ pub struct AnnotateRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_versions_name_the_model() {
+        assert_eq!(
+            provider_version_model("wd-vit-tagger-v3@0123456789ab"),
+            Some("wd-vit-tagger-v3")
+        );
+        assert_eq!(provider_version_model("wd@"), Some("wd"));
+        assert_eq!(provider_version_model("no-at"), None);
+        assert_eq!(provider_version_model("Bad@1"), None);
+    }
 
     #[test]
     fn provider_and_model_ids() {

@@ -176,7 +176,7 @@ pub(crate) fn scan_model(dir: PathBuf, id: String) -> ModelEntry {
                     ModelProblem::ChecksumMismatch,
                     format!("tag table sha256 is {sha}, the manifest expects {expected}"),
                 )),
-                _ => match tags::parse(&bytes, entry.spec.verbatim) {
+                _ => match tags::parse(&bytes, entry.spec.verbatim_list) {
                     Ok(parsed) => {
                         entry.tags = Some(Arc::new(parsed));
                         None

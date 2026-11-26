@@ -241,12 +241,24 @@ impl TestServer {
     }
 
     async fn launch(&mut self) {
-        let listener = tokio::net::TcpListener::bind(self.settings.bind)
-            .await
-            .unwrap();
-        let server = start(self.settings.clone(), listener, self.jobs.clone())
-            .await
-            .unwrap();
+        // 重启时：HTTP 的优雅关闭不等待已升级的 WebSocket 任务，客户端刚断开的连接在服务端可能还要片刻才结束，
+        // 期间它仍持有存储（数据目录锁）。只在这种情况下稍等重试
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let server = loop {
+            let listener = tokio::net::TcpListener::bind(self.settings.bind)
+                .await
+                .unwrap();
+            match start(self.settings.clone(), listener, self.jobs.clone()).await {
+                Ok(server) => break server,
+                Err(e)
+                    if e.to_string().contains("in use")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         self.base = format!("http://{}", server.addr());
         self.server = Some(server);
     }
@@ -255,6 +267,16 @@ impl TestServer {
         if let Some(s) = self.server.take() {
             s.shutdown().await;
         }
+    }
+
+    /// 之后（重新）启动时 cpu 类任务的并发上限；0 表示 cpu 类任务一直排队（用于确定性地让任务停在 queued）。
+    pub fn set_cpu_slots(&mut self, slots: usize) {
+        self.jobs.cpu_slots = slots;
+    }
+
+    /// 默认的 cpu 类任务并发上限。
+    pub fn default_cpu_slots() -> usize {
+        SchedulerConfig::default().cpu_slots
     }
 
     /// 停止后用同一数据目录重新启动（新端口）。`between` 在两者之间执行，此时没有进程占用数据目录。
@@ -727,31 +749,41 @@ pub fn form(files: &[(&str, Vec<u8>)]) -> reqwest::multipart::Form {
 }
 
 /// 由触发器维护的计数与逐行计算的结果一致（服务停止后直接读数据库）：统计表 `library_counts`、
-/// `baselines.pending_proposals`、`terms.usage_count`；每个资源恰好一行基准；没有不被引用的 blob。
+/// `baselines.pending_proposals` 与 `open_issues`、`issue_counts`、`terms.usage_count`、参考词库的词条数与
+/// 顺序、等价组的成员数、抽检批次的计数列；每个资源恰好一行基准；没有不被引用的 blob；问题与批次的不变量。
 pub fn assert_counts_consistent(data_dir: &Path) {
     let db = rusqlite::Connection::open(data_dir.join("descrit.sqlite")).unwrap();
-    let rows = |sql: &str| -> Vec<(String, String, bool, bool, i64)> {
+    type Group = (String, String, bool, bool, bool, i64);
+    let rows = |sql: &str| -> Vec<Group> {
         let mut st = db.prepare(sql).unwrap();
         st.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
     };
     let counted = rows(
-        "SELECT status, review_state, protected, pending, n FROM library_counts WHERE n <> 0 ORDER BY 1, 2, 3, 4",
+        "SELECT status, review_state, protected, pending, issues, n FROM library_counts WHERE n <> 0
+         ORDER BY 1, 2, 3, 4, 5",
     );
     let scanned = rows(
-        "SELECT a.status, b.review_state, b.protected, b.pending_proposals > 0, COUNT(*)
-         FROM assets a JOIN baselines b ON b.rid = a.rid GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+        "SELECT a.status, b.review_state, b.protected, b.pending_proposals > 0, b.open_issues > 0, COUNT(*)
+         FROM assets a JOIN baselines b ON b.rid = a.rid GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
     );
     assert_eq!(counted, scanned, "library_counts");
     let assets: i64 = db
         .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
         .unwrap();
     assert_eq!(
-        counted.iter().map(|r| r.4).sum::<i64>(),
+        counted.iter().map(|r| r.5).sum::<i64>(),
         assets,
         "每个资源恰好一行基准"
     );
@@ -777,6 +809,257 @@ pub fn assert_counts_consistent(data_dir: &Path) {
         0,
         "proposals.open_entries"
     );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM baselines b WHERE open_issues <>
+             (SELECT COUNT(*) FROM issues i WHERE i.kind = 'pending_proposals' AND i.status = 'open'
+                AND i.subject = b.asset_id)"
+        ),
+        0,
+        "baselines.open_issues"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (
+               SELECT kind, status, COUNT(*) AS n FROM issues GROUP BY 1, 2
+               EXCEPT SELECT kind, status, n FROM issue_counts WHERE n <> 0)"
+        ) + count(
+            "SELECT COUNT(*) FROM (
+               SELECT kind, status, n FROM issue_counts WHERE n <> 0
+               EXCEPT SELECT kind, status, COUNT(*) FROM issues GROUP BY 1, 2)"
+        ),
+        0,
+        "issue_counts"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM reference_vocabularies v WHERE term_count <>
+             (SELECT COUNT(*) FROM reference_terms t WHERE t.vrid = v.vrid)"
+        ),
+        0,
+        "reference_vocabularies.term_count"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (SELECT priority, ROW_NUMBER() OVER (ORDER BY priority) - 1 AS i
+             FROM reference_vocabularies) WHERE priority <> i"
+        ),
+        0,
+        "参考词库的顺序为 0..n-1"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM equivalence_groups g
+             WHERE (SELECT COUNT(*) FROM equivalence_members m WHERE m.group_id = g.group_id) < 2"
+        ),
+        0,
+        "每个等价组至少 2 个成员"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM equivalence_members m
+             JOIN reference_terms rt ON rt.reference_term_id = m.reference_term_id
+             WHERE m.vrid IS NOT rt.vrid OR m.near_key IS NOT rt.near_key"
+        ),
+        0,
+        "参考成员的 vrid 与 near_key 与参考词条相同"
+    );
+    // 问题的条件（WP-B）：current 问题 ⇔ 条件成立。每个写入路径都必须经过 issues::sync，漏掉时这里发现
+    let pending_holds = "a.status = 'active' AND b.review_state IN ('verified', 'sampled')
+                         AND b.pending_proposals > 0";
+    assert_eq!(
+        count(&format!(
+            "SELECT COUNT(*) FROM assets a JOIN baselines b ON b.rid = a.rid WHERE {pending_holds}
+               AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.kind = 'pending_proposals'
+                                 AND i.subject = a.asset_id AND i.current = 1)"
+        )),
+        0,
+        "pending_proposals：条件成立的资源都有 current 问题"
+    );
+    assert_eq!(
+        count(&format!(
+            "SELECT COUNT(*) FROM issues i WHERE i.kind = 'pending_proposals' AND i.current = 1
+               AND NOT EXISTS (SELECT 1 FROM assets a JOIN baselines b ON b.rid = a.rid
+                                WHERE a.asset_id = i.subject AND {pending_holds})"
+        )),
+        0,
+        "pending_proposals：current 问题的条件仍成立"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM issues i WHERE i.kind = 'pending_proposals'
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.asset_id = i.subject)"
+        ),
+        0,
+        "资源被清除时删除它的问题"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM terms t WHERE t.category = 'unknown' AND t.usage_count > 0
+               AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.kind = 'unknown_terms'
+                                 AND i.subject = CAST(t.term_id AS TEXT) AND i.current = 1)"
+        ),
+        0,
+        "unknown_terms：条件成立的词条都有 current 问题"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM issues i WHERE i.kind = 'unknown_terms' AND i.current = 1
+               AND NOT EXISTS (SELECT 1 FROM terms t WHERE CAST(t.term_id AS TEXT) = i.subject
+                                 AND t.category = 'unknown' AND t.usage_count > 0)"
+        ),
+        0,
+        "unknown_terms：current 问题的条件仍成立"
+    );
+    // 实体（WP-B）
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM terms t JOIN entities e ON e.entity_id = t.entity_id
+              WHERE t.category <> CASE e.kind WHEN 'object' THEN 'general' ELSE e.kind END"
+        ),
+        0,
+        "身份词条的分类与实体的 kind 对应"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM entity_intrinsics x JOIN terms t ON t.term_id = x.term_id
+              WHERE t.entity_id = x.entity_id"
+        ),
+        0,
+        "固有属性不含本实体的身份词条"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (SELECT entity_id FROM entity_intrinsics GROUP BY entity_id
+                                   HAVING COUNT(*) > 500)"
+        ),
+        0,
+        "固有属性至多 500 个"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (SELECT m.group_id FROM equivalence_members m
+                 JOIN terms t ON t.term_id = m.term_id WHERE t.entity_id IS NOT NULL
+                GROUP BY m.group_id HAVING COUNT(DISTINCT t.entity_id) > 1)"
+        ),
+        0,
+        "同一等价组中的资源库词条不关联到不同的实体"
+    );
+    // 抽检批次（WP-C）：计数列与成员行一致（启动检查同样核对），以及应用层维护的不变量
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE
+               member_count <> (SELECT COUNT(*) FROM review_batch_members m WHERE m.batch_id = rb.batch_id)
+            OR sampled_count <> (SELECT COUNT(*) FROM review_batch_members m
+                                  WHERE m.batch_id = rb.batch_id AND m.sampled = 1)
+            OR pending <> (SELECT COUNT(*) FROM review_batch_members m
+                            WHERE m.batch_id = rb.batch_id AND m.verdict = 'pending')
+            OR pass <> (SELECT COUNT(*) FROM review_batch_members m
+                         WHERE m.batch_id = rb.batch_id AND m.verdict = 'pass')
+            OR fixed <> (SELECT COUNT(*) FROM review_batch_members m
+                          WHERE m.batch_id = rb.batch_id AND m.verdict = 'fixed')
+            OR excluded <> (SELECT COUNT(*) FROM review_batch_members m
+                             WHERE m.batch_id = rb.batch_id AND m.verdict = 'pending'
+                               AND (m.purged = 1 OR NOT EXISTS (SELECT 1 FROM assets a
+                                                WHERE a.asset_id = m.asset_id AND a.status = 'active')))
+            OR promoted <> (SELECT COUNT(*) FROM review_batch_members m
+                             WHERE m.batch_id = rb.batch_id AND m.promotion IN ('promoted', 'revoked'))
+            OR skipped <> (SELECT COUNT(*) FROM review_batch_members m
+                            WHERE m.batch_id = rb.batch_id AND m.promotion = 'skipped')
+            OR revoked_count <> (SELECT COUNT(*) FROM review_batch_members m
+                                  WHERE m.batch_id = rb.batch_id AND m.promotion = 'revoked')
+            OR still_sampled <> (SELECT COUNT(*) FROM baselines b WHERE b.review_batch_id = rb.batch_id)
+            OR defects <> (SELECT COUNT(*) FROM review_batch_members m
+                            WHERE m.batch_id = rb.batch_id AND m.defect = 1)"
+        ),
+        0,
+        "review_batches 的计数列"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM (SELECT m.asset_id FROM review_batch_members m
+               JOIN review_batches rb ON rb.batch_id = m.batch_id WHERE rb.status = 'open' AND m.purged = 0
+              GROUP BY m.asset_id HAVING COUNT(*) > 1)"
+        ),
+        0,
+        "同一资源同时至多在一个 open 批次中（脱离的成员行不算）"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batch_members m WHERE m.purged = 0
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.asset_id = m.asset_id)"
+        ),
+        0,
+        "资源被清除时它的成员行全部脱离"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM baselines b WHERE b.review_batch_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM review_batch_members m WHERE m.batch_id = b.review_batch_id
+                                 AND m.asset_id = b.asset_id AND m.promotion = 'promoted' AND m.purged = 0)"
+        ),
+        0,
+        "review_batch_id 指向使它升级（且未撤销）的批次中没有脱离的成员行"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batch_members m JOIN review_batches rb ON rb.batch_id = m.batch_id
+              WHERE (m.sampled = 1 AND (m.verdict IN ('pass', 'fixed')) <> (m.verdict_revision IS NOT NULL))
+                 OR (m.promotion IS NOT NULL AND rb.status NOT IN ('passed', 'revoked'))
+                 OR (m.promotion = 'revoked' AND rb.status <> 'revoked')
+                 OR (m.defect = 1 AND m.promotion IS NULL)"
+        ),
+        0,
+        "成员的结论修订、升级结果与缺陷只出现在相应的批次状态中"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE
+               (rb.status = 'passed' AND rb.defects >= 3 AND rb.promoted > 0
+                AND CAST(rb.defects AS REAL) / rb.promoted > rb.defect_threshold)
+               <> EXISTS (SELECT 1 FROM issues i WHERE i.kind = 'batch_defects' AND i.subject = rb.batch_id
+                            AND i.current = 1)"
+        ),
+        0,
+        "batch_defects：current 问题 ⇔ 条件成立"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE (rb.status = 'failed')
+               <> EXISTS (SELECT 1 FROM issues i WHERE i.kind = 'batch_failed' AND i.subject = rb.batch_id)"
+        ),
+        0,
+        "以 failed 决定的批次（且只有它们）开过 batch_failed"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE rb.status = 'open'
+               AND (rb.decided_at IS NOT NULL OR rb.closed_at IS NOT NULL OR rb.job_id IS NOT NULL)"
+        ) + count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE rb.status IN ('passed', 'failed', 'revoked')
+               AND rb.decided_at IS NULL"
+        ) + count(
+            "SELECT COUNT(*) FROM review_batches rb WHERE (rb.status IN ('cancelled', 'revoked'))
+               <> (rb.closed_at IS NOT NULL)"
+        ),
+        0,
+        "批次的时间与状态"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM review_batches rb
+              WHERE (rb.decided_at IS NULL) <> (rb.decided_excluded IS NULL)
+                 OR rb.decided_excluded > rb.pending
+                 OR (rb.decided_excluded IS NOT NULL AND rb.status NOT IN ('passed', 'failed', 'revoked'))"
+        ),
+        0,
+        "决定时冻结的 excluded 只在已决定的批次上、且不超过 pending"
+    );
+    // 参考词条的三元组索引（由存储层维护的外部内容表）与词条行一致
+    db.execute_batch(
+        "INSERT INTO reference_terms_fts (reference_terms_fts, rank) VALUES ('integrity-check', 1)",
+    )
+    .expect("reference_terms_fts integrity-check");
     // revision 0 的空文档在第一次提交时回收，清空回收站时删除被清除资源的文档：没有孤立的 blob
     assert_eq!(
         count(

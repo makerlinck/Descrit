@@ -2,6 +2,7 @@
 
 use descrit_domain::{ProposalId, ProposalStatus};
 
+use crate::issues::IssueChanges;
 use crate::{App, AppError, AppResult, Event};
 
 impl App {
@@ -21,15 +22,20 @@ impl App {
         }
         let changed = proposal.reject(keys.as_deref(), "keys")?;
         proposal.settle(now);
-        if changed {
+        let asset = proposal.asset_id.clone();
+        let issues = if changed {
             tx.update_proposal(&proposal)?;
-        }
+            // 最后一条待审提议被拒绝后，pending_proposals 的条件不再成立
+            self.sync_issues(tx.as_mut(), &IssueChanges::assets([asset.clone()]))?
+        } else {
+            Default::default()
+        };
         tx.commit()?;
         if changed {
-            let asset = proposal.asset_id;
             self.publish(Event::proposals_changed(vec![asset.clone()]));
-            self.publish(Event::assets_changed(vec![asset]));
+            self.publish(Event::assets_changed(vec![asset.clone()]));
             self.publish(Event::LibraryChanged);
+            self.publish_issue_effects(&issues, &[asset]);
         }
         Ok(())
     }

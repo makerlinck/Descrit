@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetOrigin, AssetStatus, CollectionId, DomainError, MediaType, Rating, ReviewState, Timestamp,
-    validate_term_name,
+    AssetOrigin, AssetStatus, BatchId, BatchVerdict, CollectionId, DomainError, MediaType, Rating,
+    ReviewState, Timestamp, validate_term_name,
 };
 
 pub const FILTER_TEXT_MAX_CHARS: usize = 200;
@@ -48,6 +48,12 @@ pub struct AssetFilter {
     /// true 只包含有待审提议的资源；false 只包含没有的
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_pending_proposals: Option<bool>,
+    /// true 只包含有 open 问题的资源（`baselines.open_issues > 0`）；false 只包含没有的
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_issues: Option<bool>,
+    /// 只包含该抽检批次的成员（批次不存在时不命中任何资源）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_batch: Option<AssetBatchFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_after: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +62,19 @@ pub struct AssetFilter {
     pub min_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_height: Option<u32>,
+}
+
+/// 契约 `AssetBatchFilter`：某个抽检批次的成员。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetBatchFilter {
+    pub batch_id: BatchId,
+    /// 只包含抽中（true）或未抽中（false）的成员
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled: Option<bool>,
+    /// 只包含结论在其中的抽中成员；空数组不限制
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<BatchVerdict>,
 }
 
 impl AssetFilter {

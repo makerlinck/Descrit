@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use descrit_app::{Thresholds, WD14_DEFAULT_THRESHOLDS};
-use descrit_domain::{VERBATIM_WD14_KAOMOJI, WD14_KAOMOJI};
+use descrit_domain::VERBATIM_WD14_KAOMOJI;
 use serde::Deserialize;
 
 use crate::files::relative_path;
@@ -42,7 +42,8 @@ pub(crate) struct ModelSpec {
     pub tags_path: PathBuf,
     pub tags_sha256: Option<String>,
     pub thresholds: Thresholds,
-    pub verbatim: &'static [&'static str],
+    /// verbatim 名单（`wd14-kaomoji`）；manifest 写 `none` 时为 None
+    pub verbatim_list: Option<&'static str>,
     pub license: Option<String>,
     pub source_url: Option<String>,
 }
@@ -57,7 +58,7 @@ impl ModelSpec {
             tags_path: PathBuf::from(DEFAULT_TAGS_FILE),
             tags_sha256: None,
             thresholds: WD14_DEFAULT_THRESHOLDS,
-            verbatim: &WD14_KAOMOJI,
+            verbatim_list: Some(VERBATIM_WD14_KAOMOJI),
             license: None,
             source_url: None,
         }
@@ -111,9 +112,9 @@ impl ModelSpec {
                 }
             }
         };
-        let verbatim: &'static [&'static str] = match m.verbatim.as_deref() {
-            None | Some(VERBATIM_WD14_KAOMOJI) => &WD14_KAOMOJI,
-            Some(VERBATIM_NONE) => &[],
+        let verbatim_list = match m.verbatim.as_deref() {
+            None | Some(VERBATIM_WD14_KAOMOJI) => Some(VERBATIM_WD14_KAOMOJI),
+            Some(VERBATIM_NONE) => None,
             Some(other) => {
                 return Err(format!(
                     "{MANIFEST_FILE}: verbatim must be {VERBATIM_WD14_KAOMOJI:?} or {VERBATIM_NONE:?}, got {other:?}"
@@ -128,7 +129,7 @@ impl ModelSpec {
             tags_path,
             tags_sha256,
             thresholds,
-            verbatim,
+            verbatim_list,
             license: source.license.filter(|s| !s.trim().is_empty()),
             source_url: source.url.filter(|s| !s.trim().is_empty()),
         })
@@ -235,7 +236,7 @@ mod tests {
         assert_eq!(spec.tags_path, PathBuf::from("selected_tags.csv"));
         assert_eq!(spec.tags_sha256, None);
         assert_eq!(spec.thresholds, WD14_DEFAULT_THRESHOLDS);
-        assert_eq!(spec.verbatim, &WD14_KAOMOJI);
+        assert_eq!(spec.verbatim_list, Some(VERBATIM_WD14_KAOMOJI));
         assert_eq!(spec.license.as_deref(), Some("apache-2.0"));
         assert_eq!(
             spec.source_url.as_deref(),
@@ -260,9 +261,12 @@ mod tests {
                 character: 0.9
             }
         );
-        assert!(spec.verbatim.is_empty());
+        assert_eq!(spec.verbatim_list, None);
         assert_eq!(spec.license, None);
-        assert_eq!(ModelSpec::inferred("x").verbatim, &WD14_KAOMOJI);
+        assert_eq!(
+            ModelSpec::inferred("x").verbatim_list,
+            Some(VERBATIM_WD14_KAOMOJI)
+        );
     }
 
     #[test]

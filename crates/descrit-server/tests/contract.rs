@@ -1072,6 +1072,171 @@ async fn media() {
     server.stop().await;
 }
 
+/// B10：`GET /media/originals/{id}?download=true` 另带 `Content-Disposition`（标题生成的文件名、ASCII 回退名与
+/// RFC 5987 编码）；ETag、缓存头、Range、304 与 416 与不带参数时相同；不带或不是 true 时没有这个头。
+#[tokio::test]
+async fn original_download_headers() {
+    let mut server = TestServer::start().await;
+    let s = &server;
+    let (a, b) = seed_two(s).await;
+    let originals = "/media/originals/{asset_id}";
+    for (id, title) in [(&a, "雨夜/街景. "), (&b, "photo.JPG")] {
+        let (st, _) = s
+            .json(
+                Method::PATCH,
+                "/api/assets/{asset_id}",
+                &format!("/api/assets/{id}"),
+                Some(json!({"title": title})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let original = png(40, 20, 1);
+    let get = |path: String| s.req(Method::GET, &path);
+    let plain = get(format!("/media/originals/{a}")).send().await.unwrap();
+    let res = get(format!("/media/originals/{a}?download=true"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    contract().check_response(&Method::GET, originals, res.status(), None);
+    assert_eq!(
+        res.headers()["content-disposition"],
+        "attachment; filename=\"_____.png\"; \
+         filename*=UTF-8''%E9%9B%A8%E5%A4%9C_%E8%A1%97%E6%99%AF.png",
+        "非法字符换成 _，末尾的点与空白去掉，中文百分号编码，回退名的非 ASCII 字符换成 _"
+    );
+    for h in ["etag", "cache-control", "content-type"] {
+        assert_eq!(res.headers()[h], plain.headers()[h], "{h} 与不带参数时相同");
+    }
+    assert!(plain.headers().get("content-disposition").is_none());
+    assert_eq!(res.bytes().await.unwrap().as_ref(), original.as_slice());
+    // 标题已以扩展名结尾（大小写不同）时不重复
+    let res = get(format!("/media/originals/{b}?download=true"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-disposition"],
+        "attachment; filename=\"photo.JPG\"; filename*=UTF-8''photo.JPG"
+    );
+    assert_eq!(res.headers()["content-type"], "image/jpeg");
+    // 契约第 1–6 步中前端也要对齐的几处（与 domain 的共用向量 dl-26 … dl-47 相同）：反复去掉首尾空白与末尾的点、
+    // U+0085 先换成 _、U+FEFF 不是空白、Windows 保留名、.jpeg
+    for (id, title, want_fallback, want_encoded) in [
+        (&a, "a . .", "a.png", "a.png"),
+        (&a, "\u{85}title\u{85}", "_title_.png", "_title_.png"),
+        (
+            &a,
+            "\u{feff}x\u{feff}",
+            "_x_.png",
+            "%EF%BB%BFx%EF%BB%BF.png",
+        ),
+        (&a, "CON", "_CON.png", "_CON.png"),
+        (&a, "con.backup", "_con.backup.png", "_con.backup.png"),
+        // 契约 `ae4426f`：COM0 / LPT0、上标数字、第一个点之前的末尾空白（dl-35、dl-45、dl-47）
+        (&a, "COM0", "_COM0.png", "_COM0.png"),
+        (&a, "CON .txt", "_CON .txt.png", "_CON%20.txt.png"),
+        (&a, "LPT\u{b9}", "_LPT_.png", "_LPT%C2%B9.png"),
+        (&b, "photo.JPEG", "photo.JPEG", "photo.JPEG"),
+        (&b, "photo.jpeg ", "photo.jpeg", "photo.jpeg"),
+    ] {
+        let (st, _) = s
+            .json(
+                Method::PATCH,
+                "/api/assets/{asset_id}",
+                &format!("/api/assets/{id}"),
+                Some(json!({"title": title})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{title:?}");
+        let res = get(format!("/media/originals/{id}?download=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{title:?}");
+        assert_eq!(
+            res.headers()["content-disposition"],
+            format!("attachment; filename=\"{want_fallback}\"; filename*=UTF-8''{want_encoded}")
+                .as_str(),
+            "{title:?}"
+        );
+    }
+    // Range：206，同样带下载头
+    let res = get(format!("/media/originals/{a}?download=true"))
+        .header("range", "bytes=0-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    contract().check_response(&Method::GET, originals, res.status(), None);
+    assert!(
+        res.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(res.headers()["etag"], format!("\"{a}\""));
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &original[..8]);
+    // If-None-Match：304
+    let res = get(format!("/media/originals/{a}?download=true"))
+        .header("if-none-match", format!("\"{a}\""))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res.headers()["etag"], format!("\"{a}\""));
+    // Range 超出文件范围：416（Error），Content-Range 照旧
+    let rb = get(format!("/media/originals/{a}?download=true"))
+        .header("range", format!("bytes={}-", original.len() + 10));
+    let res = rb.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(
+        res.headers()["content-range"].to_str().unwrap(),
+        format!("bytes */{}", original.len())
+    );
+    let (st, body) = s.send(originals, rb).await;
+    assert_eq!(
+        (st, body["error"]["code"].as_str()),
+        (StatusCode::RANGE_NOT_SATISFIABLE, Some("invalid_request"))
+    );
+    // download 不是 true：与不带参数相同（契约：只有 true 生效，其它值按未提供处理）
+    for q in [
+        "download=false",
+        "download=1",
+        "download=yes",
+        "download=TRUE",
+        "download",
+        "download=",
+        "download=%zz",
+        "%zz",
+    ] {
+        let res = get(format!("/media/originals/{a}?{q}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{q}");
+        assert!(res.headers().get("content-disposition").is_none(), "{q}");
+    }
+    // 不存在：404；未鉴权：401
+    let (st, _) = s
+        .send(
+            originals,
+            get(format!("/media/originals/{MISSING_ASSET}?download=true")),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = s
+        .send(
+            originals,
+            s.client
+                .get(s.url(&format!("/media/originals/{a}?download=true"))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn serves_single_page_app() {
     let web = tempfile::tempdir().unwrap();
@@ -1342,7 +1507,11 @@ async fn every_protected_operation_requires_auth() {
                 .replace("{proposal_id}", MISSING_ULID)
                 .replace("{term_id}", "1")
                 .replace("{model_id}", "wd-test")
-                .replace("{revision}", "1");
+                .replace("{revision}", "1")
+                .replace("{vocabulary_id}", MISSING_ULID)
+                .replace("{entity_id}", MISSING_ULID)
+                .replace("{group_id}", MISSING_ULID)
+                .replace("{batch_id}", MISSING_ULID);
             let mut rb = s.client.request(method.clone(), s.url(&path));
             if matches!(method, Method::POST | Method::PATCH) {
                 rb = rb.json(&json!({}));
@@ -1353,6 +1522,9 @@ async fn every_protected_operation_requires_auth() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 48, "受保护的接口数");
+    assert_eq!(
+        checked, 78,
+        "受保护的接口数（M1 32、M2a 16、M2b 参考词库 7、等价与统一 5、实体 5、问题 5、批次 8）：契约中的全部接口"
+    );
     server.stop().await;
 }

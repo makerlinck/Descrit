@@ -1,6 +1,6 @@
 //! 标注：提供方、运行标注任务；模型注册表、重新扫描、测试推理；自动填充来源设置。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::State;
@@ -10,6 +10,7 @@ use descrit_app::{
 };
 use descrit_domain::{
     AssetId, ExecutionProvider, ModelProblem, PROVIDER_WD14, ProposalKind, Rating, RatingScores,
+    VocabularyId,
 };
 use descrit_query::{JobView, SettingsView};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -124,7 +125,7 @@ struct ModelView {
     input_size: Option<u32>,
     tag_count: Option<u64>,
     thresholds: ThresholdsView,
-    vocabulary_imported: bool,
+    reference_vocabulary_id: Option<VocabularyId>,
     loaded: bool,
     license: Option<String>,
     source_url: Option<String>,
@@ -145,7 +146,8 @@ fn status(problem: Option<ModelProblem>) -> &'static str {
     }
 }
 
-fn model_list(registry: ModelRegistry, imported: &HashSet<String>) -> ModelList {
+/// `vocabularies`：模型登记成的参考词库（model_id → vocabulary_id）。
+fn model_list(registry: ModelRegistry, vocabularies: &HashMap<String, VocabularyId>) -> ModelList {
     let items = registry
         .models
         .iter()
@@ -170,10 +172,7 @@ fn model_list(registry: ModelRegistry, imported: &HashSet<String>) -> ModelList 
                     general: m.thresholds.general,
                     character: m.thresholds.character,
                 },
-                vocabulary_imported: m
-                    .tags_sha256
-                    .as_ref()
-                    .is_some_and(|sha| imported.contains(sha)),
+                reference_vocabulary_id: vocabularies.get(&m.model_id).copied(),
                 loaded: m.loaded,
                 license: m.license.clone(),
                 source_url: m.source_url.clone(),
@@ -197,17 +196,17 @@ fn model_list(registry: ModelRegistry, imported: &HashSet<String>) -> ModelList 
 
 pub async fn models(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
     blocking(move || {
-        let imported = s.queries.imported_vocabularies()?;
-        Ok(Json(model_list(s.app.model_registry(), &imported)))
+        let vocabularies = s.queries.model_vocabularies()?;
+        Ok(Json(model_list(s.app.model_registry(), &vocabularies)))
     })
     .await
 }
 
 pub async fn rescan(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
     blocking(move || {
-        let registry = s.app.rescan_models();
-        let imported = s.queries.imported_vocabularies()?;
-        Ok(Json(model_list(registry, &imported)))
+        let registry = s.app.rescan_models()?;
+        let vocabularies = s.queries.model_vocabularies()?;
+        Ok(Json(model_list(registry, &vocabularies)))
     })
     .await
 }

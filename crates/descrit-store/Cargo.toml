@@ -26,5 +26,7 @@ tracing.workspace = true
 same-file.workspace = true
 
 [dev-dependencies]
+# 端口一致性测试（testing::reference_port_conformance）
+descrit-app = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 ulid.workspace = true

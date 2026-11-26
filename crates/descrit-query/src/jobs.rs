@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use descrit_domain::{
     AnnotateCounts, AssetId, ItemStatus, JobError, JobId, JobKind, JobResult, JobStatus,
-    ResourceClass, Timestamp, retryable_item_error_sql,
+    ResourceClass, ReviewCounts, Timestamp, UnifyCounts, retryable_item_error_sql,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
@@ -32,7 +32,8 @@ struct StoredProgress {
     duplicates: u64,
     purged: u64,
     annotate: AnnotateCounts,
-    imported_terms: u64,
+    review: ReviewCounts,
+    unify: UnifyCounts,
 }
 
 const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progress_json, error, held, \
@@ -68,7 +69,18 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             unchanged: p.annotate.unchanged,
             failed: p.failed,
             new_terms: p.annotate.new_terms,
-            imported_terms: p.imported_terms,
+        },
+        JobKind::ReviewPromote => JobResult::ReviewPromote {
+            changed: p.review.changed,
+            skipped: p.review.skipped,
+        },
+        JobKind::ReviewRevoke => JobResult::ReviewRevoke {
+            changed: p.review.changed,
+            skipped: p.review.skipped,
+        },
+        JobKind::TermUnify => JobResult::TermUnify {
+            rewritten: p.unify.rewritten,
+            skipped: p.unify.skipped,
         },
     });
     Ok(JobRow {

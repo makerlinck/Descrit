@@ -290,9 +290,13 @@ impl Runtime {
     }
 
     /// 启动前的整理，必须在开始接受请求与启动调度器之前调用：清理上传暂存区中不再需要的数据
-    /// （包括进程中断时尚未提交的批次）。此时没有正在接收的批次，所以也清理仍打开的会话。
+    /// （包括进程中断时尚未提交的批次；此时没有正在接收的批次，所以也清理仍打开的会话），并把模型标签表
+    /// 登记为参考词库。返回清理的暂存数据数。
     pub fn prepare(&self) -> Result<u64, descrit_app::AppError> {
-        self.app.sweep_upload_staging(true)
+        let removed = self.app.sweep_upload_staging(true)?;
+        // 扫描到的模型标签表登记为参考词库（默认启用、booru 分类），新用户不需要任何设置
+        self.app.register_model_references()?;
+        Ok(removed)
     }
 
     /// 在当前 tokio 运行时上启动任务调度器（启动时续跑中断的任务）。

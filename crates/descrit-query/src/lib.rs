@@ -2,10 +2,15 @@
 
 mod annotation;
 mod assets;
+mod batches;
 mod collections;
 mod cursor;
+mod entities;
 mod filter;
+mod issues;
 mod jobs;
+mod references;
+mod unify;
 mod views;
 
 use std::path::Path;
@@ -18,7 +23,13 @@ use serde::Deserialize;
 
 pub use annotation::{
     PROPOSAL_LIST_MAX, REVISION_PAGE_DEFAULT, REVISION_PAGE_MAX, TERM_PAGE_DEFAULT, TERM_PAGE_MAX,
-    TERM_SUGGEST_MAX,
+    TERM_SUGGEST_MAX, TermListQuery, TermSort,
+};
+pub use batches::{BATCH_PAGE_DEFAULT, BATCH_PAGE_MAX, MEMBER_PAGE_DEFAULT, MEMBER_PAGE_MAX};
+pub use entities::{ENTITY_PAGE_DEFAULT, ENTITY_PAGE_MAX};
+pub use issues::{ISSUE_PAGE_DEFAULT, ISSUE_PAGE_MAX};
+pub use references::{
+    REFERENCE_TERM_PAGE_DEFAULT, REFERENCE_TERM_PAGE_MAX, REFERENCE_TERM_SUGGEST_MAX,
 };
 pub use views::*;
 
@@ -27,6 +38,9 @@ pub enum QueryError {
     /// 请求参数错误（例如游标与排序不匹配）
     #[error("{0}")]
     Invalid(String),
+    /// 请求所指的对象不存在（404）
+    #[error("{0}")]
+    NotFound(String),
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("invalid stored data: {0}")]
@@ -101,5 +115,9 @@ fn data_err(e: impl std::fmt::Display) -> QueryError {
     QueryError::Data(e.to_string())
 }
 
+#[cfg(test)]
+mod batch_tests;
+#[cfg(test)]
+mod issue_tests;
 #[cfg(test)]
 mod testing;

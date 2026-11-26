@@ -32,14 +32,22 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let settings = Settings::resolve(&cli)?;
 
-    if let Some(Command::DevSeed { count, baselines }) = cli.command {
+    if let Some(Command::DevSeed {
+        count,
+        baselines,
+        review,
+    }) = cli.command
+    {
         let started = std::time::Instant::now();
-        let n = dev_seed(&settings, count, baselines).await?;
+        let (n, review) = dev_seed(&settings, count, baselines, review).await?;
         println!(
             "seeded {n} assets into {} in {:.1?}",
             settings.data_dir.display(),
             started.elapsed()
         );
+        if let Some(review) = review {
+            println!("{review}");
+        }
         return Ok(());
     }
 

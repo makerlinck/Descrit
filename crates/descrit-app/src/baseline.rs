@@ -3,14 +3,20 @@
 use std::collections::HashMap;
 
 use descrit_domain::{
-    ACTOR_HUMAN, AssetId, AssetStatus, BaselineContent, BaselineDocument, CommitKind, Proposal,
-    ProposalId, ReferenceSize, RevisionAction, TermCategory, TermId, Timestamp, Transition,
-    content_names, normalize_content, transition,
+    ACTOR_HUMAN, AssetId, AssetStatus, BaselineContent, BaselineDocument, BatchId, BatchVerdict,
+    CommitKind, EntryResolution, Proposal, ProposalId, ReferenceSize, ReviewState, RevisionAction,
+    TermId, Timestamp, Transition, VocabularyId, content_names, normalize_content,
+    provider_version_model, transition,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{App, AppError, AppResult, BaselineRecord, BaselineWrite, Event, RevisionRecord, Tx};
+use crate::issues::{IssueChanges, IssueClock};
+use crate::vocabulary::{ResolveStep, Resolver};
+use crate::{
+    App, AppError, AppResult, BaselineRecord, BaselineState, BaselineWrite, Event, RevisionRecord,
+    Tx,
+};
 
 /// sha256 的小写十六进制。
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -105,12 +111,18 @@ pub(crate) struct PreparedCommit {
 /// 写入后的结果。
 pub(crate) struct Written {
     pub record: BaselineRecord,
-    /// 自动新建的 unknown 词条数
+    /// 新建的资源库词条数
     pub new_terms: u64,
+    /// usage 变化了的词条（进出这个基准的，含新建的）：unknown_terms 问题的条件随之重新判断
+    pub usage_changed: Vec<TermId>,
 }
 
+/// 新词条的分类优先看的参考词库：名称 → 本次提交接受的提议所属提供方的参考词库。
+pub(crate) type PreferredVocabularies = HashMap<String, VocabularyId>;
+
 /// 基准的唯一写入口（docs/05 §2.2 规则 3）。在调用方的事务中完成：规范化与校验 → 状态机 →
-/// 空操作判断（`prepare`），由调用方处理提议后，再写 blob、修订、基准行与投影（`write`）。
+/// 空操作判断（`prepare`），由调用方处理提议后，再写 blob、修订、基准行与投影（`write`）。名称按
+/// [`Resolver`] 解析（人工提交与提供方输出各有自己的上下文）。
 pub(crate) struct BaselineCommitter;
 
 impl BaselineCommitter {
@@ -119,13 +131,18 @@ impl BaselineCommitter {
         current: &BaselineRecord,
         kind: CommitKind,
         content: &BaselineContent,
+        resolver: &Resolver,
     ) -> AppResult<PreparedCommit> {
+        // 名称解析的第 1–4 步：别名、等价的参考词条（与提供方输出的弃用替代）换成资源库词条名
         let mut aliases = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
         for name in content_names(content)? {
-            if aliases.contains_key(&name) {
+            if !seen.insert(name.clone()) {
                 continue;
             }
-            if let Some(term) = tx.term_by_alias(&name)? {
+            if let Some((term, step)) = resolver.existing(tx, &name)?
+                && step != ResolveStep::Name
+            {
                 aliases.insert(name, term.name);
             }
         }
@@ -153,7 +170,9 @@ impl BaselineCommitter {
         })
     }
 
-    /// 写入新修订（revision + 1）。内容中不在词表中的名称建为 unknown 词条，不做近似重复检查。
+    /// 写入新修订（revision + 1）。内容中不在资源库词表中的名称新建词条（名称解析的第 5 步：分类取自参考
+    /// 词库，见 [`Resolver::new_term`]），不做近似重复检查。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write(
         tx: &mut dyn Tx,
         current: &BaselineRecord,
@@ -161,6 +180,8 @@ impl BaselineCommitter {
         actor: &str,
         proposal_ids: Vec<ProposalId>,
         now: Timestamp,
+        resolver: &Resolver,
+        preferred: &PreferredVocabularies,
     ) -> AppResult<Written> {
         debug_assert!(prepared.changed);
         let content = &prepared.content;
@@ -172,7 +193,9 @@ impl BaselineCommitter {
                 Some(t) => t.id,
                 None => {
                     new_terms += 1;
-                    tx.insert_term(name, TermCategory::Unknown, &[])?
+                    let (category, traits) =
+                        resolver.new_term(tx, name, preferred.get(name).copied())?;
+                    tx.insert_term(name, category, &traits)?
                 }
             };
             ids.insert(name.as_str(), id);
@@ -183,6 +206,12 @@ impl BaselineCommitter {
             .iter()
             .map(|item| item.terms.iter().map(|t| ids[t.as_str()]).collect())
             .collect();
+        let before: std::collections::BTreeSet<TermId> = tx
+            .baseline_term_ids(&current.asset_id)?
+            .into_iter()
+            .collect();
+        let after: std::collections::BTreeSet<TermId> = term_ids.iter().copied().collect();
+        let usage_changed = before.symmetric_difference(&after).copied().collect();
         let revision = current.revision + 1;
         tx.insert_blob(&prepared.hash, &prepared.body)?;
         tx.insert_revision(&RevisionRecord {
@@ -224,7 +253,60 @@ impl BaselineCommitter {
             updated_at: Some(now),
             ..current.clone()
         };
-        Ok(Written { record, new_terms })
+        Ok(Written {
+            record,
+            new_terms,
+            usage_changed,
+        })
+    }
+
+    /// 内容不变、只改状态的新修订（revision + 1）：抽检批次的升级（`batch_pass`，sampled）与撤销
+    /// （`batch_revoke`，回到 draft）。修订的内容摘要取自当前修订；投影与词条的 usage 不变，统计表与批次的
+    /// still_sampled 由存储层随状态与 `review_batch` 维护。返回新的修订号。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restate(
+        tx: &mut dyn Tx,
+        current: &BaselineRecord,
+        state: ReviewState,
+        protected: bool,
+        action: RevisionAction,
+        actor: &str,
+        review_batch: Option<BatchId>,
+        now: Timestamp,
+    ) -> AppResult<u64> {
+        let prev = tx
+            .revision(&current.asset_id, current.revision)?
+            .ok_or_else(|| {
+                AppError::Internal(format!(
+                    "revision {} of {} is missing",
+                    current.revision, current.asset_id
+                ))
+            })?;
+        let revision = current.revision + 1;
+        tx.insert_revision(&RevisionRecord {
+            asset_id: current.asset_id.clone(),
+            revision,
+            content_hash: current.content_hash.clone(),
+            review_state: state,
+            protected,
+            action,
+            actor: actor.to_string(),
+            proposal_ids: Vec::new(),
+            tag_count: prev.tag_count,
+            item_count: prev.item_count,
+            has_nl: prev.has_nl,
+            rating: prev.rating,
+            created_at: now,
+        })?;
+        tx.set_baseline_state(&BaselineState {
+            asset_id: current.asset_id.clone(),
+            revision,
+            review_state: state,
+            protected,
+            review_batch,
+            updated_at: now,
+        })?;
+        Ok(revision)
     }
 }
 
@@ -280,6 +362,8 @@ pub struct CommitResult {
     /// 是否产生了新修订
     pub changed: bool,
     pub revision: u64,
+    /// 本次为抽检批次记录的结论（契约 `BaselineCommitResult.batch_verdict`）
+    pub batch_verdict: Option<BatchVerdict>,
 }
 
 fn invalid_at(path: String, message: impl Into<String>) -> AppError {
@@ -393,7 +477,9 @@ impl App {
                 (CommitKind::Clear, BaselineContent::default(), Vec::new())
             }
         };
-        let prepared = BaselineCommitter::prepare(tx.as_mut(), &current, kind, &content)?;
+        let resolver = Resolver::human(tx.as_mut())?;
+        let prepared =
+            BaselineCommitter::prepare(tx.as_mut(), &current, kind, &content, &resolver)?;
 
         let mut pending = tx.pending_proposals(asset)?;
         let before = pending.clone();
@@ -419,17 +505,34 @@ impl App {
                     p.supersede(now);
                 }
             }
-            CommitKind::AutoFill => unreachable!("auto fill is not a human action"),
+            CommitKind::AutoFill | CommitKind::Unify => {
+                unreachable!("auto fill and term unify do not go through commit_baseline")
+            }
         }
         let mut proposals_changed = false;
+        // 新词条的分类先看本次接受的提议条目所属提供方（模型）的参考词库
+        let mut preferred = PreferredVocabularies::new();
         for (p, old) in pending.iter().zip(&before) {
             if p != old {
                 tx.update_proposal(p)?;
                 proposals_changed = true;
             }
+            let Some(vocabulary) = provider_version_model(&p.provider_version)
+                .and_then(|m| resolver.model_vocabulary(m))
+            else {
+                continue;
+            };
+            for (e, was) in p.entries.iter().zip(&old.entries) {
+                if e.resolution == EntryResolution::Accepted
+                    && was.is_open()
+                    && let Some(tag) = &e.tag
+                {
+                    preferred.entry(tag.clone()).or_insert(vocabulary);
+                }
+            }
         }
 
-        let (revision, new_terms) = if prepared.changed {
+        let (revision, new_terms, usage_changed) = if prepared.changed {
             let written = BaselineCommitter::write(
                 tx.as_mut(),
                 &current,
@@ -437,11 +540,36 @@ impl App {
                 ACTOR_HUMAN,
                 accepted,
                 now,
+                &resolver,
+                &preferred,
             )?;
-            (written.record.revision, written.new_terms)
+            (
+                written.record.revision,
+                written.new_terms,
+                written.usage_changed,
+            )
         } else {
-            (current.revision, 0)
+            (current.revision, 0, Vec::new())
         };
+        // 抽检批次：结论（open 批次中抽中、尚无结论的成员）、事后缺陷与 batch_defects（sampled 的资源）
+        let batch = crate::batches::on_human_commit(
+            tx.as_mut(),
+            &IssueClock {
+                now,
+                ids: self.ports.ids.as_ref(),
+            },
+            &current,
+            kind,
+            &prepared.hash,
+            revision,
+            prepared.changed,
+        )?;
+        // 问题条件：资源的状态与待审提议（pending_proposals）、进出基准的词条的 usage（unknown_terms）
+        let issues = self.sync_issues(
+            tx.as_mut(),
+            &IssueChanges::assets([asset.clone()]).with_terms(usage_changed),
+        )?;
+        let issues = crate::batches::merge_issue_effects(issues, batch.issues_changed);
         let smart = prepared.changed && tx.has_smart_collections()?;
         tx.commit()?;
 
@@ -451,19 +579,32 @@ impl App {
         if proposals_changed {
             self.publish(Event::proposals_changed(vec![asset.clone()]));
         }
-        if prepared.changed || proposals_changed {
+        let asset_published = prepared.changed || proposals_changed;
+        if asset_published {
             self.publish(Event::assets_changed(vec![asset.clone()]));
             self.publish(Event::LibraryChanged);
         }
+        self.publish_issue_effects(
+            &issues,
+            if asset_published {
+                std::slice::from_ref(asset)
+            } else {
+                &[]
+            },
+        );
         if new_terms > 0 {
             self.publish(Event::TermsChanged);
         }
         if smart {
             self.publish(Event::CollectionsChanged);
         }
+        for e in crate::batches::batches_changed(&batch.batches) {
+            self.publish(e);
+        }
         Ok(CommitResult {
             changed: prepared.changed,
             revision,
+            batch_verdict: batch.verdict,
         })
     }
 }

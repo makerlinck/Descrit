@@ -228,7 +228,7 @@ async fn annotate_throughput_real_model() {
         )
         .await;
     let warm_job = s.wait_job(j["job_id"].as_str().unwrap()).await;
-    let imported = warm_job["result"]["imported_terms"].as_u64().unwrap();
+    let warm_terms = warm_job["result"]["new_terms"].as_u64().unwrap();
 
     // 测量：其余全部图片
     let bench_ids: Vec<String> = s
@@ -287,7 +287,7 @@ async fn annotate_throughput_real_model() {
         "- 图片：{count} 张 JPEG（1200–1699 × 900–1199，1.1–2.0 MP），生成 {:.1} s",
         generated.as_secs_f64()
     );
-    println!("- 会话加载 {load_ms:.0} ms；首个任务导入词表 {imported} 个词条");
+    println!("- 会话加载 {load_ms:.0} ms；预热任务自动填充新建 {warm_terms} 个资源库词条");
     println!("- 结果：{}", job["result"]);
     println!(
         "- 墙钟 {:.1} s，推理调用 {infers} 次共 {:.1} s，平均 {:.0} ms/张",

@@ -1,10 +1,12 @@
 //! 任务：创建、取消、重试、清除，以及调度器逐项执行时调用的步骤。
 
 use descrit_domain::{
-    AssetId, AssetStatus, CancelEffect, ImportSource, ItemOutcome, ItemResult, Job, JobError,
-    JobId, JobItem, JobParams, JobStatus, ResourceClass, UploadState,
+    AssetId, AssetStatus, BatchId, CancelEffect, ImportSource, IssueKind, IssueSubject,
+    ItemOutcome, ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus, ResourceClass,
+    UploadState,
 };
 
+use crate::issues::IssueChanges;
 use crate::{App, AppError, AppResult, Event};
 
 /// 执行一步后的结果。
@@ -31,6 +33,12 @@ pub struct StepReport {
     pub terms_changed: bool,
     /// 资源库计数可能变化
     pub library_changed: bool,
+    /// 有问题被打开、解决或删除（open 问题数变化了的资源放在 `asset` 或 `revised` 中）
+    pub issues_changed: bool,
+    /// 批次任务一步中产生了新修订的资源：(资源, 新的当前修订)（每步至多 500 个）
+    pub revised: Vec<(AssetId, u64)>,
+    /// 状态或计数变化了的抽检批次
+    pub batches: Vec<BatchId>,
 }
 
 impl App {
@@ -240,9 +248,24 @@ impl App {
         }
         let Some(item) = tx.next_pending_item(id)? else {
             job.finish(now);
+            // 升级任务完成：promoted 不再增长，按最终的分母重新判断 batch_defects（升级期间按较小的分母打开的
+            // 问题随之自动解决）
+            let defects = match job.params {
+                JobParams::ReviewPromote { batch_id } => self
+                    .recheck_batch_defects(tx.as_mut(), batch_id)?
+                    .then_some(batch_id),
+                _ => None,
+            };
             tx.update_job(&job)?;
             tx.commit()?;
             self.tidy_finished_upload(&job);
+            if let Some(batch) = defects {
+                self.publish(Event::IssuesChanged);
+                for e in crate::batches::batches_changed(&std::collections::BTreeSet::from([batch]))
+                {
+                    self.publish(e);
+                }
+            }
             return Ok(Step::Finished(job.status));
         };
         drop(tx);
@@ -267,6 +290,14 @@ impl App {
             }
             JobParams::TrashPurge => self.purge_item(id, &item),
             JobParams::Annotate { runs } => self.annotate_item(&job, runs, &item),
+            JobParams::ReviewPromote { batch_id } | JobParams::ReviewRevoke { batch_id } => {
+                self.review_job_step(id, *batch_id)
+            }
+            JobParams::TermUnify {
+                representative,
+                others,
+                ..
+            } => self.unify_job_step(id, *representative, others),
         }
     }
 
@@ -312,6 +343,12 @@ impl App {
             }
             // 标注任务的项在提交时生成，开始前的准备见 plan_annotate
             JobParams::Annotate { .. } => Ok(Vec::new()),
+            // 批次任务：每个要处理的成员一项（决定或撤销时不生成，使那两个请求与成员数无关）
+            JobParams::ReviewPromote { .. } | JobParams::ReviewRevoke { .. } => {
+                Ok(self.plan_review_items(&job.params)?)
+            }
+            // 统一任务：每个含有其它成员的资源一项（开始时生成，提交请求与资源数无关）
+            JobParams::TermUnify { others, .. } => Ok(self.plan_unify_items(others)?),
         };
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
@@ -345,16 +382,30 @@ impl App {
             .job(job_id)?
             .ok_or_else(|| AppError::NotFound(format!("job {job_id}")))?;
         // 计划之后被恢复或已被别的任务清除的资源跳过
+        let mut issues_changed = false;
+        let mut batches = Vec::new();
         let result = if tx.asset_status(&asset_id)? == Some(AssetStatus::Trashed) {
             // 基准行、投影、修订与提议随资源一起删除（词条 usage 随之减少）；revision 0 的空文档不在修订中，
-            // 单独回收
-            let empty = tx.baseline(&asset_id)?.map(|b| {
+            // 单独回收。批次成员行保留并脱离资源（存储层，`BatchMemberRecord::detached`：同一个文件再导入时
+            // 不接到新资源上）；使它升级的批次的 still_sampled 随基准行的删除减少
+            let baseline = tx.baseline(&asset_id)?;
+            batches.extend(baseline.as_ref().and_then(|b| b.review_batch));
+            let empty = baseline.map(|b| {
                 crate::sha256_hex(crate::empty_document_json(b.reference_size).as_bytes())
             });
+            let terms = tx.baseline_term_ids(&asset_id)?;
+            // 资源的问题一并删除（回收站中的资源没有 open 的 pending_proposals 问题）
+            let deleted = tx.delete_issues_of(
+                IssueKind::PendingProposals,
+                &IssueSubject::Asset(asset_id.clone()),
+            )?;
             tx.delete_asset(&asset_id)?;
             if let Some(hash) = empty {
                 tx.delete_unreferenced_blob(&hash)?;
             }
+            // usage 降为 0 的 unknown 词条：unknown_terms 问题自动解决
+            let issues = self.sync_issues(tx.as_mut(), &IssueChanges::terms(terms))?;
+            issues_changed = deleted > 0 || issues.changed;
             ItemResult::Done {
                 outcome: ItemOutcome::Purged,
                 asset_id: Some(asset_id.clone()),
@@ -380,6 +431,8 @@ impl App {
             asset: Some(asset_id),
             collections_changed: true,
             library_changed: true,
+            issues_changed,
+            batches,
             ..StepReport::default()
         }))
     }

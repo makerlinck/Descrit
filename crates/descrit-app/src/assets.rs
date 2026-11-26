@@ -1,7 +1,10 @@
 //! 资源的管理字段：标题、回收站。
 
+use std::collections::BTreeSet;
+
 use descrit_domain::{AssetId, AssetStatus, validate_title};
 
+use crate::issues::IssueChanges;
 use crate::{App, AppError, AppResult, Event};
 
 impl App {
@@ -30,12 +33,24 @@ impl App {
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
         let changed = tx.set_asset_status(ids, from, to, now)?;
+        // 移入回收站时 pending_proposals 问题自动解决，恢复时条件重新成立的开新问题（usage 含回收站，不变）
+        let issues =
+            self.sync_issues(tx.as_mut(), &IssueChanges::assets(changed.iter().cloned()))?;
+        // 抽中、尚无结论的成员进出回收站改变批次的 excluded（与 decidable）
+        let mut batches = BTreeSet::new();
+        for id in &changed {
+            batches.extend(tx.pending_memberships(id)?);
+        }
         tx.commit()?;
         let count = changed.len() as u64;
         if count > 0 {
-            self.publish(Event::assets_changed(changed));
+            self.publish(Event::assets_changed(changed.clone()));
             self.publish(Event::LibraryChanged);
             self.publish(Event::CollectionsChanged);
+        }
+        self.publish_issue_effects(&issues, &changed);
+        for e in Event::review_batches_changed(batches) {
+            self.publish(e);
         }
         Ok(count)
     }

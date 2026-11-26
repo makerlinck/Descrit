@@ -5,7 +5,7 @@ use axum::extract::{RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use descrit_app::THUMB_SIZES;
-use descrit_domain::{AssetId, MediaType};
+use descrit_domain::{AssetId, MediaType, content_disposition, download_filename};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
@@ -97,16 +97,35 @@ pub async fn thumbnail(
     serve(path, req, "image/jpeg", &etag).await
 }
 
+/// 原图（原样字节，支持 Range）。`download=true` 时另带 `Content-Disposition: attachment`，文件名由标题与扩展名
+/// 生成（`descrit_domain::download_filename`）；缓存头、ETag 与 Range 与不带参数时相同。契约：只有 `true` 生效，
+/// 其它值（以及无法解析的查询串，这个接口没有 400）按未提供处理。
 pub async fn original(
     State(s): State<ApiState>,
     PathParam(raw): PathParam,
+    RawQuery(query): RawQuery,
     req: Request,
 ) -> ApiResult<Response> {
     let id = asset_id(&raw)?;
-    let media = media_type(&s, &id).await?;
+    // 只有 download=true 生效；无法解析的查询串同样按未提供处理
+    let download = query_pairs(query.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .any(|(k, v)| k == "download" && v == "true");
+    let (s2, id2) = (s.clone(), id.clone());
+    let (media, title) = blocking(move || Ok(s2.queries.asset_media_and_title(&id2)?))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("asset {id}")))?;
     let etag = format!("\"{id}\"");
     if etag_matches(req.headers(), &etag) {
         return Ok(not_modified(&etag));
     }
-    serve(s.app.original_path(&id), req, media.mime(), &etag).await
+    let mut res = serve(s.app.original_path(&id), req, media.mime(), &etag).await?;
+    if download && res.status().is_success() {
+        let value = content_disposition(&download_filename(&title, media, &id));
+        let value = HeaderValue::from_str(&value)
+            .map_err(|e| ApiError::internal(format!("content-disposition: {e}")))?;
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(res)
 }

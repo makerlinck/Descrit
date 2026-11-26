@@ -112,8 +112,13 @@ impl From<AppError> for ApiError {
     fn from(e: AppError) -> Self {
         let status = match &e {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::Invalid(_) | AppError::InvalidAt { .. } => StatusCode::BAD_REQUEST,
+            AppError::Invalid(_) | AppError::InvalidAt { .. } | AppError::InvalidLine { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            AppError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Conflict(_)
+            | AppError::VocabularyConflict { .. }
+            | AppError::EntityConflict { .. }
             | AppError::RevisionConflict { .. }
             | AppError::TermExists { .. }
             | AppError::NearDuplicate { .. }
@@ -125,10 +130,15 @@ impl From<AppError> for ApiError {
         };
         let details = match &e {
             AppError::InvalidAt { path, .. } => Some(json!({ "path": path })),
+            AppError::InvalidLine { line, .. } => Some(json!({ "line": line })),
             AppError::RevisionConflict { current } => Some(json!({ "current_revision": current })),
             AppError::TermExists { term_id, .. } => Some(json!({ "term_id": term_id })),
             AppError::NearDuplicate { term_ids, .. } => Some(json!({ "term_ids": term_ids })),
             AppError::ModelUnavailable { problem, .. } => Some(json!({ "problem": problem })),
+            AppError::VocabularyConflict { vocabulary, .. } => {
+                Some(json!({ "reference_vocabulary_id": vocabulary }))
+            }
+            AppError::EntityConflict { entity, .. } => Some(json!({ "entity_id": entity })),
             _ => None,
         };
         let mut out = Self::new(status, e.code(), e.to_string());
@@ -141,6 +151,7 @@ impl From<QueryError> for ApiError {
     fn from(e: QueryError) -> Self {
         match e {
             QueryError::Invalid(m) => Self::invalid(m),
+            QueryError::NotFound(m) => Self::not_found(m),
             other => Self::internal(other.to_string()),
         }
     }

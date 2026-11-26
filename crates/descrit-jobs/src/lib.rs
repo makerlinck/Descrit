@@ -5,17 +5,18 @@
 //! - 取消在两项之间生效（由 `App::run_job_step` 检查）；
 //! - 启动时把 running 的任务改回 queued，续跑未完成项；
 //! - 同一任务的进度事件至多每 250ms 推送一次；状态变化（开始、结束）立即推送；
-//! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals.changed）按批合并，同一任务至多每秒一条；
+//! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals / review_batches.changed）按批合并，同一任务
+//!   至多每秒一条；
 //! - 定期取消空闲的上传会话、卸载空闲的模型会话。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use descrit_app::{App, AppError, Event, EventSink, JobWaker, Step, StepReport};
-use descrit_domain::{AssetId, JobId, MAX_EVENT_ASSET_IDS, ResourceClass};
+use descrit_domain::{AssetId, BatchId, JobId, MAX_EVENT_ASSET_IDS, ResourceClass};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -299,8 +300,11 @@ struct Changes {
     delta_assets: Vec<AssetId>,
     delta_baselines: Vec<(AssetId, u64)>,
     delta_proposals: Vec<AssetId>,
+    /// 状态或计数变化了的抽检批次（批次任务的进度、清空回收站时 still_sampled 的变化）
+    delta_batches: BTreeSet<BatchId>,
     library: bool,
     terms: bool,
+    issues: bool,
     /// 集合成员或计数发生了变化（导入、清空回收站）
     collections: bool,
     /// 基准或提议发生了变化（智能集合的计数可能变化，结束时推送一次 collections.changed）
@@ -312,11 +316,19 @@ impl Changes {
     fn record(&mut self, report: StepReport) {
         self.collections |= report.collections_changed;
         self.terms |= report.terms_changed;
+        self.issues |= report.issues_changed;
         self.library |= report.library_changed;
-        let annotation = report.baseline.is_some() || report.proposals.is_some();
+        let annotation =
+            report.baseline.is_some() || report.proposals.is_some() || !report.revised.is_empty();
         self.annotated |= annotation;
+        self.delta_batches.extend(report.batches);
         if let Some(b) = report.baseline {
             self.delta_baselines.push(b);
+        }
+        // 批次任务一步至多 500 个资源：基准与资源的变化按批合并
+        for (asset, revision) in report.revised {
+            self.delta_assets.push(asset.clone());
+            self.delta_baselines.push((asset, revision));
         }
         if let Some(p) = report.proposals {
             self.delta_proposals.push(p);
@@ -336,7 +348,9 @@ impl Changes {
         !self.delta_assets.is_empty()
             || !self.delta_baselines.is_empty()
             || !self.delta_proposals.is_empty()
+            || !self.delta_batches.is_empty()
             || self.terms
+            || self.issues
     }
 
     /// 有待推送的增量，且距上次推送已过 `interval`。
@@ -376,6 +390,12 @@ impl Changes {
         }
         if std::mem::take(&mut self.terms) {
             events.publish(Event::TermsChanged);
+        }
+        if std::mem::take(&mut self.issues) {
+            events.publish(Event::IssuesChanged);
+        }
+        for e in Event::review_batches_changed(std::mem::take(&mut self.delta_batches)) {
+            events.publish(e);
         }
     }
 
@@ -572,6 +592,48 @@ mod tests {
             error.message
         );
         assert_eq!(state.jobs[&purge].status, JobStatus::Done);
+    }
+
+    /// 批次任务：每步至多 500 个资源的修订与批次按批合并推送（baseline / assets / library / review_batches），
+    /// 结束时另推送一次 collections.changed（智能集合的计数可能随审核状态变化）。
+    #[test]
+    fn review_batch_steps_are_merged() {
+        let rec = Rec::default();
+        let mut c = Changes::default();
+        let batch = BatchId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        let interval = Duration::from_millis(100);
+        let step = |assets: &[u8]| StepReport {
+            revised: assets.iter().map(|&n| (id(n), 2)).collect(),
+            batches: vec![batch],
+            library_changed: true,
+            issues_changed: assets.contains(&2),
+            ..StepReport::default()
+        };
+        c.record(step(&[1, 2]));
+        assert!(c.due(interval));
+        c.flush_delta(&rec);
+        c.record(step(&[3]));
+        c.record(StepReport {
+            batches: vec![batch],
+            ..StepReport::default()
+        });
+        assert!(!c.due(interval), "同一任务至多每 interval 一条");
+        c.finish(&rec, interval);
+        assert_eq!(
+            rec.0.into_inner().unwrap(),
+            vec![
+                Event::BaselineChanged(vec![(id(1), 2), (id(2), 2)]),
+                Event::AssetsChanged(vec![id(1), id(2)]),
+                Event::LibraryChanged,
+                Event::IssuesChanged,
+                Event::ReviewBatchesChanged(vec![batch]),
+                Event::BaselineChanged(vec![(id(3), 2)]),
+                Event::AssetsChanged(vec![id(3)]),
+                Event::LibraryChanged,
+                Event::ReviewBatchesChanged(vec![batch]),
+                Event::CollectionsChanged,
+            ]
+        );
     }
 
     #[test]

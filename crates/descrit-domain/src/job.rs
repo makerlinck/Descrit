@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AnnotateRun, AssetId, CollectionId, DomainError, JobId, Timestamp, UploadSessionId};
+use crate::{
+    AnnotateRun, AssetId, BatchId, CollectionId, DomainError, EquivalenceGroupId, JobId, TermId,
+    Timestamp, UploadSessionId,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,16 +13,32 @@ pub enum JobKind {
     Import,
     TrashPurge,
     Annotate,
+    /// 抽检批次通过后把未抽中的成员升为 sampled
+    ReviewPromote,
+    /// 撤销已通过的批次：仍因它处于 sampled 的成员回到 draft
+    ReviewRevoke,
+    /// 「统一资源库中的词条记录」：把基准中组内其它资源库词条改写为代表词条
+    TermUnify,
 }
 
 impl JobKind {
-    pub const ALL: [JobKind; 3] = [Self::Import, Self::TrashPurge, Self::Annotate];
+    pub const ALL: [JobKind; 6] = [
+        Self::Import,
+        Self::TrashPurge,
+        Self::Annotate,
+        Self::ReviewPromote,
+        Self::ReviewRevoke,
+        Self::TermUnify,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Import => "import",
             Self::TrashPurge => "trash_purge",
             Self::Annotate => "annotate",
+            Self::ReviewPromote => "review_promote",
+            Self::ReviewRevoke => "review_revoke",
+            Self::TermUnify => "term_unify",
         }
     }
 
@@ -27,9 +46,17 @@ impl JobKind {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
+    /// 能否取消（契约 `cancelJob`）：批次的升级与撤销任务执行批次已经做出的决定，不能取消。
+    pub fn cancellable(self) -> bool {
+        !matches!(self, Self::ReviewPromote | Self::ReviewRevoke)
+    }
+
     /// 两类任务不能同时执行：
     /// - 清空回收站与一切任务互斥（它删除 CAS 文件、资源行与基准）；
     /// - 标注任务之间互斥（同一时间只有一个在推理）；标注与导入不互斥。
+    ///
+    /// 批次的升级与撤销任务、统一任务与其它任务（除清空回收站）不互斥：每个资源在它自己的写事务中按当前数据
+    /// 判断与改写（统一与同一组的另一个统一在提交时就互斥，见 `App::unify_terms`）。
     pub fn exclusive_with(self, other: JobKind) -> bool {
         self == Self::TrashPurge
             || other == Self::TrashPurge
@@ -184,7 +211,8 @@ impl ErrorCode {
 /// 某类任务中不可重试的失败项错误码（契约 `Job.retryable`）：
 /// - 只取决于内容的失败（重试结果不会改变）；
 /// - 标注任务中资源已不存在或已移入回收站（not_found）；
-/// - 标注任务中写入基准时内容校验失败（invalid_request）。
+/// - 标注任务中写入基准时内容校验失败（invalid_request）；
+/// - 统一任务中现有内容按当前规则不再合法（invalid_request）。
 pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
     match kind {
         JobKind::Annotate => &[
@@ -193,7 +221,14 @@ pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
             ErrorCode::NotFound,
             ErrorCode::InvalidRequest,
         ],
-        JobKind::Import | JobKind::TrashPurge => &ErrorCode::CONTENT_ERRORS,
+        JobKind::TermUnify => &[
+            ErrorCode::UnsupportedMedia,
+            ErrorCode::MediaTooLarge,
+            ErrorCode::InvalidRequest,
+        ],
+        JobKind::Import | JobKind::TrashPurge | JobKind::ReviewPromote | JobKind::ReviewRevoke => {
+            &ErrorCode::CONTENT_ERRORS
+        }
     }
 }
 
@@ -255,6 +290,21 @@ pub enum JobParams {
     Annotate {
         runs: Vec<AnnotateRun>,
     },
+    /// 批次通过后的升级；任务项（每个未抽中的成员一项）在开始时生成
+    ReviewPromote {
+        batch_id: BatchId,
+    },
+    /// 批次撤销后的降级；任务项（每个升级过的成员一项）在开始时生成
+    ReviewRevoke {
+        batch_id: BatchId,
+    },
+    /// 统一资源库中的词条记录：基准中 `others`（提交时组中其它资源库词条）改写为 `representative`；
+    /// 任务项（每个含有 `others` 的资源一项）在开始时生成
+    TermUnify {
+        group_id: EquivalenceGroupId,
+        representative: TermId,
+        others: Vec<TermId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -272,6 +322,17 @@ impl JobParams {
             Self::Import { .. } => JobKind::Import,
             Self::TrashPurge => JobKind::TrashPurge,
             Self::Annotate { .. } => JobKind::Annotate,
+            Self::ReviewPromote { .. } => JobKind::ReviewPromote,
+            Self::ReviewRevoke { .. } => JobKind::ReviewRevoke,
+            Self::TermUnify { .. } => JobKind::TermUnify,
+        }
+    }
+
+    /// 批次任务所属的批次。
+    pub fn review_batch(&self) -> Option<BatchId> {
+        match self {
+            Self::ReviewPromote { batch_id } | Self::ReviewRevoke { batch_id } => Some(*batch_id),
+            _ => None,
         }
     }
 }
@@ -293,9 +354,39 @@ pub enum JobResult {
         proposed: u64,
         unchanged: u64,
         failed: u64,
+        /// 因自动填充而新建的资源库词条数
         new_terms: u64,
-        imported_terms: u64,
     },
+    /// 契约 `ReviewBatchJobResult`
+    ReviewPromote {
+        changed: u64,
+        skipped: u64,
+    },
+    ReviewRevoke {
+        changed: u64,
+        skipped: u64,
+    },
+    /// 契约 `TermUnifyResult`
+    TermUnify {
+        rewritten: u64,
+        skipped: u64,
+    },
+}
+
+/// 统一任务的计数（契约 `TermUnifyResult`）：`rewritten` 为产生了 term_unify 修订的基准，`skipped` 为处理时已
+/// 不含需要改写的词条的基准（含已被清除的资源；不含取消任务时跳过的项）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct UnifyCounts {
+    pub rewritten: u64,
+    pub skipped: u64,
+}
+
+/// 批次任务的成员计数（契约 `ReviewBatchJobResult`）：`changed` 为升为 sampled（或撤销时回到 draft）的成员，
+/// `skipped` 为不符合条件而没有处理的成员（不含取消任务时跳过的项）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct ReviewCounts {
+    pub changed: u64,
+    pub skipped: u64,
 }
 
 /// 标注一个资源的结果，按「资源 × 提议类型」计数。
@@ -304,7 +395,7 @@ pub struct AnnotateCounts {
     pub auto_filled: u64,
     pub proposed: u64,
     pub unchanged: u64,
-    /// 自动填充时新建的 unknown 词条
+    /// 自动填充时新建的资源库词条（分类取自模型的参考词库，不在其中的为 unknown）
     pub new_terms: u64,
 }
 
@@ -319,6 +410,10 @@ pub enum ItemOutcome {
     Purged,
     /// 已标注
     Annotated(AnnotateCounts),
+    /// 批次成员已升为 sampled（或撤销时回到 draft）
+    ReviewChanged,
+    /// 基准中的词条已统一为代表词条
+    Unified,
 }
 
 /// 单项的处理结果。
@@ -376,8 +471,10 @@ pub struct Job {
     pub purged: u64,
     /// 标注任务的计数
     pub annotate: AnnotateCounts,
-    /// 标注任务开始时自动导入模型标签表所新建或改了分类的词条数
-    pub imported_terms: u64,
+    /// 批次任务的成员计数
+    pub review: ReviewCounts,
+    /// 统一任务的计数
+    pub unify: UnifyCounts,
     /// status=failed 时的整体错误
     pub error: Option<JobError>,
     pub cancel_requested: bool,
@@ -406,7 +503,8 @@ impl Job {
             duplicates: 0,
             purged: 0,
             annotate: AnnotateCounts::default(),
-            imported_terms: 0,
+            review: ReviewCounts::default(),
+            unify: UnifyCounts::default(),
             error: None,
             cancel_requested: false,
             held: false,
@@ -451,7 +549,15 @@ impl Job {
         self.total = Some(total);
     }
 
+    /// 取消（契约 `cancelJob`）：queued 立即结束，running 在当前项处理完后结束，已结束的 409。review_promote 与
+    /// review_revoke 不能取消（409）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
     pub fn request_cancel(&mut self, now: Timestamp) -> Result<CancelEffect, DomainError> {
+        if !self.kind().cancellable() {
+            return Err(DomainError::Conflict(format!(
+                "{} jobs cannot be cancelled: they carry out a decision the review batch has made",
+                self.kind().as_str()
+            )));
+        }
         match self.status {
             JobStatus::Queued => {
                 self.status = JobStatus::Cancelled;
@@ -511,11 +617,25 @@ impl Job {
                         self.annotate.unchanged += c.unchanged;
                         self.annotate.new_terms += c.new_terms;
                     }
+                    ItemOutcome::ReviewChanged => self.review.changed += 1,
+                    ItemOutcome::Unified => self.unify.rewritten += 1,
                 }
             }
             ItemResult::Failed(_) => self.failed += 1,
             ItemResult::Skipped => self.skipped += 1,
         }
+    }
+
+    /// 批次任务中不符合条件的成员：任务项记为 skipped，并计入结果的 `skipped`。
+    pub fn record_review_skip(&mut self) {
+        self.record(&ItemResult::Skipped);
+        self.review.skipped += 1;
+    }
+
+    /// 统一任务中已不含需要改写的词条的基准：任务项记为 skipped，并计入结果的 `skipped`。
+    pub fn record_unify_skip(&mut self) {
+        self.record(&ItemResult::Skipped);
+        self.unify.skipped += 1;
     }
 
     /// 没有剩余项，或者收到取消请求后结束。
@@ -555,7 +675,18 @@ impl Job {
                 unchanged: self.annotate.unchanged,
                 failed: self.failed,
                 new_terms: self.annotate.new_terms,
-                imported_terms: self.imported_terms,
+            },
+            JobKind::ReviewPromote => JobResult::ReviewPromote {
+                changed: self.review.changed,
+                skipped: self.review.skipped,
+            },
+            JobKind::ReviewRevoke => JobResult::ReviewRevoke {
+                changed: self.review.changed,
+                skipped: self.review.skipped,
+            },
+            JobKind::TermUnify => JobResult::TermUnify {
+                rewritten: self.unify.rewritten,
+                skipped: self.unify.skipped,
             },
         })
     }
@@ -650,6 +781,34 @@ mod tests {
         assert_eq!(j.status, JobStatus::Cancelled);
     }
 
+    /// 批次任务不能取消（契约 `cancelJob`），无论排队、执行中还是已结束；状态不变。
+    #[test]
+    fn review_batch_jobs_cannot_be_cancelled() {
+        let batch_id = crate::BatchId(ulid::Ulid(7));
+        for params in [
+            JobParams::ReviewPromote { batch_id },
+            JobParams::ReviewRevoke { batch_id },
+        ] {
+            assert!(!params.kind().cancellable());
+            let mut j = Job::new(JobId(ulid::Ulid(1)), params, None, t(0));
+            assert!(matches!(
+                j.request_cancel(t(1)),
+                Err(DomainError::Conflict(_))
+            ));
+            assert_eq!((j.status, j.cancel_requested), (JobStatus::Queued, false));
+            j.start(t(2)).unwrap();
+            assert!(j.request_cancel(t(3)).is_err());
+            assert_eq!((j.status, j.cancel_requested), (JobStatus::Running, false));
+        }
+        for kind in JobKind::ALL {
+            assert_eq!(
+                kind.cancellable(),
+                !matches!(kind, JobKind::ReviewPromote | JobKind::ReviewRevoke),
+                "{kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn held_jobs_do_not_start() {
         let mut j = job();
@@ -735,6 +894,92 @@ mod tests {
             serde_json::to_value(j.result().unwrap()).unwrap(),
             serde_json::json!({"kind": "import", "added": 1, "duplicates": 1, "failed": 1})
         );
+    }
+
+    /// 批次任务：成员计数与契约 `ReviewBatchJobResult` 的形状；参数按 kind 序列化。
+    #[test]
+    fn review_job_counts_and_result() {
+        let batch = BatchId(ulid::Ulid(7));
+        let mut j = Job::new(
+            JobId(ulid::Ulid(3)),
+            JobParams::ReviewPromote { batch_id: batch },
+            Some("第一批".into()),
+            t(0),
+        );
+        assert_eq!(j.kind(), JobKind::ReviewPromote);
+        assert_eq!(j.params.review_batch(), Some(batch));
+        j.start(t(1)).unwrap();
+        j.record(&ItemResult::Done {
+            outcome: ItemOutcome::ReviewChanged,
+            asset_id: None,
+        });
+        j.record_review_skip();
+        // 批次任务不能取消；按项跳过（skip_pending）的计数规则与其它任务相同，只计入 progress
+        assert!(j.request_cancel(t(2)).is_err());
+        j.skip_pending(3);
+        j.finish(t(3));
+        assert_eq!((j.done, j.skipped), (1, 4), "跳过的待处理项只计入 progress");
+        assert_eq!(
+            serde_json::to_value(j.result().unwrap()).unwrap(),
+            serde_json::json!({"kind": "review_promote", "changed": 1, "skipped": 1})
+        );
+        let revoke = JobParams::ReviewRevoke { batch_id: batch };
+        assert_eq!(
+            serde_json::to_value(&revoke).unwrap(),
+            serde_json::json!({"kind": "review_revoke", "batch_id": "00000000000000000000000007"})
+        );
+        assert!(!JobKind::ReviewPromote.exclusive_with(JobKind::Annotate));
+        assert!(JobKind::ReviewRevoke.exclusive_with(JobKind::TrashPurge));
+        for k in JobKind::ALL {
+            assert_eq!(JobKind::parse(k.as_str()), Some(k));
+        }
+    }
+
+    /// 统一任务：计数与契约 `TermUnifyResult` 的形状；内容校验失败的项不可重试；参数按 kind 序列化。
+    #[test]
+    fn unify_job_counts_and_result() {
+        let params = JobParams::TermUnify {
+            group_id: EquivalenceGroupId(ulid::Ulid(9)),
+            representative: TermId(1),
+            others: vec![TermId(2), TermId(3)],
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({"kind": "term_unify", "group_id": "00000000000000000000000009",
+                               "representative": 1, "others": [2, 3]})
+        );
+        let mut j = Job::new(JobId(ulid::Ulid(3)), params, Some("long_hair".into()), t(0));
+        assert_eq!(j.kind(), JobKind::TermUnify);
+        assert_eq!(j.params.review_batch(), None);
+        j.start(t(1)).unwrap();
+        for _ in 0..2 {
+            j.record(&ItemResult::Done {
+                outcome: ItemOutcome::Unified,
+                asset_id: None,
+            });
+        }
+        j.record_unify_skip();
+        j.record(&ItemResult::Failed(JobError::new(
+            ErrorCode::InvalidRequest,
+            "x",
+        )));
+        j.finish(t(2));
+        assert_eq!((j.done, j.skipped, j.failed), (2, 1, 1));
+        assert_eq!(
+            serde_json::to_value(j.result().unwrap()).unwrap(),
+            serde_json::json!({"kind": "term_unify", "rewritten": 2, "skipped": 1})
+        );
+        assert!(!item_error_retryable(
+            JobKind::TermUnify,
+            ErrorCode::InvalidRequest
+        ));
+        assert!(item_error_retryable(
+            JobKind::TermUnify,
+            ErrorCode::Internal
+        ));
+        assert!(!JobKind::TermUnify.exclusive_with(JobKind::TermUnify));
+        assert!(!JobKind::TermUnify.exclusive_with(JobKind::ReviewPromote));
+        assert!(JobKind::TermUnify.exclusive_with(JobKind::TrashPurge));
     }
 
     #[test]

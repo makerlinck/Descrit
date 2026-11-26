@@ -1,5 +1,6 @@
-//! 标注任务（annotate，M2a 计划 §3.5.5）：提交、开始处理资源之前自动导入模型标签表、逐项推理并在一个事务里
-//! 写入自动填充或待审提议。推理当前项时，另一个线程解码与预处理下一项（流水线）。
+//! 标注任务（annotate，M2a 计划 §3.5.5、M2b 计划 §3.4.5）：提交、逐项推理并在一个事务里写入自动填充或
+//! 待审提议。推理当前项时，另一个线程解码与预处理下一项（流水线）。模型标签表不导入资源库词表：它登记为
+//! 参考词库（`references`），提供方输出按名称解析。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -9,12 +10,14 @@ use descrit_domain::{
     AnnotateCounts, AnnotateRun, AssetId, AssetStatus, CommitKind, EntryResolution, ErrorCode,
     ItemOutcome, ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus, MAX_TAGS,
     MediaType, PROVIDER_WD14, Proposal, ProposalEntry, ProposalId, ProposalKind, ProposalStatus,
-    RatingScores, ResourceClass, TermCategory, TermTrait, auto_fill_allowed, drop_rejected,
-    rating_entry, round_confidence, same_open_keys, tag_entries, valid_model_id,
+    RatingScores, ResourceClass, auto_fill_allowed, drop_rejected, rating_entry, round_confidence,
+    same_open_keys, tag_entries, valid_model_id,
 };
 use serde_json::json;
 
 use crate::baseline::{BaselineCommitter, canonical_json, load_content, sha256_hex};
+use crate::issues::IssueChanges;
+use crate::vocabulary::Resolver;
 use crate::{
     App, AppError, AppResult, Event, MediaErrorKind, ModelError, PreparedInput, Step, StepReport,
     TagCategory, TagTable, TaggerOutput, TaggerSession, Tx, read_autofill,
@@ -101,7 +104,7 @@ fn prepare_inputs(
         .collect()
 }
 
-/// 提供方给出的一个标签（已清理、已按阈值取舍、已按别名解析）。
+/// 提供方给出的一个标签（已清理、已按阈值取舍、已按名称解析为资源库词条名或保持原名）。
 struct ProviderTag {
     name: String,
     /// 提供方给出的原名（payload 中记录）
@@ -123,6 +126,7 @@ fn collect_tags(
     run: &AnnotateRun,
     table: &TagTable,
     output: &TaggerOutput,
+    resolver: &Resolver,
 ) -> AppResult<Vec<ProviderTag>> {
     let mut tags: Vec<ProviderTag> = Vec::new();
     for (tag, score) in table.tags.iter().zip(&output.scores) {
@@ -153,7 +157,9 @@ fn collect_tags(
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(tags.len());
     for mut t in tags {
-        if let Some(term) = tx.term_by_alias(&t.name)? {
+        // 名称解析（提供方输出，§3.4.5）：资源库词条名、别名、该模型参考词库中等价的参考词条、弃用的替代；
+        // 都不是时保持提供方原名（只有被自动填充时才新建词条）
+        if let Some((term, _)) = resolver.existing(tx, &t.name)? {
             t.name = term.name;
         }
         if seen.insert(t.name.clone()) {
@@ -208,38 +214,6 @@ fn payload(out: &RunOutput, kind: ProposalKind) -> String {
         _ => json!({ "scores": out.rating.rounded() }),
     };
     canonical_json(&value)
-}
-
-/// 自动导入一份标签表（一个事务内）：general / character 建词条；已有的同名 unknown 词条改为标签表的分类；
-/// 其它已是词条名或别名的不改动；不做近似重复检查。返回新建与改了分类的词条数。
-fn import_tag_table(tx: &mut dyn Tx, table: &TagTable) -> AppResult<u64> {
-    let mut count = 0;
-    for tag in &table.tags {
-        let category = match tag.category {
-            TagCategory::General => TermCategory::General,
-            TagCategory::Character => TermCategory::Character,
-        };
-        let traits: &[TermTrait] = if tag.verbatim {
-            &[TermTrait::Verbatim]
-        } else {
-            &[]
-        };
-        match tx.term_by_name(&tag.name)? {
-            Some(term) if term.category == TermCategory::Unknown => {
-                let mut merged = term.traits.clone();
-                merged.extend_from_slice(traits);
-                tx.update_term(term.id, category, &merged)?;
-                count += 1;
-            }
-            Some(_) => {}
-            None if tx.term_by_alias(&tag.name)?.is_some() => {}
-            None => {
-                tx.insert_term(&tag.name, category, traits)?;
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
 }
 
 impl App {
@@ -345,7 +319,7 @@ impl App {
             job.finish(now);
             tx.insert_job(&job)?;
         } else {
-            // 任务项已生成，但开始处理资源之前还要导入模型标签表（planned=false）
+            // 任务项已生成；开始处理资源之前先确认各模型的标签表可以读取（planned=false）
             job.total = Some(titles.len() as u64);
             tx.insert_job(&job)?;
             let items: Vec<JobItem> = titles
@@ -363,13 +337,19 @@ impl App {
         Ok(job.id)
     }
 
-    /// 开始处理资源之前：各 run 所用模型的标签表若还没有导入，先自动导入（一个事务）。
-    /// 标签表无法读取时任务整体失败（model_unavailable）。
+    /// 开始处理资源之前：读取各 run 所用模型的标签表（无法读取时任务整体失败，model_unavailable）；标签表
+    /// 还没有登记为参考词库、或登记之后变了（例如文件变化后重新扫描了目录），先登记或按名称更新，提供方输出的
+    /// 名称解析与新词条的分类都用它。不触碰资源库词表（unknown 的补全除外）。
     pub(crate) fn plan_annotate(&self, job: &Job, runs: &[AnnotateRun]) -> AppResult<Step> {
+        let registry = self.ports.models.registry();
         let mut tables = Vec::with_capacity(runs.len());
         for run in runs {
-            match self.ports.models.tag_table(&run.model_id) {
-                Ok(t) => tables.push((run.model_id.clone(), t)),
+            let info = registry.get(&run.model_id).cloned();
+            match self.ports.models.tag_table(&run.model_id).and_then(|t| {
+                info.ok_or_else(|| ModelError::NotFound(run.model_id.clone()))
+                    .map(|i| (i, t))
+            }) {
+                Ok(t) => tables.push(t),
                 Err(e) => {
                     let error = JobError::new(ErrorCode::ModelUnavailable, e.to_string());
                     let mut tx = self.ports.store.begin()?;
@@ -382,27 +362,18 @@ impl App {
                 }
             }
         }
-        let now = self.ports.clock.now();
+        // 所用模型的标签表登记失败时任务失败（提供方输出的名称解析要用它）；失败的模型已记录日志
+        if let Some((_, e)) = self.register_tables(&tables).failed.into_iter().next() {
+            return Err(e);
+        }
         let mut tx = self.ports.store.begin()?;
         let mut fresh = tx
             .job(job.id)?
             .ok_or_else(|| AppError::NotFound(format!("job {}", job.id)))?;
-        let mut imported = 0;
-        for (model_id, table) in &tables {
-            if !tx.vocabulary_imported(&table.sha256)? {
-                imported += import_tag_table(tx.as_mut(), table)?;
-                tx.record_vocabulary_import(&table.sha256, model_id, now)?;
-            }
-        }
-        fresh.imported_terms += imported;
         let total = tx.item_count(job.id)?;
         fresh.plan(total);
         tx.update_job(&fresh)?;
         tx.commit()?;
-        if imported > 0 {
-            tracing::info!(job = %job.id, imported, "imported model tag tables into the vocabulary");
-            self.publish(Event::TermsChanged);
-        }
         Ok(Step::Continue(StepReport::default()))
     }
 
@@ -575,9 +546,15 @@ impl App {
         let settings = read_autofill(tx.as_mut())?;
         let content = load_content(tx.as_mut(), &current.content_hash)?;
         let mut results = Vec::with_capacity(runs.len());
-        for ((run, session), output) in runs.iter().zip(sessions).zip(outputs) {
+        let mut resolvers = Vec::with_capacity(runs.len());
+        for run in runs {
+            resolvers.push(Resolver::provider(tx.as_mut(), &run.model_id)?);
+        }
+        for (((run, session), output), resolver) in
+            runs.iter().zip(sessions).zip(outputs).zip(&resolvers)
+        {
             results.push(RunOutput {
-                tags: collect_tags(tx.as_mut(), run, session.tags(), output)?,
+                tags: collect_tags(tx.as_mut(), run, session.tags(), output, resolver)?,
                 rating: output.rating,
                 version: session.version().to_string(),
             });
@@ -599,6 +576,7 @@ impl App {
         let mut counts = AnnotateCounts::default();
         let mut proposals_changed = false;
         let mut new_revision = None;
+        let mut usage_changed = Vec::new();
         let mut base = content.clone();
         let mut base_revision = current.revision;
 
@@ -640,6 +618,12 @@ impl App {
             for it in &mut next.items {
                 it.terms.retain(|t| tag_set.contains(t));
             }
+            // 自动填充的新词条按写入 tags 的提供方（模型）的参考词库取分类
+            let resolver = &resolvers[changed_kinds
+                .iter()
+                .find(|(_, k)| *k == ProposalKind::Tags)
+                .or(changed_kinds.first())
+                .map_or(0, |(ri, _)| *ri)];
             let prepared = if changed_kinds.is_empty() {
                 None
             } else {
@@ -648,6 +632,7 @@ impl App {
                     &current,
                     CommitKind::AutoFill,
                     &next,
+                    resolver,
                 )?)
             };
             match prepared {
@@ -695,10 +680,13 @@ impl App {
                         actor,
                         applied,
                         now,
+                        resolver,
+                        &Default::default(),
                     )?;
                     counts.auto_filled += changed_kinds.len() as u64;
                     counts.unchanged += (autofill.len() - changed_kinds.len()) as u64;
                     counts.new_terms += written.new_terms;
+                    usage_changed = written.usage_changed;
                     base = prepared.content;
                     base_revision = written.record.revision;
                     new_revision = Some(written.record.revision);
@@ -767,6 +755,12 @@ impl App {
             counts.proposed += 1;
         }
 
+        // 问题条件：新的待审提议（verified / sampled 的资源）与自动填充改变的 usage（含新建的 unknown 词条）
+        let issues = self.sync_issues(
+            tx.as_mut(),
+            &IssueChanges::assets([asset.clone()]).with_terms(usage_changed),
+        )?;
+
         let result = ItemResult::Done {
             outcome: ItemOutcome::Annotated(counts),
             asset_id: Some(asset.clone()),
@@ -775,7 +769,7 @@ impl App {
         job.record(&result);
         tx.update_job(&job)?;
         tx.commit()?;
-        let changed = new_revision.is_some() || proposals_changed;
+        let changed = new_revision.is_some() || proposals_changed || !issues.assets.is_empty();
         Ok(Step::Continue(StepReport {
             asset: changed.then(|| asset.clone()),
             collections_changed: false,
@@ -783,6 +777,9 @@ impl App {
             proposals: proposals_changed.then(|| asset.clone()),
             terms_changed: counts.new_terms > 0,
             library_changed: changed,
+            issues_changed: issues.changed,
+            // 自动填充可以覆盖 open 批次中未保护的草稿成员：修订改变后它不再有升级资格，批次的计数不变
+            ..StepReport::default()
         }))
     }
 }

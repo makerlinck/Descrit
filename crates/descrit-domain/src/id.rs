@@ -128,6 +128,26 @@ ulid_id!(
     /// 提议 ID
     ProposalId
 );
+ulid_id!(
+    /// 参考词库 ID
+    VocabularyId
+);
+ulid_id!(
+    /// 等价组 ID
+    EquivalenceGroupId
+);
+ulid_id!(
+    /// 实体 ID
+    EntityId
+);
+ulid_id!(
+    /// 问题 ID
+    IssueId
+);
+ulid_id!(
+    /// 抽检批次 ID
+    BatchId
+);
 
 #[cfg(test)]
 mod tests {

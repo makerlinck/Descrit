@@ -5,12 +5,16 @@ mod assets;
 mod auth;
 mod baselines;
 mod collections;
+mod entities;
 mod error;
 mod events;
 mod extract;
 mod imports;
+mod issues;
 mod jobs;
 mod media;
+mod references;
+mod review_batches;
 mod system;
 mod terms;
 
@@ -106,6 +110,9 @@ async fn not_found() -> ApiError {
 pub fn router(state: ApiState) -> Router {
     let upload_limit = usize::try_from(state.config.max_upload_batch_bytes + MULTIPART_OVERHEAD)
         .unwrap_or(usize::MAX);
+    let reference_limit =
+        usize::try_from(descrit_domain::REFERENCE_FILE_MAX_BYTES + references::IMPORT_OVERHEAD)
+            .unwrap_or(usize::MAX);
 
     let public = Router::new()
         .route("/api/health", get(system::health))
@@ -163,6 +170,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/jobs/{job_id}/retry", post(jobs::retry))
         .route("/api/terms", get(terms::list).post(terms::create))
         .route("/api/terms/resolve", post(terms::resolve))
+        .route("/api/equivalences", post(terms::add_equivalence))
+        .route("/api/equivalences/remove", post(terms::remove_equivalence))
+        .route("/api/equivalences/{group_id}", get(terms::get_equivalence))
+        .route(
+            "/api/equivalences/{group_id}/unify/preview",
+            post(terms::preview_unify),
+        )
+        .route("/api/equivalences/{group_id}/unify", post(terms::unify))
         .route(
             "/api/terms/{term_id}",
             get(terms::get_one).patch(terms::patch_one),
@@ -197,6 +212,57 @@ pub fn router(state: ApiState) -> Router {
             "/api/settings",
             get(annotate::get_settings).patch(annotate::patch_settings),
         )
+        .route(
+            "/api/reference-vocabularies",
+            get(references::list)
+                .post(references::import)
+                .layer(DefaultBodyLimit::max(reference_limit)),
+        )
+        .route("/api/reference-vocabularies/order", post(references::order))
+        .route(
+            "/api/reference-vocabularies/{vocabulary_id}",
+            get(references::get_one)
+                .patch(references::patch_one)
+                .delete(references::delete_one),
+        )
+        .route("/api/reference-terms", get(references::terms))
+        .route("/api/entities", get(entities::list).post(entities::create))
+        .route(
+            "/api/entities/{entity_id}",
+            get(entities::get_one)
+                .patch(entities::patch_one)
+                .delete(entities::delete_one),
+        )
+        .route(
+            "/api/review-batches",
+            get(review_batches::list).post(review_batches::create),
+        )
+        .route("/api/review-batches/preview", post(review_batches::preview))
+        .route(
+            "/api/review-batches/{batch_id}",
+            get(review_batches::get_one),
+        )
+        .route(
+            "/api/review-batches/{batch_id}/members",
+            get(review_batches::members),
+        )
+        .route(
+            "/api/review-batches/{batch_id}/decide",
+            post(review_batches::decide),
+        )
+        .route(
+            "/api/review-batches/{batch_id}/cancel",
+            post(review_batches::cancel),
+        )
+        .route(
+            "/api/review-batches/{batch_id}/revoke",
+            post(review_batches::revoke),
+        )
+        .route("/api/issues", get(issues::list))
+        .route("/api/issues/stats", get(issues::stats))
+        .route("/api/issues/dismiss", post(issues::dismiss))
+        .route("/api/issues/resolve", post(issues::resolve))
+        .route("/api/issues/reopen", post(issues::reopen))
         .route("/api/events", get(events::subscribe))
         .route("/media/thumbs/{asset_id}", get(media::thumbnail))
         .route("/media/originals/{asset_id}", get(media::original))

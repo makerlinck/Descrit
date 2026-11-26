@@ -89,11 +89,12 @@ impl App {
         self.ports.models.registry()
     }
 
-    /// 重新扫描模型目录。
-    pub fn rescan_models(&self) -> ModelRegistry {
+    /// 重新扫描模型目录，并把新的或变化了的标签表登记为参考词库（`register_model_references`）。
+    pub fn rescan_models(&self) -> AppResult<ModelRegistry> {
         let registry = self.ports.models.rescan();
         self.publish(Event::SettingsChanged);
-        registry
+        self.register_model_references()?;
+        Ok(registry)
     }
 
     /// 卸载空闲的模型会话（调度器定期调用）。

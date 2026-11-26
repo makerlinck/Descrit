@@ -79,6 +79,10 @@ pub enum Command {
         /// 同时生成词表、基准与待审提议
         #[arg(long)]
         baselines: bool,
+        /// 另外生成审核相关的数据（M2b：批次、问题、实体、参考词库、等价组），规模按 10 万资源给出、随资源数
+        /// 等比缩放；需要 --baselines
+        #[arg(long, requires = "baselines")]
+        review: bool,
     },
 }
 
@@ -307,14 +311,24 @@ fn runtime_options(settings: &Settings) -> RuntimeOptions {
 }
 
 /// `dev-seed`：写入合成资源行（`baselines` 时另外生成词表、基准与提议）。
-pub async fn dev_seed(settings: &Settings, count: u64, baselines: bool) -> anyhow::Result<u64> {
+/// `dev-seed`：返回写入的资源数，以及 `--review` 时附加数据的摘要。
+pub async fn dev_seed(
+    settings: &Settings,
+    count: u64,
+    baselines: bool,
+    review: bool,
+) -> anyhow::Result<(u64, Option<String>)> {
     let options = runtime_options(settings);
-    let n = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<String>)> {
         let runtime = Runtime::open_with(options)?;
-        Ok(runtime.app.dev_seed(count, baselines)?)
+        if review {
+            let (n, report) = runtime.app.dev_seed_review(count)?;
+            Ok((n, Some(report.to_string())))
+        } else {
+            Ok((runtime.app.dev_seed(count, baselines)?, None))
+        }
     })
-    .await??;
-    Ok(n)
+    .await?
 }
 
 #[cfg(test)]

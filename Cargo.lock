@@ -462,7 +462,9 @@ dependencies = [
 name = "descrit-app"
 version = "0.2.0"
 dependencies = [
+ "csv",
  "descrit-domain",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror",
@@ -477,6 +479,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "ulid",
 ]

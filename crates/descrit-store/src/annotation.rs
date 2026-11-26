@@ -2,15 +2,13 @@
 //!
 //! 计数（`terms.usage_count`、`baselines.pending_proposals`）由 schema 中的触发器增量维护。
 
-use std::collections::HashSet;
-
 use descrit_app::{
     BaselineRecord, BaselineWrite, RevisionRecord, StoreError, StoreResult, TermRecord,
 };
 use descrit_domain::{
-    AssetId, AssetStatus, Proposal, ProposalEntry, ProposalId, ProposalKind, ProposalStatus,
-    Rating, ReferenceSize, ReviewState, RevisionAction, TAGS_PREVIEW, TermCategory, TermId,
-    TermTrait, Timestamp, near_key, traits_from_column, traits_to_column,
+    AssetId, AssetStatus, BatchId, Deprecation, EntityId, Proposal, ProposalEntry, ProposalId,
+    ProposalKind, ProposalStatus, Rating, ReferenceSize, ReviewState, RevisionAction, TAGS_PREVIEW,
+    TermCategory, TermId, TermTrait, Timestamp, near_key, traits_from_column, traits_to_column,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -36,9 +34,12 @@ fn ts(t: Timestamp) -> String {
 
 // ---------- 词表 ----------
 
-const TERM_COLUMNS: &str = "t.term_id, t.name, t.category, t.traits";
+/// `TermRecord` 的列（词条表别名为 `t`）。
+pub(crate) const TERM_COLUMNS: &str = "t.term_id, t.name, t.category, t.traits, t.deprecated, t.replaced_by, t.mirror_of, t.entity_id";
+/// `TERM_COLUMNS` 的列数。
+const TERM_COLUMNS_LEN: usize = 8;
 
-fn term_from_row(row: &Row<'_>) -> rusqlite::Result<TermRecord> {
+pub(crate) fn term_from_row(row: &Row<'_>) -> rusqlite::Result<TermRecord> {
     let category: String = row.get(2)?;
     let traits: String = row.get(3)?;
     Ok(TermRecord {
@@ -47,7 +48,76 @@ fn term_from_row(row: &Row<'_>) -> rusqlite::Result<TermRecord> {
         category: TermCategory::parse(&category)
             .ok_or_else(|| conversion(format!("term category {category}")))?,
         traits: traits_from_column(&traits),
+        deprecated: row.get(4)?,
+        replaced_by: row.get::<_, Option<i64>>(5)?.map(TermId),
+        mirror_of: row.get::<_, Option<i64>>(6)?.map(TermId),
+        entity: row
+            .get::<_, Option<String>>(7)?
+            .map(|e| EntityId::parse(&e).map_err(conversion))
+            .transpose()?,
     })
+}
+
+/// 词条的 usage（触发器维护的 `usage_count`）；不存在时为 0。
+pub fn term_usage(conn: &Connection, id: TermId) -> StoreResult<u64> {
+    conn.prepare_cached("SELECT usage_count FROM terms WHERE term_id = ?1")
+        .and_then(|mut st| st.query_row([id.0], |r| r.get(0)).optional())
+        .map(|n: Option<i64>| n.unwrap_or(0) as u64)
+        .map_err(db)
+}
+
+/// 资源当前基准中的词条，按 term_id 升序。
+pub fn baseline_term_ids(conn: &Connection, asset: &AssetId) -> StoreResult<Vec<TermId>> {
+    conn.prepare_cached(
+        "SELECT bt.term_id FROM baselines b JOIN baseline_terms bt ON bt.rid = b.rid
+         WHERE b.asset_id = ?1 ORDER BY bt.term_id",
+    )
+    .and_then(|mut st| {
+        st.query_map([asset.as_str()], |r| r.get(0).map(TermId))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })
+    .map_err(db)
+}
+
+/// 当前基准含有 `terms` 中任一词条的资源（含回收站中的），按 asset_id 升序：每个词条沿
+/// `baseline_terms_term (term_id, rid)` 读出，再按资源去重。
+pub fn assets_with_terms(
+    conn: &Connection,
+    terms: &[TermId],
+) -> StoreResult<Vec<(AssetId, String)>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT a.asset_id, a.title FROM baseline_terms bt JOIN assets a ON a.rid = bt.rid
+             WHERE bt.term_id = ?1",
+        )
+        .map_err(db)?;
+    let mut out = std::collections::BTreeMap::new();
+    for t in terms {
+        let rows = st
+            .query_map([t.0], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(db)?;
+        for (id, title) in rows {
+            out.entry(id).or_insert(title);
+        }
+    }
+    out.into_iter()
+        .map(|(id, title)| {
+            AssetId::parse(&id)
+                .map(|a| (a, title))
+                .map_err(|e| StoreError(e.to_string()))
+        })
+        .collect()
+}
+
+/// 资源 status=pending 的提议数（触发器维护的 `baselines.pending_proposals`）。
+pub fn pending_proposal_count(conn: &Connection, asset: &AssetId) -> StoreResult<u64> {
+    conn.prepare_cached("SELECT pending_proposals FROM baselines WHERE asset_id = ?1")
+        .and_then(|mut st| st.query_row([asset.as_str()], |r| r.get(0)).optional())
+        .map(|n: Option<i64>| n.unwrap_or(0) as u64)
+        .map_err(db)
 }
 
 pub fn term(conn: &Connection, id: TermId) -> StoreResult<Option<TermRecord>> {
@@ -88,7 +158,10 @@ pub fn terms_by_near_key(
         .map_err(db)?;
     let rows = st
         .query_map([key], |r| {
-            Ok((term_from_row(r)?, r.get::<_, Option<String>>(4)?))
+            Ok((
+                term_from_row(r)?,
+                r.get::<_, Option<String>>(TERM_COLUMNS_LEN)?,
+            ))
         })
         .map_err(db)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -171,45 +244,71 @@ pub fn set_implications(conn: &Connection, term: TermId, implied: &[TermId]) -> 
     Ok(())
 }
 
-pub fn implied_closure(conn: &Connection, starts: &[TermId]) -> StoreResult<HashSet<TermId>> {
+pub fn unknown_terms(conn: &Connection) -> StoreResult<Vec<TermRecord>> {
     let mut st = conn
-        .prepare_cached("SELECT implied_id FROM term_implications WHERE term_id = ?1")
+        .prepare_cached(&format!(
+            "SELECT {TERM_COLUMNS} FROM terms t WHERE t.category = 'unknown' ORDER BY t.term_id"
+        ))
         .map_err(db)?;
-    let mut seen: HashSet<TermId> = starts.iter().copied().collect();
-    let mut stack: Vec<TermId> = starts.to_vec();
-    while let Some(t) = stack.pop() {
-        let next = st
-            .query_map([t.0], |r| r.get::<_, i64>(0))
-            .map_err(db)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db)?;
-        for n in next {
-            if seen.insert(TermId(n)) {
-                stack.push(TermId(n));
-            }
-        }
-    }
-    Ok(seen)
+    let rows = st
+        .query_map([], term_from_row)
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    Ok(rows)
 }
 
-pub fn vocabulary_imported(conn: &Connection, sha: &str) -> StoreResult<bool> {
-    conn.prepare_cached("SELECT 1 FROM vocabulary_imports WHERE tags_sha256 = ?1")
-        .and_then(|mut st| st.query_row([sha], |_| Ok(())).optional())
-        .map(|r| r.is_some())
-        .map_err(db)
+pub fn implied_terms(conn: &Connection, term: TermId) -> StoreResult<Vec<TermId>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT implied_id FROM term_implications WHERE term_id = ?1 ORDER BY implied_id",
+        )
+        .map_err(db)?;
+    let rows = st
+        .query_map([term.0], |r| Ok(TermId(r.get(0)?)))
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    Ok(rows)
 }
 
-pub fn record_vocabulary_import(
+pub fn set_term_deprecation(
     conn: &Connection,
-    sha: &str,
-    model_id: &str,
-    at: Timestamp,
+    id: TermId,
+    deprecation: Deprecation,
 ) -> StoreResult<()> {
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO vocabulary_imports (tags_sha256, model_id, imported_at) VALUES (?1, ?2, ?3)",
-    )
-    .and_then(|mut st| st.execute(params![sha, model_id, ts(at)]))
-    .map_err(db)?;
+    conn.prepare_cached("UPDATE terms SET deprecated = ?2, replaced_by = ?3 WHERE term_id = ?1")
+        .and_then(|mut st| {
+            st.execute(params![
+                id.0,
+                deprecation.deprecated,
+                deprecation.replaced_by.map(|t| t.0)
+            ])
+        })
+        .map_err(db)?;
+    Ok(())
+}
+
+pub fn terms_replaced_by(conn: &Connection, id: TermId) -> StoreResult<Vec<TermId>> {
+    let mut st = conn
+        .prepare_cached("SELECT term_id FROM terms WHERE replaced_by = ?1 ORDER BY term_id")
+        .map_err(db)?;
+    let rows = st
+        .query_map([id.0], |r| Ok(TermId(r.get(0)?)))
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    Ok(rows)
+}
+
+pub fn set_term_mirror(
+    conn: &Connection,
+    id: TermId,
+    mirror_of: Option<TermId>,
+) -> StoreResult<()> {
+    conn.prepare_cached("UPDATE terms SET mirror_of = ?2 WHERE term_id = ?1")
+        .and_then(|mut st| st.execute(params![id.0, mirror_of.map(|t| t.0)]))
+        .map_err(db)?;
     Ok(())
 }
 
@@ -234,14 +333,24 @@ pub fn insert_baseline(conn: &Connection, asset: &AssetId, hash: &str) -> StoreR
 
 pub fn baseline(conn: &Connection, asset: &AssetId) -> StoreResult<Option<BaselineRecord>> {
     conn.prepare_cached(
-        "SELECT a.status, a.width, a.height, b.revision, b.review_state, b.protected, b.content_hash, b.updated_at
-         FROM baselines b JOIN assets a ON a.asset_id = b.asset_id WHERE b.asset_id = ?1",
+        &format!(
+            "SELECT a.status, a.width, a.height, b.revision, b.review_state, b.protected, b.content_hash,
+                    b.updated_at, {}, b.review_batch_id
+             FROM baselines b JOIN assets a ON a.asset_id = b.asset_id WHERE b.asset_id = ?1",
+            crate::batch::OPEN_BATCH_OF
+        ),
     )
     .and_then(|mut st| {
         st.query_row([asset.as_str()], |r| {
             let status: String = r.get(0)?;
             let state: String = r.get(4)?;
             let updated: Option<String> = r.get(7)?;
+            let batch = |i: usize| -> rusqlite::Result<Option<BatchId>> {
+                r.get::<_, Option<String>>(i)?
+                    .map(|b| BatchId::parse(&b))
+                    .transpose()
+                    .map_err(conversion)
+            };
             Ok(BaselineRecord {
                 asset_id: asset.clone(),
                 status: AssetStatus::parse(&status)
@@ -256,6 +365,8 @@ pub fn baseline(conn: &Connection, asset: &AssetId) -> StoreResult<Option<Baseli
                 protected: r.get(5)?,
                 content_hash: r.get(6)?,
                 updated_at: updated.as_deref().map(parse_ts).transpose()?,
+                open_batch: batch(8)?,
+                review_batch: batch(9)?,
             })
         })
         .optional()
@@ -355,7 +466,8 @@ pub fn write_baseline(conn: &Connection, w: &BaselineWrite) -> StoreResult<()> {
     let n = conn
         .prepare_cached(
             "UPDATE baselines SET revision = ?2, review_state = ?3, protected = ?4, nl = ?5, rating = ?6,
-               content_hash = ?7, tag_count = ?8, item_count = ?9, updated_at = ?10, tags_preview = ?11
+               content_hash = ?7, tag_count = ?8, item_count = ?9, updated_at = ?10, tags_preview = ?11,
+               review_batch_id = CASE WHEN ?3 = 'sampled' THEN review_batch_id END
              WHERE asset_id = ?1",
         )
         .and_then(|mut st| {
@@ -378,9 +490,39 @@ pub fn write_baseline(conn: &Connection, w: &BaselineWrite) -> StoreResult<()> {
         return Err(StoreError(format!("baseline of {asset} does not exist")));
     }
     let rid = baseline_rid(conn, &w.asset_id)?;
-    conn.prepare_cached("DELETE FROM baseline_terms WHERE rid = ?1")
-        .and_then(|mut st| st.execute([rid]))
+    // 词条投影按差异改写：只删除离开的、插入新加入的、改动位置变了的。整体删除再插入会让每个词条的 usage 触发器
+    // 先减后加（各改写一次 terms_usage 索引），统一词条记录等只改一两个词条的写入因此慢一个数量级
+    let old: std::collections::HashMap<i64, i64> = conn
+        .prepare_cached("SELECT term_id, position FROM baseline_terms WHERE rid = ?1")
+        .and_then(|mut st| {
+            st.query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
+        })
         .map_err(db)?;
+    let new: std::collections::HashSet<i64> = w.term_ids.iter().map(|t| t.0).collect();
+    let mut delete = conn
+        .prepare_cached("DELETE FROM baseline_terms WHERE rid = ?1 AND term_id = ?2")
+        .map_err(db)?;
+    for t in old.keys().filter(|t| !new.contains(t)) {
+        delete.execute(params![rid, t]).map_err(db)?;
+    }
+    let mut insert = conn
+        .prepare_cached("INSERT INTO baseline_terms (rid, term_id, position) VALUES (?1, ?2, ?3)")
+        .map_err(db)?;
+    let mut moved = conn
+        .prepare_cached("UPDATE baseline_terms SET position = ?3 WHERE rid = ?1 AND term_id = ?2")
+        .map_err(db)?;
+    for (i, t) in w.term_ids.iter().enumerate() {
+        match old.get(&t.0) {
+            Some(&p) if p == i as i64 => {}
+            Some(_) => {
+                moved.execute(params![rid, t.0, i as i64]).map_err(db)?;
+            }
+            None => {
+                insert.execute(params![rid, t.0, i as i64]).map_err(db)?;
+            }
+        }
+    }
     for sql in [
         "DELETE FROM item_terms WHERE asset_id = ?1",
         "DELETE FROM baseline_items WHERE asset_id = ?1",
@@ -388,12 +530,6 @@ pub fn write_baseline(conn: &Connection, w: &BaselineWrite) -> StoreResult<()> {
         conn.prepare_cached(sql)
             .and_then(|mut st| st.execute([asset]))
             .map_err(db)?;
-    }
-    let mut st = conn
-        .prepare_cached("INSERT INTO baseline_terms (rid, term_id, position) VALUES (?1, ?2, ?3)")
-        .map_err(db)?;
-    for (i, t) in w.term_ids.iter().enumerate() {
-        st.execute(params![rid, t.0, i as i64]).map_err(db)?;
     }
     let mut items = conn
         .prepare_cached(
@@ -680,7 +816,8 @@ mod tests {
             .unwrap()
         };
         let counted = rows(
-            "SELECT status, review_state, protected, pending, n FROM library_counts WHERE n <> 0 ORDER BY 1, 2, 3, 4",
+            "SELECT status, review_state, protected, pending, SUM(n) FROM library_counts
+             GROUP BY 1, 2, 3, 4 HAVING SUM(n) <> 0 ORDER BY 1, 2, 3, 4",
         );
         let scanned = rows(
             "SELECT a.status, b.review_state, b.protected, b.pending_proposals > 0, COUNT(*)
@@ -856,8 +993,8 @@ mod tests {
             vec![TermTrait::Verbatim]
         );
         tx.set_implications(girl, &[hair]).unwrap();
-        assert!(tx.implied_closure(&[girl]).unwrap().contains(&hair));
-        assert!(!tx.implied_closure(&[hair]).unwrap().contains(&girl));
+        assert_eq!(tx.implied_terms(girl).unwrap(), [hair]);
+        assert!(tx.implied_terms(hair).unwrap().is_empty());
 
         let rec = tx.baseline(&a.id).unwrap().unwrap();
         assert_eq!(
@@ -973,9 +1110,6 @@ mod tests {
             tx.setting("autofill").unwrap().as_deref(),
             Some("{\"a\":2}")
         );
-        assert!(!tx.vocabulary_imported("sha").unwrap());
-        tx.record_vocabulary_import("sha", "m", t(1)).unwrap();
-        assert!(tx.vocabulary_imported("sha").unwrap());
         tx.commit().unwrap();
         assert_eq!(pending(&path, &a.id), 0);
         assert_eq!(

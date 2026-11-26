@@ -5,27 +5,36 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use std::collections::HashSet;
-
 use descrit_app::{
-    BaselineRecord, BaselineWrite, ItemState, RevisionRecord, Store, StoreError, StoreResult,
+    BaselineRecord, BaselineState, BaselineWrite, BatchMemberRecord, EntityRecord, EntryCandidate,
+    ItemState, MemberRef, MemberSet, ReferenceTermInput, ReferenceTermRecord,
+    ReferenceVocabularyRecord, ReviewBatchRecord, RevisionRecord, Store, StoreError, StoreResult,
     TermRecord, Tx,
 };
 use descrit_domain::{
     AnnotateCounts, Asset, AssetFilter, AssetId, AssetStatus, Collection, CollectionId,
-    CollectionKind, ItemResult, ItemStatus, Job, JobError, JobId, JobItem, JobParams, JobStatus,
-    MediaType, Proposal, ProposalId, ProposalKind, ResourceClass, Source, TermCategory, TermId,
-    TermTrait, Timestamp, UploadSession, UploadSessionId, UploadState, retryable_item_error_sql,
-    search_fold,
+    CollectionKind, Deprecation, EntityId, EntityKind, EquivalenceGroupId, Issue, IssueId,
+    IssueKind, IssueStatus, IssueSubject, ItemResult, ItemStatus, Job, JobError, JobId, JobItem,
+    JobParams, JobStatus, MediaType, Proposal, ProposalId, ProposalKind, ReferenceTermId,
+    ResourceClass, Source, TermCategory, TermId, TermTrait, Timestamp, UploadSession,
+    UploadSessionId, UploadState, VocabularyId, retryable_item_error_sql, search_fold,
 };
+use descrit_domain::{BatchId, ReviewCounts, UnifyCounts};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::annotation as an;
+use crate::batch as bt;
+use crate::checkpoint::{Checkpointer, FALLBACK_PAGES};
+use crate::entity as en;
+use crate::issue as is;
+use crate::reference as rf;
 use crate::schema::{LOCK_FILE, OpenError, open_writer};
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    /// WAL 检查点在后台进行（[`crate::checkpoint`]），写连接的提交不再同步执行检查点
+    _checkpointer: Checkpointer,
     /// 数据目录锁：存储（唯一的写入者）存在期间一直持有，进程退出时由系统释放
     _lock: File,
 }
@@ -35,8 +44,11 @@ impl SqliteStore {
     /// （在清理临时文件等任何修改之前）。
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let lock = lock_data_dir(path.parent().unwrap_or(Path::new(".")))?;
+        let conn = open_writer(path)?;
+        conn.pragma_update(None, "wal_autocheckpoint", FALLBACK_PAGES)?;
         Ok(Self {
-            conn: Mutex::new(open_writer(path)?),
+            conn: Mutex::new(conn),
+            _checkpointer: Checkpointer::start(path).map_err(OpenError::Checkpointer)?,
             _lock: lock,
         })
     }
@@ -131,7 +143,8 @@ struct Progress {
     duplicates: u64,
     purged: u64,
     annotate: AnnotateCounts,
-    imported_terms: u64,
+    review: ReviewCounts,
+    unify: UnifyCounts,
 }
 
 const JOB_COLUMNS: &str = "job_id, params_json, resource_class, status, subject, progress_json, error, \
@@ -166,7 +179,8 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         duplicates: progress.duplicates,
         purged: progress.purged,
         annotate: progress.annotate,
-        imported_terms: progress.imported_terms,
+        review: progress.review,
+        unify: progress.unify,
         error,
         cancel_requested: row.get(7)?,
         held: row.get(8)?,
@@ -188,7 +202,8 @@ fn job_values(job: &Job) -> StoreResult<(String, String, Option<String>)> {
         duplicates: job.duplicates,
         purged: job.purged,
         annotate: job.annotate,
-        imported_terms: job.imported_terms,
+        review: job.review,
+        unify: job.unify,
     })
     .map_err(json_err)?;
     let error = job
@@ -867,21 +882,268 @@ impl Tx for SqliteTx<'_> {
         an::set_implications(&self.conn, term, implied)
     }
 
-    fn implied_closure(&mut self, starts: &[TermId]) -> StoreResult<HashSet<TermId>> {
-        an::implied_closure(&self.conn, starts)
+    fn implied_terms(&mut self, term: TermId) -> StoreResult<Vec<TermId>> {
+        an::implied_terms(&self.conn, term)
     }
 
-    fn vocabulary_imported(&mut self, tags_sha256: &str) -> StoreResult<bool> {
-        an::vocabulary_imported(&self.conn, tags_sha256)
+    fn set_term_deprecation(&mut self, id: TermId, deprecation: Deprecation) -> StoreResult<()> {
+        an::set_term_deprecation(&self.conn, id, deprecation)
     }
 
-    fn record_vocabulary_import(
+    fn terms_replaced_by(&mut self, id: TermId) -> StoreResult<Vec<TermId>> {
+        an::terms_replaced_by(&self.conn, id)
+    }
+
+    fn set_term_mirror(&mut self, id: TermId, mirror_of: Option<TermId>) -> StoreResult<()> {
+        an::set_term_mirror(&self.conn, id, mirror_of)
+    }
+
+    fn unknown_terms(&mut self) -> StoreResult<Vec<TermRecord>> {
+        an::unknown_terms(&self.conn)
+    }
+
+    fn term_usage(&mut self, id: TermId) -> StoreResult<u64> {
+        an::term_usage(&self.conn, id)
+    }
+
+    fn reference_vocabularies(&mut self) -> StoreResult<Vec<ReferenceVocabularyRecord>> {
+        rf::reference_vocabularies(&self.conn)
+    }
+
+    fn reference_vocabulary(
         &mut self,
-        tags_sha256: &str,
-        model_id: &str,
+        id: VocabularyId,
+    ) -> StoreResult<Option<ReferenceVocabularyRecord>> {
+        rf::reference_vocabulary(&self.conn, id)
+    }
+
+    fn insert_reference_vocabulary(&mut self, v: &ReferenceVocabularyRecord) -> StoreResult<()> {
+        rf::insert_reference_vocabulary(&self.conn, v)
+    }
+
+    fn update_reference_vocabulary(&mut self, v: &ReferenceVocabularyRecord) -> StoreResult<()> {
+        rf::update_reference_vocabulary(&self.conn, v)
+    }
+
+    fn delete_reference_vocabulary(&mut self, id: VocabularyId) -> StoreResult<()> {
+        rf::delete_reference_vocabulary(&self.conn, id)
+    }
+
+    fn insert_reference_terms(
+        &mut self,
+        vocabulary: VocabularyId,
+        terms: &[ReferenceTermInput],
+    ) -> StoreResult<()> {
+        rf::insert_reference_terms(&self.conn, vocabulary, terms)
+    }
+
+    fn reference_terms_of(
+        &mut self,
+        vocabulary: VocabularyId,
+    ) -> StoreResult<Vec<ReferenceTermRecord>> {
+        rf::reference_terms_of(&self.conn, vocabulary)
+    }
+
+    fn reference_term(&mut self, id: ReferenceTermId) -> StoreResult<Option<ReferenceTermRecord>> {
+        rf::reference_term(&self.conn, id)
+    }
+
+    fn update_reference_term(
+        &mut self,
+        id: ReferenceTermId,
+        source_category: &str,
+        count: Option<u64>,
+    ) -> StoreResult<()> {
+        rf::update_reference_term(&self.conn, id, source_category, count)
+    }
+
+    fn delete_reference_terms(&mut self, ids: &[ReferenceTermId]) -> StoreResult<()> {
+        rf::delete_reference_terms(&self.conn, ids)
+    }
+
+    fn reference_terms_named(
+        &mut self,
+        name: &str,
+        vocabularies: &[VocabularyId],
+    ) -> StoreResult<Vec<ReferenceTermRecord>> {
+        rf::reference_terms_named(&self.conn, name, vocabularies)
+    }
+
+    fn unknown_term_references(
+        &mut self,
+        vocabularies: &[VocabularyId],
+    ) -> StoreResult<Vec<(TermId, ReferenceTermRecord)>> {
+        rf::unknown_term_references(&self.conn, vocabularies)
+    }
+
+    fn equivalence_group_of(
+        &mut self,
+        member: MemberRef,
+    ) -> StoreResult<Option<EquivalenceGroupId>> {
+        rf::equivalence_group_of(&self.conn, member)
+    }
+
+    fn equivalence_members(&mut self, group: EquivalenceGroupId) -> StoreResult<Vec<MemberRef>> {
+        rf::equivalence_members(&self.conn, group)
+    }
+
+    fn insert_equivalence_group(
+        &mut self,
+        group: EquivalenceGroupId,
         at: Timestamp,
     ) -> StoreResult<()> {
-        an::record_vocabulary_import(&self.conn, tags_sha256, model_id, at)
+        rf::insert_equivalence_group(&self.conn, group, at)
+    }
+
+    fn insert_equivalence_member(
+        &mut self,
+        group: EquivalenceGroupId,
+        member: MemberRef,
+    ) -> StoreResult<()> {
+        rf::insert_equivalence_member(&self.conn, group, member)
+    }
+
+    fn delete_equivalence_member(&mut self, member: MemberRef) -> StoreResult<bool> {
+        rf::delete_equivalence_member(&self.conn, member)
+    }
+
+    fn delete_equivalence_group(&mut self, group: EquivalenceGroupId) -> StoreResult<()> {
+        rf::delete_equivalence_group(&self.conn, group)
+    }
+
+    fn touch_equivalence_group(
+        &mut self,
+        group: EquivalenceGroupId,
+        at: Timestamp,
+    ) -> StoreResult<()> {
+        rf::touch_equivalence_group(&self.conn, group, at)
+    }
+
+    fn library_equivalents(&mut self, reference: ReferenceTermId) -> StoreResult<Vec<TermRecord>> {
+        rf::library_equivalents(&self.conn, reference)
+    }
+
+    fn equivalence_members_in(
+        &mut self,
+        vocabulary: VocabularyId,
+    ) -> StoreResult<Vec<ReferenceTermId>> {
+        rf::equivalence_members_in(&self.conn, vocabulary)
+    }
+
+    fn entity(&mut self, id: EntityId) -> StoreResult<Option<EntityRecord>> {
+        en::entity(&self.conn, id)
+    }
+
+    fn entity_named(&mut self, kind: EntityKind, name: &str) -> StoreResult<Option<EntityRecord>> {
+        en::entity_named(&self.conn, kind, name)
+    }
+
+    fn insert_entity(&mut self, entity: &EntityRecord) -> StoreResult<()> {
+        en::insert_entity(&self.conn, entity)
+    }
+
+    fn update_entity(&mut self, entity: &EntityRecord) -> StoreResult<()> {
+        en::update_entity(&self.conn, entity)
+    }
+
+    fn delete_entity(&mut self, id: EntityId) -> StoreResult<()> {
+        en::delete_entity(&self.conn, id)
+    }
+
+    fn entity_terms(&mut self, id: EntityId) -> StoreResult<Vec<TermId>> {
+        en::entity_terms(&self.conn, id)
+    }
+
+    fn set_term_entity(&mut self, term: TermId, entity: Option<EntityId>) -> StoreResult<()> {
+        en::set_term_entity(&self.conn, term, entity)
+    }
+
+    fn entity_intrinsics(&mut self, id: EntityId) -> StoreResult<Vec<TermId>> {
+        en::entity_intrinsics(&self.conn, id)
+    }
+
+    fn set_entity_intrinsics(&mut self, id: EntityId, terms: &[TermId]) -> StoreResult<()> {
+        en::set_entity_intrinsics(&self.conn, id, terms)
+    }
+
+    fn issue(&mut self, id: IssueId) -> StoreResult<Option<Issue>> {
+        is::issue(&self.conn, id)
+    }
+
+    fn current_issue(
+        &mut self,
+        kind: IssueKind,
+        subject: &IssueSubject,
+    ) -> StoreResult<Option<Issue>> {
+        is::current_issue(&self.conn, kind, subject)
+    }
+
+    fn insert_issue(&mut self, issue: &Issue) -> StoreResult<()> {
+        is::insert_issue(&self.conn, issue)
+    }
+
+    fn update_issue(&mut self, issue: &Issue) -> StoreResult<()> {
+        is::update_issue(&self.conn, issue)
+    }
+
+    fn issues_with_status(
+        &mut self,
+        kinds: &[IssueKind],
+        status: IssueStatus,
+    ) -> StoreResult<Vec<Issue>> {
+        is::issues_with_status(&self.conn, kinds, status)
+    }
+
+    fn delete_issues_of(&mut self, kind: IssueKind, subject: &IssueSubject) -> StoreResult<u64> {
+        is::delete_issues_of(&self.conn, kind, subject)
+    }
+
+    fn entry_candidates(&mut self, ids: &[AssetId]) -> StoreResult<Vec<EntryCandidate>> {
+        bt::entry_candidates(&self.conn, ids)
+    }
+
+    fn insert_review_batch(&mut self, batch: &ReviewBatchRecord) -> StoreResult<()> {
+        bt::insert_review_batch(&self.conn, batch)
+    }
+
+    fn review_batch(&mut self, id: BatchId) -> StoreResult<Option<ReviewBatchRecord>> {
+        bt::review_batch(&self.conn, id)
+    }
+
+    fn update_review_batch(&mut self, batch: &ReviewBatchRecord) -> StoreResult<()> {
+        bt::update_review_batch(&self.conn, batch)
+    }
+
+    fn insert_batch_members(&mut self, members: &[BatchMemberRecord]) -> StoreResult<()> {
+        bt::insert_batch_members(&self.conn, members)
+    }
+
+    fn batch_member(
+        &mut self,
+        batch: BatchId,
+        asset: &AssetId,
+    ) -> StoreResult<Option<BatchMemberRecord>> {
+        bt::batch_member(&self.conn, batch, asset)
+    }
+
+    fn update_batch_member(&mut self, member: &BatchMemberRecord) -> StoreResult<()> {
+        bt::update_batch_member(&self.conn, member)
+    }
+
+    fn pending_memberships(&mut self, asset: &AssetId) -> StoreResult<Vec<BatchId>> {
+        bt::pending_memberships(&self.conn, asset)
+    }
+
+    fn batch_task_members(
+        &mut self,
+        batch: BatchId,
+        set: MemberSet,
+    ) -> StoreResult<Vec<(AssetId, String)>> {
+        bt::batch_task_members(&self.conn, batch, set)
+    }
+
+    fn set_baseline_state(&mut self, state: &BaselineState) -> StoreResult<()> {
+        bt::set_baseline_state(&self.conn, state)
     }
 
     fn insert_baseline(&mut self, asset: &AssetId, content_hash: &str) -> StoreResult<()> {
@@ -916,12 +1178,24 @@ impl Tx for SqliteTx<'_> {
         an::write_baseline(&self.conn, write)
     }
 
+    fn baseline_term_ids(&mut self, asset: &AssetId) -> StoreResult<Vec<TermId>> {
+        an::baseline_term_ids(&self.conn, asset)
+    }
+
+    fn assets_with_terms(&mut self, terms: &[TermId]) -> StoreResult<Vec<(AssetId, String)>> {
+        an::assets_with_terms(&self.conn, terms)
+    }
+
     fn proposal(&mut self, id: ProposalId) -> StoreResult<Option<Proposal>> {
         an::proposal(&self.conn, id)
     }
 
     fn pending_proposals(&mut self, asset: &AssetId) -> StoreResult<Vec<Proposal>> {
         an::pending_proposals(&self.conn, asset)
+    }
+
+    fn pending_proposal_count(&mut self, asset: &AssetId) -> StoreResult<u64> {
+        an::pending_proposal_count(&self.conn, asset)
     }
 
     fn latest_proposal(
@@ -952,6 +1226,8 @@ impl Tx for SqliteTx<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use descrit_domain::{AssetOrigin, ImportSource, ItemOutcome, MediaType, SourceId};
 
@@ -963,6 +1239,79 @@ mod tests {
 
     fn t(ms: i64) -> Timestamp {
         Timestamp::from_unix_millis(1_795_581_060_000 + ms)
+    }
+
+    /// 写连接的自动检查点阈值提高到 FALLBACK_PAGES，WAL 中的页由后台线程写回数据库文件（写连接的提交不做检查点）；
+    /// 存储 drop 时线程随之结束。
+    #[test]
+    fn wal_checkpoints_run_in_the_background() {
+        let (dir, s) = store();
+        let path = dir.path().join("t.sqlite");
+        let size = || std::fs::metadata(&path).unwrap().len();
+        {
+            let conn = s.conn.lock().unwrap();
+            let pages: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pages, FALLBACK_PAGES);
+            // 约 2 000 页（低于写连接的阈值）：只能由后台的检查点写回
+            conn.execute_batch(
+                "CREATE TABLE ckpt (x BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                 INSERT INTO ckpt SELECT randomblob(4000) FROM n;",
+            )
+            .unwrap();
+        }
+        let before = size();
+        assert!(before < 4_000_000, "提交只追加 WAL：{before}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while size() < 8_000_000 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "后台检查点没有写回：{}",
+                size()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let t = std::time::Instant::now();
+        drop(s);
+        assert!(t.elapsed() < Duration::from_secs(2), "drop 时线程结束");
+    }
+
+    /// 写入与后台检查点交错（跨过多个检查点间隔、每次提交一行）之后关闭并重新打开：每次提交的数据都在，启动检查通过；
+    /// 同一进程中重新打开时数据目录锁已随存储释放。进程被强制终止的情形由服务端的
+    /// `sigkill_mid_item_then_restart_processes_each_item_once`（真实进程，SIGKILL / TerminateProcess）覆盖。
+    #[test]
+    fn writes_interleaved_with_background_checkpoints_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let s = SqliteStore::open(&path).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE ckpt (i INTEGER PRIMARY KEY, x BLOB)")
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_millis(1_600);
+        let mut n = 0i64;
+        while std::time::Instant::now() < until {
+            let conn = s.conn.lock().unwrap();
+            conn.execute("INSERT INTO ckpt VALUES (?1, randomblob(8000))", [n])
+                .unwrap();
+            n += 1;
+        }
+        drop(s);
+        let s = SqliteStore::open(&path).unwrap();
+        let conn = s.conn.lock().unwrap();
+        let (count, max): (i64, i64) = conn
+            .query_row("SELECT COUNT(*), MAX(i) FROM ckpt", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((count, max), (n, n - 1));
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
     }
 
     fn asset(n: u8) -> Asset {

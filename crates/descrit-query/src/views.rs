@@ -1,15 +1,17 @@
 //! 读侧返回的视图数据，形状与契约一致，可以直接序列化为响应体。
 
 use descrit_domain::{
-    AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent,
-    CollectionId, CollectionKind, EntryOp, EntryResolution, ItemStatus, JobError, JobId, JobKind,
-    JobResult, JobStatus, MediaType, NlVerdict, ProposalId, ProposalStatus, Rating, RatingScores,
-    ReferenceSize, ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId,
-    TermTrait, Timestamp,
+    AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent, BatchId,
+    BatchOutcome, BatchStatus, BatchVerdict, CollectionId, CollectionKind, EntityId, EntityKind,
+    EntryOp, EntryResolution, EquivalenceGroupId, IssueId, IssueStatus, ItemStatus, JobError,
+    JobId, JobKind, JobResult, JobStatus, MediaType, NlVerdict, Promotion, ProposalId,
+    ProposalStatus, Rating, RatingScores, ReferenceCategory, ReferenceFormat, ReferenceSize,
+    ReferenceTermId, ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId,
+    TermTrait, Timestamp, VocabularyId,
 };
 use serde::Serialize;
 
-/// 契约 `AssetSummary`。问题队列在 M2b 实现，issue_count 恒为 0。
+/// 契约 `AssetSummary`。`issue_count` 为该资源 open 的问题数（`baselines.open_issues`）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AssetSummary {
     pub asset_id: AssetId,
@@ -166,6 +168,254 @@ pub struct TermBrief {
     pub name: String,
     pub category: TermCategory,
     pub traits: Vec<TermTrait>,
+    pub deprecated: bool,
+}
+
+/// 契约 `EntityRef`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntityRef {
+    pub entity_id: EntityId,
+    pub kind: EntityKind,
+    pub name: String,
+}
+
+/// 契约 `EntityListItem`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntityListItem {
+    pub entity_id: EntityId,
+    pub kind: EntityKind,
+    pub name: String,
+    /// 身份词条，按名称升序
+    pub terms: Vec<TermBrief>,
+    pub intrinsic_count: u64,
+    /// 当前基准中含有任一身份词条的 active 资源数
+    pub asset_count: u64,
+}
+
+/// 契约 `Entity`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntityView {
+    pub entity_id: EntityId,
+    pub kind: EntityKind,
+    pub name: String,
+    pub note: Option<String>,
+    /// 身份词条，按名称升序
+    pub terms: Vec<TermBrief>,
+    /// 固有属性，按名称升序
+    pub intrinsics: Vec<TermBrief>,
+    pub asset_count: u64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// 契约 `EntityPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntityPage {
+    pub items: Vec<EntityListItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// 问题的公共字段（契约四种 `*Issue` 共有的部分）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IssueCommon {
+    pub issue_id: IssueId,
+    pub status: IssueStatus,
+    pub resolved_by: Option<descrit_domain::ResolvedBy>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub closed_at: Option<Timestamp>,
+}
+
+/// `PendingProposalsIssue.asset`：读取时的当前值。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IssueAsset {
+    pub asset_id: AssetId,
+    pub title: String,
+    pub review_state: ReviewState,
+    pub revision: u64,
+    pub pending_proposals: u64,
+}
+
+/// 契约 `ReviewBatchRef`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewBatchRef {
+    pub batch_id: BatchId,
+    pub title: String,
+    pub status: BatchStatus,
+}
+
+/// 契约 `ReviewBatch.verdicts`：抽中成员的结论计数（pending 含 excluded，三者之和为 sampled_count）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BatchVerdictCounts {
+    pub pending: u64,
+    pub pass: u64,
+    pub fixed: u64,
+}
+
+/// 契约 `ReviewBatch.promotion`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BatchPromotionCounts {
+    pub promoted: u64,
+    pub skipped: u64,
+    pub revoked: u64,
+    pub still_sampled: u64,
+}
+
+/// 契约 `ReviewBatch`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewBatchView {
+    pub batch_id: BatchId,
+    pub title: String,
+    pub status: BatchStatus,
+    pub sample_rate: f64,
+    pub sample_seed: String,
+    pub pass_threshold: f64,
+    pub defect_threshold: f64,
+    pub member_count: u64,
+    pub sampled_count: u64,
+    pub verdicts: BatchVerdictCounts,
+    pub excluded: u64,
+    pub pass_rate: Option<f64>,
+    pub decidable: bool,
+    pub outcome_if_decided: Option<BatchOutcome>,
+    pub promotion: BatchPromotionCounts,
+    pub defects: u64,
+    pub defect_rate: Option<f64>,
+    pub job_id: Option<JobId>,
+    /// 本批次 open 的 batch_failed 或 batch_defects 问题
+    pub issue_id: Option<IssueId>,
+    pub created_at: Timestamp,
+    pub decided_at: Option<Timestamp>,
+    pub closed_at: Option<Timestamp>,
+}
+
+/// 契约 `ReviewBatchPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewBatchPage {
+    pub items: Vec<ReviewBatchView>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `ReviewBatchMember`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewBatchMemberView {
+    pub asset_id: AssetId,
+    /// 资源已清除时为空串
+    pub title: String,
+    /// 资源已从回收站清除：成员行只保留历史，同一文件再导入得到的资源不是本批次的成员
+    pub purged: bool,
+    pub sampled: bool,
+    pub entry_revision: u64,
+    pub entry_protected: bool,
+    pub verdict: Option<BatchVerdict>,
+    pub verdict_revision: Option<u64>,
+    pub promotion: Option<Promotion>,
+}
+
+/// 契约 `ReviewBatchMemberPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewBatchMemberPage {
+    pub items: Vec<ReviewBatchMemberView>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `ReviewBatchPreview.skipped`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct PreviewSkipped {
+    pub state: u64,
+    pub in_open_batch: u64,
+    pub inactive: u64,
+}
+
+/// 契约 `ReviewBatchPreview`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewBatchPreview {
+    pub eligible: u64,
+    pub skipped: PreviewSkipped,
+    pub sample_count: u64,
+}
+
+/// 契约 `Issue`（按 kind 区分的四种形状）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueView {
+    PendingProposals {
+        #[serde(flatten)]
+        common: IssueCommon,
+        asset: IssueAsset,
+    },
+    UnknownTerms {
+        #[serde(flatten)]
+        common: IssueCommon,
+        term: TermBrief,
+        /// 读取时的 usage
+        usage: u64,
+    },
+    BatchFailed {
+        #[serde(flatten)]
+        common: IssueCommon,
+        batch: ReviewBatchRef,
+        /// 决定时的合格率（打开时的快照）
+        pass_rate: f64,
+        pass_threshold: f64,
+    },
+    BatchDefects {
+        #[serde(flatten)]
+        common: IssueCommon,
+        batch: ReviewBatchRef,
+        defects: u64,
+        promoted: u64,
+        defect_rate: f64,
+        defect_threshold: f64,
+    },
+}
+
+impl IssueView {
+    pub fn common(&self) -> &IssueCommon {
+        match self {
+            Self::PendingProposals { common, .. }
+            | Self::UnknownTerms { common, .. }
+            | Self::BatchFailed { common, .. }
+            | Self::BatchDefects { common, .. } => common,
+        }
+    }
+}
+
+/// 契约 `IssuePage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IssuePage {
+    pub items: Vec<IssueView>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `IssueKindCounts`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IssueKindCounts {
+    pub pending_proposals: u64,
+    pub unknown_terms: u64,
+    pub batch_failed: u64,
+    pub batch_defects: u64,
+}
+
+impl IssueKindCounts {
+    pub(crate) fn slot(&mut self, kind: descrit_domain::IssueKind) -> &mut u64 {
+        use descrit_domain::IssueKind::*;
+        match kind {
+            PendingProposals => &mut self.pending_proposals,
+            UnknownTerms => &mut self.unknown_terms,
+            BatchFailed => &mut self.batch_failed,
+            BatchDefects => &mut self.batch_defects,
+        }
+    }
+}
+
+/// 契约 `IssueStats`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IssueStats {
+    /// 全部类型 open 的问题数（顶栏与导航）
+    pub open: u64,
+    pub open_by_kind: IssueKindCounts,
+    pub dismissed_by_kind: IssueKindCounts,
 }
 
 /// 契约 `Term`。
@@ -175,10 +425,17 @@ pub struct TermView {
     pub name: String,
     pub category: TermCategory,
     pub traits: Vec<TermTrait>,
+    pub deprecated: bool,
+    pub replaced_by: Option<TermBrief>,
     /// 按名称升序
     pub aliases: Vec<String>,
     /// 直接蕴含的词条
     pub implies: Vec<TermBrief>,
+    /// 直接蕴含本词条的词条
+    pub implied_by: Vec<TermBrief>,
+    pub mirror_of: Option<TermBrief>,
+    pub entity: Option<EntityRef>,
+    pub equivalence: Option<EquivalenceGroupView>,
     /// 当前基准中含有该词条的资源数（含回收站）
     pub usage: u64,
 }
@@ -190,9 +447,15 @@ pub struct TermMatch {
     pub name: String,
     pub category: TermCategory,
     pub traits: Vec<TermTrait>,
+    pub deprecated: bool,
+    pub entity: Option<EntityRef>,
     pub usage: u64,
     /// 通过别名命中时为该别名
     pub matched_alias: Option<String>,
+    /// 通过等价的参考词条命中时为该参考词条的名称
+    pub matched_equivalent: Option<String>,
+    /// 词条所在的等价组；不在任何组中时为 None
+    pub equivalence_group_id: Option<EquivalenceGroupId>,
 }
 
 /// 契约 `TermPage`。
@@ -209,7 +472,22 @@ pub struct TermResolutionItem {
     pub name: String,
     pub exact: Option<TermBrief>,
     pub alias_of: Option<TermBrief>,
+    /// 已启用参考词库中同名、且与这个资源库词条等价的参考词条（按 priority 取第一个）
+    pub equivalent_of: Option<TermBrief>,
+    /// 已启用参考词库中同名的参考词条（映射为 exclude 的不含），按 priority
+    pub references: Vec<ReferenceTermRef>,
     pub near: Vec<TermBrief>,
+}
+
+/// 契约 `BaselineReviewBatch`：与资源当前相关的抽检批次。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BaselineReviewBatch {
+    pub batch_id: BatchId,
+    pub title: String,
+    pub status: BatchStatus,
+    pub sampled: bool,
+    pub verdict: Option<BatchVerdict>,
+    pub entry_revision: u64,
 }
 
 /// 契约 `Baseline`。`nl_language` 由传输层用 app 的 NL 语言检测补全。
@@ -225,6 +503,8 @@ pub struct BaselineView {
     pub terms: Vec<TermBrief>,
     pub nl_language: Option<NlVerdict>,
     pub updated_at: Option<Timestamp>,
+    /// 与该资源当前相关的抽检批次
+    pub review_batch: Option<BaselineReviewBatch>,
 }
 
 /// 契约 `RevisionSummary`。
@@ -271,8 +551,10 @@ pub struct TagEntryView {
     pub key: String,
     pub op: EntryOp,
     pub tag: String,
-    /// 读取时的词表分类；不在词表中为 unknown
+    /// 读取时：资源库词条的分类；不是资源库词条时为提供方参考词库中映射后的分类；都没有时为 unknown
     pub category: TermCategory,
+    /// tag 是否已是资源库词条
+    pub in_library: bool,
     pub confidence: f64,
     pub resolution: EntryResolution,
 }
@@ -324,4 +606,116 @@ pub struct ProposalList {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SettingsView {
     pub autofill: AutofillSettings,
+}
+
+// ---------- 参考词库与等价（M2b） ----------
+
+/// 契约 `ReferenceVocabulary.origin`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VocabularyOriginView {
+    pub kind: &'static str,
+    pub model_id: Option<String>,
+    pub file_name: Option<String>,
+    pub format: Option<ReferenceFormat>,
+}
+
+/// 契约 `ReferenceVocabulary.source_categories` 的一项。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceCategoryView {
+    pub value: String,
+    pub count: u64,
+    pub maps_to: ReferenceCategory,
+}
+
+/// 契约 `ReferenceVocabulary`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceVocabularyView {
+    pub vocabulary_id: VocabularyId,
+    pub name: String,
+    pub origin: VocabularyOriginView,
+    pub enabled: bool,
+    pub priority: u32,
+    pub term_count: u64,
+    /// 来源分类（十进制整数按数值在前）及其词条数与映射
+    pub source_categories: Vec<SourceCategoryView>,
+    pub note: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// 契约 `ReferenceVocabularyList`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceVocabularyList {
+    pub items: Vec<ReferenceVocabularyView>,
+}
+
+/// 契约 `ReferenceTermMatch`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceTermMatch {
+    pub reference_term_id: ReferenceTermId,
+    pub vocabulary_id: VocabularyId,
+    pub vocabulary_name: String,
+    pub name: String,
+    /// 映射后的分类（映射为 exclude 的词条不返回）
+    pub category: TermCategory,
+    pub count: Option<u64>,
+    /// 同名、以它为别名、或与它等价的资源库词条
+    pub library_term: Option<TermBrief>,
+}
+
+/// 契约 `ReferenceTermPage`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceTermPage {
+    pub items: Vec<ReferenceTermMatch>,
+    pub next_cursor: Option<String>,
+}
+
+/// 契约 `ReferenceTermRef`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReferenceTermRef {
+    pub reference_term_id: ReferenceTermId,
+    pub vocabulary_id: VocabularyId,
+    pub vocabulary_name: String,
+    pub name: String,
+    pub category: ReferenceCategory,
+}
+
+/// 契约 `EquivalenceMember`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EquivalenceMemberView {
+    Library { term: TermBrief, usage: u64 },
+    Reference { reference_term: ReferenceTermRef },
+}
+
+/// 契约 `EquivalenceGroup`：资源库成员在前（按名称），参考成员在后（按参考词库的 priority）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EquivalenceGroupView {
+    pub group_id: EquivalenceGroupId,
+    pub members: Vec<EquivalenceMemberView>,
+}
+
+/// 契约 `TermUnifyPreview.rewrites[]`：回收站中的单独计数，其余按当前审核状态拆分（五者之和为 total）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnifyRewriteView {
+    pub term: TermBrief,
+    pub total: u64,
+    pub trashed: u64,
+    pub draft: u64,
+    pub derived: u64,
+    pub sampled: u64,
+    pub verified: u64,
+}
+
+/// 契约 `TermUnifyPreview`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TermUnifyPreviewView {
+    pub group: EquivalenceGroupView,
+    pub representative: TermBrief,
+    /// 组中其它资源库词条，按名称
+    pub rewrites: Vec<UnifyRewriteView>,
+    /// 将被改写的基准数（一个基准含多个成员时只计一次）
+    pub total: u64,
+    /// 其中是 open 批次成员的资源数
+    pub open_batch_members: u64,
 }

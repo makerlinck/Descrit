@@ -827,7 +827,8 @@ async fn events_for_each_change() {
     );
     ev.assert_quiet(quiet).await;
 
-    // 人工提交产生新修订，含新词条 → baseline.changed、assets.changed、library.changed、terms.changed
+    // 人工提交产生新修订，含新词条 → baseline.changed、assets.changed、library.changed、terms.changed；
+    // 新词条是被使用的 unknown 词条（M2b）→ issues.changed
     commit(s, a, json!({"action": "verify", "expected_revision": 0, "content": content(&["brand_new"], None)})).await;
     let seen = ev
         .collect_until(|e| e.iter().any(|x| x["type"] == "terms.changed"))
@@ -838,6 +839,7 @@ async fn events_for_each_change() {
             "baseline.changed",
             "assets.changed",
             "library.changed",
+            "issues.changed",
             "terms.changed"
         ]
     );
@@ -867,6 +869,7 @@ async fn events_for_each_change() {
             "baseline.changed",
             "assets.changed",
             "library.changed",
+            "issues.changed", // brand_new 不再被使用：unknown_terms 问题解决
             "collections.changed"
         ]
     );
@@ -892,8 +895,8 @@ async fn events_for_each_change() {
     );
     ev.assert_quiet(quiet).await;
 
-    // 标注任务：会话加载 settings.changed、自动导入 terms.changed、按批的 proposals / assets / library，
-    // 结束时 collections.changed
+    // 标注任务：会话加载 settings.changed、按批的 proposals / assets / library，结束时 collections.changed
+    // （模型标签表不再导入资源库词表；verified 的资源只进入提议，不新建词条，所以没有 terms.changed）
     let (_, job) = s
         .post("/api/annotate", "/api/annotate", json!({"selection": {"kind": "ids", "ids": [a]}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}))
         .await;
@@ -903,13 +906,14 @@ async fn events_for_each_change() {
     let got = types(&seen);
     for t in [
         "settings.changed",
-        "terms.changed",
         "proposals.changed",
         "assets.changed",
         "library.changed",
+        "issues.changed", // verified 的资源有了待审提议：pending_proposals 问题（M2b）
     ] {
         assert!(got.contains(&t.to_string()), "{t}: {got:?}");
     }
+    assert!(!got.contains(&"terms.changed".to_string()), "{got:?}");
     assert!(
         !got.contains(&"baseline.changed".to_string()),
         "verified 不被自动填充"
@@ -945,7 +949,8 @@ async fn events_for_each_change() {
         vec!["proposals.changed", "assets.changed", "library.changed"]
     );
     ev.assert_quiet(quiet).await;
-    // 直接拒绝 → proposals.changed、assets.changed、library.changed
+    // 直接拒绝 → proposals.changed、assets.changed、library.changed（rating 的提议仍待审，pending_proposals
+    // 问题不变，没有 issues.changed）
     let pid = tags["proposal_id"].as_str().unwrap();
     s.post(
         "/api/proposals/{proposal_id}/reject",
