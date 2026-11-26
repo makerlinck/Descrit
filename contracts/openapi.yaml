@@ -6766,6 +6766,7 @@ components:
       additionalProperties: false
       description: |
         这些数据集本身、成员、目标、构建（新建、修改、删除）、修补或导出记录变化；引用了某个 profile 的数据集在该 profile 变化时也会收到。
+        导出记录只在新建、状态改变与删除时推送；导出的进度只经任务事件（job.updated）推送，不产生本事件。
         成员被移入或移出回收站、被清除时（member_count、trashed_member_count 与漏斗随之变化），也推送给这些资源所属的数据集；
         资源被清除时，快照中含有它的构建所属的数据集也会收到（Build.purged_count、产物的 purged 随之变化）。
         客户端收到后刷新这些数据集下的全部数据，包括构建、运行与产物（构建的修改与删除只推送本事件）。
@@ -6797,7 +6798,9 @@ components:
       type: object
       required: [type, profile_ids]
       additionalProperties: false
-      description: 这些 profile 新建、改名、保存了新版本或被删除；客户端让 profile 列表与详情的缓存失效（编辑中的配置不被覆盖）
+      description: |
+        这些 profile 新建、改名、保存了新版本或被删除；引用它们的目标新建、删除或改为其它 profile 时（列表中的被引用数随之变化）也推送。
+        客户端让 profile 列表与详情的缓存失效（编辑中的配置不被覆盖）
       properties:
         type: { type: string, const: profiles.changed }
         profile_ids:
