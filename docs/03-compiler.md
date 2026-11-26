@@ -184,7 +184,7 @@ CREATE TABLE profile_versions (
 | `category` | 删除指定分类的全部词条 | — |
 | `entity_intrinsics` | 删除指定实体的固有属性词条；`entities: "present"` 表示画面中出现的所有实体：身份词条（按等价类）出现在基准 tags 中的实体 | `include_identity`：连实体本身的身份词条一起删 |
 | `terms` | 删除列出的词条：名称先按名称与别名解析为资源库词条，命中与之同一等价类的全部词条；无法解析的名称不命中 | `expand_implied`（默认 true）：同时删除蕴含它的更具体词条（按等价类计算），例如删 `long_hair` 时连带删 `very_long_hair` |
-| `item_labels` | 删除指定类型的区域条目 | `with_grounded_terms`：同时删除只关联在这些被删条目上的词条；还关联在其它条目上的、以及没有关联到任何条目的词条不删 |
+| `item_labels` | 删除指定类型的区域条目 | `with_grounded_terms`：同时删除只关联在被删条目上的词条：关联到的条目全部在删除集的条目中（所有 `item_labels` 规则的并集），且至少一个由本规则删除；没有关联到任何条目的词条不删 |
 | `plugin`（M6） | 调用规则插件的 `select()`，返回要删除的词条和条目 id | 插件必须是纯函数，见 06 |
 
 删除集 D 由启用的各条规则的结果取并集。插件不能返回文本，因此"只删不增"在结构上就得到保证。区域条目上的 `entity` 目前不存储，`present` 只按 tags 判定；以后条目带上实体时可以改为按条目判定。

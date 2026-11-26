@@ -3008,7 +3008,9 @@ components:
         - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
         M3 新增用法：
         - revision_conflict：保存 profile 版本时 expected_version 不是当前版本（details.current_revision 为当前版本）；
-        - invalid_request：profile 配置或目标的绑定不合法时带 details.pointer（JSON Pointer，指向出错的字段，如 `/delete/2/entities/0`）；
+        - invalid_request：profile 配置或目标的绑定不合法时带 details.pointer（JSON Pointer，指向出错的字段）。配置的错误相对于 ProfileConfig 本身
+          （如 `/delete/2/entities/0`；createProfile、saveProfileVersion 与 previewDataset 的 profile 形式相同）；绑定的错误为 `/bindings/<参数名>`
+          （createTarget、patchTarget、previewDataset 的 profile 形式）；
         - conflict：预览、构建、补编译因目标的问题被拒绝时带 details.problems（TargetProblem 数组），构建时另带 details.target_id；
           删除被引用的 profile 时带 details.target_id 或 details.run_id；
         - path_not_allowed：导出路径不在导出根目录之内。
@@ -5243,6 +5245,7 @@ components:
       type: object
       required: [issue_id, kind, status, resolved_by, created_at, updated_at, closed_at, dataset, target, asset, run]
       additionalProperties: false
+      description: 目标、数据集或运行被删除后（问题已由系统解决），dataset、target、run 为问题打开时的值
       properties:
         issue_id: { $ref: "#/components/schemas/Ulid" }
         kind: { type: string, const: patch_stale }
@@ -5271,7 +5274,9 @@ components:
           type: object
           required: [run_id, build_id, build_seq]
           additionalProperties: false
-          description: 该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）
+          description: |
+            该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）。「最近一次」指该目标创建得最晚、
+            对该资源产生了非 skipped 产物的运行（资源被跳过的运行不涉及修补；补编译到较早构建上的运行按创建时间算）
           properties:
             run_id: { $ref: "#/components/schemas/Ulid" }
             build_id: { $ref: "#/components/schemas/Ulid" }
@@ -5406,7 +5411,9 @@ components:
         nl_deletion、translation、checks 不在本 schema 中，按不合法处理（400），随对应的里程碑加入。
         - 服务端保存前补全默认值并规范化；config_hash 为补全后规范 JSON 的 SHA-256；返回的 config 总是补全后的形式；
         - 参数：`${name}` 只能作为数组中的一整个元素出现，并且类型与位置相符：constant.tokens 中引用 string 参数，
-          entity_intrinsics.entities 中引用 entity 参数。引用未声明的参数、类型与位置不符、`${` 出现在其它位置：400（details.pointer）；
+          entity_intrinsics.entities 中引用 entity 参数。引用未声明的参数、类型与位置不符、`${` 出现在其它位置：400（details.pointer）。
+          「其它位置」指进入编译的字符串：constant.tokens 中不是整个元素的、terms、map 的值、separator、shuffle_seed；
+          规则的 label 与参数的 description 是界面文字，不检查；
         - 规则按数组下标编号，追踪按下标引用；enabled 为 false 的规则不生效，编号不变；
         - 删除集 D 为各条启用的删除规则结果的并集；结构删除只从基准中去掉 D 中的词条与条目（只删不增，I3）；
         - 规则与命名基准引用的实体、参考词库在保存时不要求存在（profile 是模板），由目标的 problems 与构建时检查。
@@ -5539,8 +5546,10 @@ components:
       required: [type, labels]
       additionalProperties: false
       description: |
-        删除这些类型的区域条目。with_grounded_terms 时再删除只关联在被删条目上的词条
-        （还关联在其它条目上的、以及没有关联到任何条目的不算）。
+        删除这些类型的区域条目。with_grounded_terms 时再删除只关联在被删条目上的词条：一个词条关联到的条目全部在删除集 D 的条目中
+        （D 为所有启用的 item_labels 规则删除的条目的并集，与规则顺序无关），并且其中至少一个是本规则删除的，就由本规则删除；
+        没有关联到任何条目的词条不算。例如一个词条只关联在一个 watermark 条目和一个 censor 条目上，两者分别由两条规则删除时，
+        这个词条被删除，追踪中记为开启了 with_grounded_terms 的那些规则删除。
       properties:
         type: { type: string, const: item_labels }
         labels:
@@ -6275,6 +6284,7 @@ components:
         warnings:
           type: array
           uniqueItems: true
+          description: 只有 ok 与 patched 的产物带警告；skipped（含 empty_output）为空数组
           items: { $ref: "#/components/schemas/OutputWarning" }
     OutputPage:
       type: object
@@ -6519,7 +6529,13 @@ components:
       required: [path]
       additionalProperties: false
       properties:
-        path: { type: string, minLength: 1, maxLength: 4096, description: 服务器上的绝对路径；不存在或为空目录 }
+        path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: |
+            服务器上的绝对路径，位于某个导出根目录之内（可以是根目录本身），解析符号链接后判断，否则 403 path_not_allowed；
+            必须不存在或为空目录，否则 409。不存在时连同中间目录一并创建
         export:
           $ref: "#/components/schemas/ExportSpec"
           description: 默认取目标上的设置
