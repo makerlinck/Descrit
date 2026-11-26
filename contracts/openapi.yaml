@@ -6304,7 +6304,7 @@ components:
         total: { type: integer, minimum: 0, description: 满足筛选条件的总数 }
     OutputDetail:
       type: object
-      required: [asset_id, title, purged, status, skip_reason, text, compiled_text, patch, warnings, input_fingerprint, cache_hit, trace, patch_record]
+      required: [asset_id, title, purged, status, skip_reason, text, compiled_text, patch, warnings, input_fingerprint, cache_hit, trace, patch_record, latest_run]
       additionalProperties: false
       properties:
         asset_id: { $ref: "#/components/schemas/AssetId" }
@@ -6329,6 +6329,19 @@ components:
           description: 该目标上该资源当前的修补（可能作用于之后的运行）；没有时为 null
           oneOf:
             - { $ref: "#/components/schemas/Patch" }
+            - { type: "null" }
+        latest_run:
+          description: |
+            该目标对该资源最近一次的运行（定义同 PatchStaleIssue.run：创建得最晚、产生了非 skipped 产物的运行）；
+            修补的写入与 rebase 只能针对它。该资源在该目标的所有运行中都被跳过时为 null
+          oneOf:
+            - type: object
+              required: [run_id, build_id, build_seq]
+              additionalProperties: false
+              properties:
+                run_id: { $ref: "#/components/schemas/Ulid" }
+                build_id: { $ref: "#/components/schemas/Ulid" }
+                build_seq: { type: integer, minimum: 1 }
             - { type: "null" }
     MemberChangeKind:
       type: string
