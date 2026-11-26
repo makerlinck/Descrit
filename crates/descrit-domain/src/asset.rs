@@ -99,7 +99,7 @@ impl AssetOrigin {
 }
 
 /// 审核状态。M1 尚无基准，所有资源均为 `Empty`。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewState {
     Empty,

@@ -110,6 +110,12 @@ impl Cas for FsCas {
         result
     }
 
+    fn open(&self, id: &AssetId) -> io::Result<(Box<dyn Read + Send>, u64)> {
+        let file = File::open(self.path(id))?;
+        let len = file.metadata()?.len();
+        Ok((Box::new(file), len))
+    }
+
     fn commit(&self, staged: StagedBlob) -> io::Result<()> {
         let target = self.path(&staged.asset_id);
         if target.exists() {

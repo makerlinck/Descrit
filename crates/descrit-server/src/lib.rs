@@ -42,6 +42,9 @@ pub struct Cli {
     /// 允许路径导入的根目录（可重复）
     #[arg(long = "import-root")]
     pub import_roots: Vec<PathBuf>,
+    /// 允许导出到的根目录（可重复；`<data>/exports` 总是可用）
+    #[arg(long = "export-root")]
+    pub export_roots: Vec<PathBuf>,
     /// 除 loopback 名称外允许的 Host（可重复）
     #[arg(long = "allowed-host")]
     pub allowed_hosts: Vec<String>,
@@ -83,6 +86,9 @@ pub enum Command {
         /// 等比缩放；需要 --baselines
         #[arg(long, requires = "baselines")]
         review: bool,
+        /// 另外用两份预设建 profile，建一个以全部资源为成员的数据集与一个 1 000 个成员的数据集（M3）；需要 --review
+        #[arg(long, requires = "review")]
+        datasets: bool,
     },
 }
 
@@ -103,6 +109,7 @@ pub struct Settings {
     pub bind: SocketAddr,
     pub token: String,
     pub import_roots: Vec<PathBuf>,
+    pub export_roots: Vec<PathBuf>,
     pub allowed_hosts: Vec<String>,
     pub web_dir: Option<PathBuf>,
     pub max_upload_batch_bytes: u64,
@@ -180,6 +187,7 @@ impl Settings {
             bind,
             token: configured.unwrap_or_else(descrit_api::random_token),
             import_roots: prefer_cli(&cli.import_roots, file.import_roots),
+            export_roots: prefer_cli(&cli.export_roots, file.export_roots),
             allowed_hosts: prefer_cli(&cli.allowed_hosts, file.allowed_hosts),
             web_dir: cli.web_dir.clone().or(file.web_dir),
             max_upload_batch_bytes: MAX_UPLOAD_BATCH_BYTES,
@@ -305,6 +313,7 @@ fn runtime_options(settings: &Settings) -> RuntimeOptions {
     RuntimeOptions {
         data_dir: settings.data_dir.clone(),
         import_roots: settings.import_roots.clone(),
+        export_roots: settings.export_roots.clone(),
         ml: settings.ml.clone(),
         models: settings.models.as_ref().map(|m| m.0.clone()),
     }
@@ -317,13 +326,19 @@ pub async fn dev_seed(
     count: u64,
     baselines: bool,
     review: bool,
+    datasets: bool,
 ) -> anyhow::Result<(u64, Option<String>)> {
     let options = runtime_options(settings);
     tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<String>)> {
         let runtime = Runtime::open_with(options)?;
         if review {
             let (n, report) = runtime.app.dev_seed_review(count)?;
-            Ok((n, Some(report.to_string())))
+            let mut text = report.to_string();
+            if datasets {
+                text.push('\n');
+                text.push_str(&runtime.app.dev_seed_datasets()?.to_string());
+            }
+            Ok((n, Some(text)))
         } else {
             Ok((runtime.app.dev_seed(count, baselines)?, None))
         }

@@ -5,7 +5,7 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use descrit_app::AppError;
+use descrit_app::{AppError, ConflictDetails};
 use descrit_domain::{DomainError, ErrorCode};
 use descrit_query::QueryError;
 use serde::Serialize;
@@ -116,7 +116,9 @@ impl From<AppError> for ApiError {
                 StatusCode::BAD_REQUEST
             }
             AppError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::InvalidConfig(_) => StatusCode::BAD_REQUEST,
             AppError::Conflict(_)
+            | AppError::ConflictWith { .. }
             | AppError::VocabularyConflict { .. }
             | AppError::EntityConflict { .. }
             | AppError::RevisionConflict { .. }
@@ -139,6 +141,16 @@ impl From<AppError> for ApiError {
                 Some(json!({ "reference_vocabulary_id": vocabulary }))
             }
             AppError::EntityConflict { entity, .. } => Some(json!({ "entity_id": entity })),
+            AppError::InvalidConfig(c) => Some(json!({ "pointer": c.pointer })),
+            AppError::ConflictWith { details, .. } => Some(match details {
+                ConflictDetails::Target(t) => json!({ "target_id": t }),
+                ConflictDetails::Run(r) => json!({ "run_id": r }),
+                ConflictDetails::Export(e) => json!({ "export_id": e }),
+                ConflictDetails::Problems { target, problems } => match target {
+                    Some(t) => json!({ "target_id": t, "problems": problems }),
+                    None => json!({ "problems": problems }),
+                },
+            }),
             _ => None,
         };
         let mut out = Self::new(status, e.code(), e.to_string());
@@ -152,6 +164,7 @@ impl From<QueryError> for ApiError {
         match e {
             QueryError::Invalid(m) => Self::invalid(m),
             QueryError::NotFound(m) => Self::not_found(m),
+            QueryError::Conflict(m) => Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, m),
             other => Self::internal(other.to_string()),
         }
     }

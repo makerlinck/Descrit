@@ -14,6 +14,7 @@ descrit-domain.workspace = true
 descrit-query.workspace = true
 axum.workspace = true
 getrandom.workspace = true
+http-body.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

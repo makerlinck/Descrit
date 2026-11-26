@@ -1,9 +1,9 @@
 //! 任务：创建、取消、重试、清除，以及调度器逐项执行时调用的步骤。
 
 use descrit_domain::{
-    AssetId, AssetStatus, BatchId, CancelEffect, ImportSource, IssueKind, IssueSubject,
-    ItemOutcome, ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus, ResourceClass,
-    UploadState,
+    AssetId, AssetStatus, BatchId, BuildId, CancelEffect, DatasetId, ImportSource, IssueKind,
+    IssueSubject, ItemOutcome, ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus,
+    ResourceClass, RunStatus, UploadState,
 };
 
 use crate::issues::IssueChanges;
@@ -39,6 +39,10 @@ pub struct StepReport {
     pub revised: Vec<(AssetId, u64)>,
     /// 状态或计数变化了的抽检批次
     pub batches: Vec<BatchId>,
+    /// 运行状态与统计、产物或修补变化了的构建（编译任务）
+    pub builds: Vec<(DatasetId, BuildId)>,
+    /// 变化了的数据集（导出记录的计数）
+    pub datasets: Vec<DatasetId>,
 }
 
 impl App {
@@ -67,9 +71,11 @@ impl App {
             .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
         let effect = job.request_cancel(now)?;
         let mut closed_upload = None;
+        let mut subject_events = Vec::new();
         if effect == CancelEffect::Immediate {
             let skipped = tx.skip_pending_items(id)?;
             job.skip_pending(skipped);
+            subject_events = sync_job_subject(tx.as_mut(), &job, now)?;
             if let JobParams::Import {
                 source: ImportSource::Upload { session_id },
                 ..
@@ -87,29 +93,83 @@ impl App {
         if let Some(session) = closed_upload {
             self.remove_staged_session(session);
         }
+        // queued 时取消的导出（例如重启后回到 queued 的）也可能留有之前写到一半的临时文件（N3）
+        if effect == CancelEffect::Immediate
+            && let JobParams::Export { export_id } = job.params
+        {
+            self.remove_export_temps(export_id);
+        }
         self.publish(Event::JobUpdated(id));
+        for e in subject_events {
+            self.publish(e);
+        }
         Ok(())
     }
 
     /// 重试（契约 `retry`）：整体失败的任务重新执行；可重试的失败项重新置为 pending，
     /// 只取决于内容的失败项保持 failed。没有可重试的内容（`Job.retryable = false`）时返回冲突。
     pub fn retry_job(&self, id: JobId) -> AppResult<()> {
+        // 导出任务：先检查目录与并发的导出（读文件系统，在事务之外；并发导出在下面的事务中再查一次，N1）
+        let pre = {
+            let mut tx = self.ports.store.begin()?;
+            tx.job(id)?
+                .ok_or_else(|| AppError::NotFound(format!("job {id}")))?
+        };
+        if let JobParams::Export { export_id } = pre.params
+            && matches!(pre.status, JobStatus::Cancelled | JobStatus::Failed)
+        {
+            self.check_export_retry(export_id)?;
+        }
         let mut tx = self.ports.store.begin()?;
         let mut job = tx
             .job(id)?
             .ok_or_else(|| AppError::NotFound(format!("job {id}")))?;
+        // compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409（契约 0e865cf）
+        let subject_exists = match &job.params {
+            JobParams::Compile { run_id } => tx.run(*run_id)?.is_some(),
+            JobParams::Export { export_id } => tx.export(*export_id)?.is_some(),
+            _ => true,
+        };
+        if !subject_exists {
+            return Err(AppError::Conflict(format!(
+                "the compile run or export record of job {id} has been deleted"
+            )));
+        }
         let (was_failed, failed_before) = (job.status == JobStatus::Failed, job.failed);
+        // 被取消的 compile 与 export 任务：跳过的项重新置为 pending，继续处理剩余的项
+        let resume = job.status == JobStatus::Cancelled && job.kind().resumable_after_cancel();
         job.retry()?;
         let reset = tx.reset_failed_items(id)?;
         job.failed = failed_before - reset;
-        if reset == 0 && !was_failed {
+        let mut reopened = reset;
+        if resume {
+            let pending = tx.reset_skipped_items(id)?;
+            job.skipped = job.skipped.saturating_sub(pending);
+            reopened += pending;
+        } else if reset == 0 && !was_failed {
             return Err(AppError::Conflict(format!(
                 "job {id} has no retryable failed items (their content is unsupported)"
             )));
         }
+        if let JobParams::Export { export_id } = &job.params
+            && let Some(record) = tx.export(*export_id)?
+        {
+            crate::exports::overlapping_export(tx.as_mut(), &record.path, Some(record.id))?;
+            // jsonl：重新执行的项成功后 metadata.jsonl 要重写（N2）
+            if reopened > 0
+                && matches!(record.spec, descrit_domain::ExportSpec::Jsonl { .. })
+                && tx.reset_done_item(id, descrit_domain::JSONL_FILE)?
+            {
+                job.done = job.done.saturating_sub(1);
+            }
+        }
+        let events = sync_job_subject(tx.as_mut(), &job, self.ports.clock.now())?;
         tx.update_job(&job)?;
         tx.commit()?;
         self.publish(Event::JobUpdated(id));
+        for e in events {
+            self.publish(e);
+        }
         self.ports.waker.wake();
         Ok(())
     }
@@ -171,11 +231,18 @@ impl App {
     pub fn recover_jobs(&self) -> AppResult<u64> {
         let mut tx = self.ports.store.begin()?;
         let running = tx.jobs_with_status(JobStatus::Running)?;
+        let now = self.ports.clock.now();
+        let mut events = Vec::new();
         for mut job in running.iter().cloned() {
             job.requeue();
+            // 编译运行与导出记录的状态随任务回到 queued（评审第 8 条）
+            events.extend(sync_job_subject(tx.as_mut(), &job, now)?);
             tx.update_job(&job)?;
         }
         tx.commit()?;
+        for e in events {
+            self.publish(e);
+        }
         Ok(running.len() as u64)
     }
 
@@ -214,9 +281,17 @@ impl App {
         let Some(mut job) = chosen else {
             return Ok(None);
         };
-        job.start(self.ports.clock.now())?;
+        let now = self.ports.clock.now();
+        job.start(now)?;
+        // 编译运行与导出记录的状态随任务变为 running（评审第 8 条：导出记录的状态改变推送 datasets.changed）
+        let events = sync_job_subject(tx.as_mut(), &job, now)?;
         tx.update_job(&job)?;
         tx.commit()?;
+        for e in events {
+            self.publish(e);
+        }
+        // 编译任务每次开始执行（首次与续跑）时重新读取词表
+        self.forget_run_state(job.id);
         Ok(Some((job.id, job.resource_class)))
     }
 
@@ -234,9 +309,11 @@ impl App {
             let skipped = tx.skip_pending_items(id)?;
             job.skip_pending(skipped);
             job.finish(now);
+            let events = sync_job_subject(tx.as_mut(), &job, now)?;
             tx.update_job(&job)?;
             tx.commit()?;
             self.tidy_finished_upload(&job);
+            self.finished_job(&job, events);
             return Ok(Step::Finished(job.status));
         }
         if !job.planned {
@@ -248,6 +325,7 @@ impl App {
         }
         let Some(item) = tx.next_pending_item(id)? else {
             job.finish(now);
+            let subject_events = sync_job_subject(tx.as_mut(), &job, now)?;
             // 升级任务完成：promoted 不再增长，按最终的分母重新判断 batch_defects（升级期间按较小的分母打开的
             // 问题随之自动解决）
             let defects = match job.params {
@@ -259,6 +337,7 @@ impl App {
             tx.update_job(&job)?;
             tx.commit()?;
             self.tidy_finished_upload(&job);
+            self.finished_job(&job, subject_events);
             if let Some(batch) = defects {
                 self.publish(Event::IssuesChanged);
                 for e in crate::batches::batches_changed(&std::collections::BTreeSet::from([batch]))
@@ -298,6 +377,22 @@ impl App {
                 others,
                 ..
             } => self.unify_job_step(id, *representative, others),
+            JobParams::Compile { run_id } => self.compile_job_step(id, *run_id),
+            JobParams::Export { export_id } => self.export_job_step(id, *export_id),
+        }
+    }
+
+    /// 任务结束：推送编译运行与导出记录的变化，清掉编译的运行上下文。
+    fn finished_job(&self, job: &Job, events: Vec<Event>) {
+        if matches!(job.params, JobParams::Compile { .. }) {
+            self.forget_run_state(job.id);
+        }
+        // 导出结束（完成、失败或取消）：删除本次导出留下的临时文件（完成时也可能有：失败或跳过的项写到一半的，N3）
+        if let JobParams::Export { export_id } = job.params {
+            self.remove_export_temps(export_id);
+        }
+        for e in events {
+            self.publish(e);
         }
     }
 
@@ -310,12 +405,12 @@ impl App {
         if job.status.is_finished() {
             return Ok(());
         }
-        job.fail(
-            JobError::new(error.code(), error.to_string()),
-            self.ports.clock.now(),
-        );
+        let now = self.ports.clock.now();
+        job.fail(JobError::new(error.code(), error.to_string()), now);
+        let events = sync_job_subject(tx.as_mut(), &job, now)?;
         tx.update_job(&job)?;
         tx.commit()?;
+        self.finished_job(&job, events);
         Ok(())
     }
 
@@ -349,6 +444,9 @@ impl App {
             }
             // 统一任务：每个含有其它成员的资源一项（开始时生成，提交请求与资源数无关）
             JobParams::TermUnify { others, .. } => Ok(self.plan_unify_items(others)?),
+            // 编译任务：每个快照条目一项；导出任务：每个要导出的产物一项（新建构建与导出的请求与成员数无关）
+            JobParams::Compile { run_id } => Ok(self.plan_compile_items(*run_id)?),
+            JobParams::Export { export_id } => Ok(self.plan_export_items(*export_id)?),
         };
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
@@ -374,7 +472,8 @@ impl App {
         }
     }
 
-    /// 清除回收站中的一个资源：先在事务里删除元数据行，提交后删除 CAS 文件与缩略图。
+    /// 清除回收站中的一个资源：先在事务里删除元数据行，提交后删除 CAS 文件与缩略图。数据集的成员关系随资源行一起
+    /// 删除；被快照引用的资源，快照条目由存储层标为已清除（冻结的文档、产物与修补保留）。
     fn purge_item(&self, job_id: JobId, item: &JobItem) -> AppResult<Step> {
         let asset_id = AssetId::parse(&item.key).map_err(|e| AppError::Internal(e.to_string()))?;
         let mut tx = self.ports.store.begin()?;
@@ -384,6 +483,7 @@ impl App {
         // 计划之后被恢复或已被别的任务清除的资源跳过
         let mut issues_changed = false;
         let mut batches = Vec::new();
+        let mut datasets = Vec::new();
         let result = if tx.asset_status(&asset_id)? == Some(AssetStatus::Trashed) {
             // 基准行、投影、修订与提议随资源一起删除（词条 usage 随之减少）；revision 0 的空文档不在修订中，
             // 单独回收。批次成员行保留并脱离资源（存储层，`BatchMemberRecord::detached`：同一个文件再导入时
@@ -394,6 +494,13 @@ impl App {
                 crate::sha256_hex(crate::empty_document_json(b.reference_size).as_bytes())
             });
             let terms = tx.baseline_term_ids(&asset_id)?;
+            // 成员行随资源一起删除：这些数据集的成员数变化；快照中含有它的构建的 purged_count 与产物的 purged
+            // 随之变化（契约 datasets.changed）
+            datasets = tx.datasets_of(std::slice::from_ref(&asset_id))?;
+            datasets.extend(tx.snapshot_datasets(&asset_id)?);
+            // 修补记录删除（已应用的修补文本仍在产物中），同一文件再导入不继承旧修补（§8.1 第 22 条）；
+            // patch_stale 问题随之由系统解决
+            let patch_subjects = crate::patches::delete_patches_of_purged(tx.as_mut(), &asset_id)?;
             // 资源的问题一并删除（回收站中的资源没有 open 的 pending_proposals 问题）
             let deleted = tx.delete_issues_of(
                 IssueKind::PendingProposals,
@@ -404,7 +511,9 @@ impl App {
                 tx.delete_unreferenced_blob(&hash)?;
             }
             // usage 降为 0 的 unknown 词条：unknown_terms 问题自动解决
-            let issues = self.sync_issues(tx.as_mut(), &IssueChanges::terms(terms))?;
+            let mut changes = IssueChanges::terms(terms);
+            changes.patches.extend(patch_subjects);
+            let issues = self.sync_issues(tx.as_mut(), &changes)?;
             issues_changed = deleted > 0 || issues.changed;
             ItemResult::Done {
                 outcome: ItemOutcome::Purged,
@@ -433,8 +542,51 @@ impl App {
             library_changed: true,
             issues_changed,
             batches,
+            datasets,
             ..StepReport::default()
         }))
+    }
+}
+
+/// 编译运行与导出记录的状态随执行它的任务变化（queued / running / done / failed / cancelled）。返回要推送的事件。
+pub(crate) fn sync_job_subject(
+    tx: &mut dyn crate::Tx,
+    job: &Job,
+    now: descrit_domain::Timestamp,
+) -> AppResult<Vec<Event>> {
+    let status = RunStatus::from_job(job.status);
+    let finished = job.status.is_finished().then_some(now);
+    match &job.params {
+        JobParams::Compile { run_id } => {
+            let Some(mut run) = tx.run(*run_id)? else {
+                return Ok(Vec::new());
+            };
+            if run.status == status {
+                return Ok(Vec::new());
+            }
+            run.status = status;
+            run.finished_at = finished;
+            tx.update_run(&run)?;
+            let Some(build) = tx.build(run.build)? else {
+                return Ok(Vec::new());
+            };
+            let mut events = Event::builds_changed(build.dataset, [build.id]);
+            events.extend(Event::datasets_changed([build.dataset]));
+            Ok(events)
+        }
+        JobParams::Export { export_id } => {
+            let Some(mut record) = tx.export(*export_id)? else {
+                return Ok(Vec::new());
+            };
+            if record.status == status {
+                return Ok(Vec::new());
+            }
+            record.status = status;
+            record.finished_at = finished;
+            tx.update_export(&record)?;
+            Ok(Event::datasets_changed([record.dataset]))
+        }
+        _ => Ok(Vec::new()),
     }
 }
 

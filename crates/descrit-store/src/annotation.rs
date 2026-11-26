@@ -596,13 +596,17 @@ pub fn delete_baseline_data(conn: &Connection, asset: &AssetId) -> StoreResult<(
     Ok(())
 }
 
-/// 删除不再被任何基准或修订引用的 blob。
+/// 删除不再被引用的 blob：基准、修订、快照条目（冻结的文档）、修补与修补过的产物（修补的文本）。编译产物的
+/// 文本存在输出缓存的行里，不在 blobs 中。每个引用方都有 content_hash 的索引。
 pub fn delete_unreferenced_blob(conn: &Connection, hash: &str) -> StoreResult<bool> {
     let n = conn
         .prepare_cached(
             "DELETE FROM blobs WHERE hash = ?1
                AND NOT EXISTS (SELECT 1 FROM baselines WHERE content_hash = ?1)
-               AND NOT EXISTS (SELECT 1 FROM baseline_revisions WHERE content_hash = ?1)",
+               AND NOT EXISTS (SELECT 1 FROM baseline_revisions WHERE content_hash = ?1)
+               AND NOT EXISTS (SELECT 1 FROM snapshot_entries WHERE content_hash = ?1)
+               AND NOT EXISTS (SELECT 1 FROM patches WHERE content_hash = ?1)
+               AND NOT EXISTS (SELECT 1 FROM outputs WHERE patch_hash = ?1)",
         )
         .and_then(|mut st| st.execute([hash]))
         .map_err(db)?;

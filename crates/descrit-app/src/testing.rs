@@ -87,6 +87,8 @@ pub struct MemState {
     pub batch_members: BTreeMap<(BatchId, AssetId), BatchMemberRecord>,
     /// 注入的存储错误：写入名称为它的参考词库时失败（测试模型标签表的登记互不影响）
     pub fail_vocabulary: Option<String>,
+    /// M3：数据集、构建与产物
+    pub m3: crate::testing_datasets::MemDatasets,
     // 文件（直接修改）
     pub cas: BTreeMap<AssetId, Vec<u8>>,
     pub cas_tmp: BTreeMap<PathBuf, Vec<u8>>,
@@ -101,9 +103,9 @@ type Shared = Arc<Mutex<MemState>>;
 
 struct MemStore(Shared);
 
-struct MemTx {
+pub(crate) struct MemTx {
     shared: Shared,
-    s: MemState,
+    pub(crate) s: MemState,
 }
 
 impl Store for MemStore {
@@ -255,6 +257,7 @@ impl Tx for MemTx {
         g.issue_counts = s.issue_counts;
         g.batches = s.batches;
         g.batch_members = s.batch_members;
+        g.m3 = s.m3;
         Ok(())
     }
 
@@ -322,20 +325,19 @@ impl Tx for MemTx {
                 m.detached = true;
             }
         }
+        self.purge_dataset_rows(id);
         self.s.assets.remove(id);
         self.s.sources.retain(|s| &s.asset_id != id);
         self.s.members.retain(|(_, a)| a != id);
         self.s.baselines.remove(id);
         self.s.revisions.retain(|(a, _), _| a != id);
         self.s.proposals.retain(|_, p| &p.asset_id != id);
-        let referenced: HashSet<String> = self
-            .s
-            .baselines
-            .values()
-            .map(|b| b.content_hash.clone())
-            .chain(self.s.revisions.values().map(|r| r.content_hash.clone()))
-            .collect();
-        self.s.blobs.retain(|h, _| referenced.contains(h));
+        let hashes: Vec<String> = self.s.blobs.keys().cloned().collect();
+        for h in hashes {
+            if !self.blob_referenced(&h) {
+                self.s.blobs.remove(&h);
+            }
+        }
         Ok(())
     }
 
@@ -469,6 +471,12 @@ impl Tx for MemTx {
     }
 
     fn delete_job(&mut self, id: JobId) -> StoreResult<()> {
+        for r in self.s.m3.runs.iter_mut().filter(|r| r.job == Some(id)) {
+            r.job = None;
+        }
+        for e in self.s.m3.exports.values_mut().filter(|e| e.job == Some(id)) {
+            e.job = None;
+        }
         self.s.jobs.remove(&id);
         self.s.items.remove(&id);
         self.s.uploads.retain(|_, u| u.job_id != id);
@@ -558,6 +566,23 @@ impl Tx for MemTx {
 
     fn skip_pending_items(&mut self, job: JobId) -> StoreResult<u64> {
         Ok(self.set_status_where(job, ItemStatus::Pending, ItemStatus::Skipped))
+    }
+
+    fn reset_skipped_items(&mut self, job: JobId) -> StoreResult<u64> {
+        Ok(self.set_status_where(job, ItemStatus::Skipped, ItemStatus::Pending))
+    }
+
+    fn reset_done_item(&mut self, job: JobId, key: &str) -> StoreResult<bool> {
+        let Some(item) = self.s.items.get_mut(&job).and_then(|l| {
+            l.iter_mut()
+                .find(|i| i.item.key == key && i.status == ItemStatus::Done)
+        }) else {
+            return Ok(false);
+        };
+        item.status = ItemStatus::Pending;
+        item.error = None;
+        item.asset_id = None;
+        Ok(true)
     }
 
     fn item_count(&mut self, job: JobId) -> StoreResult<u64> {
@@ -1377,9 +1402,7 @@ impl Tx for MemTx {
     }
 
     fn delete_unreferenced_blob(&mut self, hash: &str) -> StoreResult<bool> {
-        let referenced = self.s.baselines.values().any(|b| b.content_hash == hash)
-            || self.s.revisions.values().any(|r| r.content_hash == hash);
-        Ok(!referenced && self.s.blobs.remove(hash).is_some())
+        Ok(!self.blob_referenced(hash) && self.s.blobs.remove(hash).is_some())
     }
 
     fn revision(&mut self, asset: &AssetId, revision: u64) -> StoreResult<Option<RevisionRecord>> {
@@ -1972,6 +1995,15 @@ impl Cas for MemCas {
         PathBuf::from(format!("/cas/{id}"))
     }
 
+    fn open(&self, id: &AssetId) -> io::Result<(Box<dyn Read + Send>, u64)> {
+        let bytes =
+            self.0.lock().unwrap().cas.get(id).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("no CAS file {id}"))
+            })?;
+        let len = bytes.len() as u64;
+        Ok((Box::new(io::Cursor::new(bytes)), len))
+    }
+
     fn remove(&self, id: &AssetId) -> io::Result<()> {
         self.0.lock().unwrap().cas.remove(id);
         Ok(())
@@ -2478,6 +2510,8 @@ impl TaggerSession for FakeSession {
 pub struct Harness {
     pub app: Arc<App>,
     pub models: Arc<FakeModels>,
+    /// 导出写出的文件（路径 → 内容）
+    pub exports: crate::testing_datasets::MemExports,
     shared: Shared,
     clock: Arc<TestClock>,
     events: Arc<RecEvents>,
@@ -2501,6 +2535,7 @@ impl Harness {
         let clock = Arc::new(TestClock(AtomicI64::new(1_795_581_060_000)));
         let events = Arc::new(RecEvents::default());
         let waker = Arc::new(CountWaker::default());
+        let exports = crate::testing_datasets::MemExports::default();
         let ports = Ports {
             store: Arc::new(MemStore(shared.clone())),
             cas: Arc::new(MemCas(shared.clone(), AtomicU64::new(0))),
@@ -2513,13 +2548,19 @@ impl Harness {
             ids: Arc::new(SeqIds(AtomicU64::new(1))),
             events: events.clone(),
             waker: waker.clone(),
+            exports: Arc::new(exports.clone()),
         };
         let roots = vec![ImportRoot {
             path: PathBuf::from("/roots"),
             label: "roots".into(),
         }];
+        let export_roots = vec![crate::ExportRoot {
+            path: PathBuf::from("/exports"),
+            label: "exports".into(),
+        }];
         let h = Self {
-            app: Arc::new(App::new(ports, roots)),
+            app: Arc::new(App::new(ports, roots, export_roots)),
+            exports,
             models,
             shared,
             clock,

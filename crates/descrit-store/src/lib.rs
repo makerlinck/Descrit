@@ -3,6 +3,7 @@
 mod annotation;
 mod batch;
 mod checkpoint;
+mod dataset;
 mod entity;
 mod fs;
 mod issue;

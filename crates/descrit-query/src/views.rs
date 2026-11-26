@@ -368,6 +368,14 @@ pub enum IssueView {
         defect_rate: f64,
         defect_threshold: f64,
     },
+    PatchStale {
+        #[serde(flatten)]
+        common: IssueCommon,
+        dataset: crate::DatasetRef,
+        target: crate::TargetRef,
+        asset: crate::PatchAssetRef,
+        run: crate::PatchRunRef,
+    },
 }
 
 impl IssueView {
@@ -376,7 +384,8 @@ impl IssueView {
             Self::PendingProposals { common, .. }
             | Self::UnknownTerms { common, .. }
             | Self::BatchFailed { common, .. }
-            | Self::BatchDefects { common, .. } => common,
+            | Self::BatchDefects { common, .. }
+            | Self::PatchStale { common, .. } => common,
         }
     }
 }
@@ -395,6 +404,7 @@ pub struct IssueKindCounts {
     pub unknown_terms: u64,
     pub batch_failed: u64,
     pub batch_defects: u64,
+    pub patch_stale: u64,
 }
 
 impl IssueKindCounts {
@@ -405,6 +415,7 @@ impl IssueKindCounts {
             UnknownTerms => &mut self.unknown_terms,
             BatchFailed => &mut self.batch_failed,
             BatchDefects => &mut self.batch_defects,
+            PatchStale => &mut self.patch_stale,
         }
     }
 }

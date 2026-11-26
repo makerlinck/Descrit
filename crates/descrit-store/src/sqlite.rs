@@ -19,7 +19,7 @@ use descrit_domain::{
     ResourceClass, Source, TermCategory, TermId, TermTrait, Timestamp, UploadSession,
     UploadSessionId, UploadState, VocabularyId, retryable_item_error_sql, search_fold,
 };
-use descrit_domain::{BatchId, ReviewCounts, UnifyCounts};
+use descrit_domain::{BatchId, CompileCounts, ExportCounts, ReviewCounts, UnifyCounts};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -91,8 +91,8 @@ impl Store for SqliteStore {
     }
 }
 
-struct SqliteTx<'a> {
-    conn: MutexGuard<'a, Connection>,
+pub(crate) struct SqliteTx<'a> {
+    pub(crate) conn: MutexGuard<'a, Connection>,
     open: bool,
 }
 
@@ -145,6 +145,8 @@ struct Progress {
     annotate: AnnotateCounts,
     review: ReviewCounts,
     unify: UnifyCounts,
+    compile: CompileCounts,
+    export: ExportCounts,
 }
 
 const JOB_COLUMNS: &str = "job_id, params_json, resource_class, status, subject, progress_json, error, \
@@ -181,6 +183,8 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         annotate: progress.annotate,
         review: progress.review,
         unify: progress.unify,
+        compile: progress.compile,
+        export: progress.export,
         error,
         cancel_requested: row.get(7)?,
         held: row.get(8)?,
@@ -204,6 +208,8 @@ fn job_values(job: &Job) -> StoreResult<(String, String, Option<String>)> {
         annotate: job.annotate,
         review: job.review,
         unify: job.unify,
+        compile: job.compile,
+        export: job.export,
     })
     .map_err(json_err)?;
     let error = job
@@ -368,7 +374,9 @@ impl Tx for SqliteTx<'_> {
 
     fn delete_asset(&mut self, id: &AssetId) -> StoreResult<()> {
         an::delete_baseline_data(&self.conn, id)?;
+        // 快照条目由触发器 assets_snapshot_purge 标为 purged（冻结的文档仍被它们引用，上面的回收跳过它们）
         for sql in [
+            "DELETE FROM dataset_members WHERE rid = (SELECT rid FROM assets WHERE asset_id = ?1)",
             "DELETE FROM collection_members WHERE asset_id = ?1",
             "DELETE FROM sources WHERE asset_id = ?1",
             "DELETE FROM assets WHERE asset_id = ?1",
@@ -645,10 +653,14 @@ impl Tx for SqliteTx<'_> {
     }
 
     fn delete_job(&mut self, id: JobId) -> StoreResult<()> {
-        // 任务项与上传会话由外键 ON DELETE CASCADE 一并删除
-        self.conn
-            .execute("DELETE FROM jobs WHERE job_id = ?1", [id.to_string()])
-            .map_err(db)?;
+        // 任务项与上传会话由外键 ON DELETE CASCADE 一并删除；编译运行与导出记录的 job_id 改为 NULL
+        for sql in [
+            "UPDATE compile_runs SET job_id = NULL WHERE job_id = ?1",
+            "UPDATE exports SET job_id = NULL WHERE job_id = ?1",
+            "DELETE FROM jobs WHERE job_id = ?1",
+        ] {
+            self.conn.execute(sql, [id.to_string()]).map_err(db)?;
+        }
         Ok(())
     }
 
@@ -681,7 +693,7 @@ impl Tx for SqliteTx<'_> {
     fn next_pending_item(&mut self, job: JobId) -> StoreResult<Option<JobItem>> {
         self.conn
             .prepare_cached(
-                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' ORDER BY seq LIMIT 1",
+                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' AND status <> 'done' ORDER BY seq LIMIT 1",
             )
             .and_then(|mut st| {
                 st.query_row([job.to_string()], |r| Ok(JobItem { key: r.get(0)?, label: r.get(1)? })).optional()
@@ -710,7 +722,7 @@ impl Tx for SqliteTx<'_> {
             .execute(
                 &format!(
                     "UPDATE job_items SET status = 'pending', error = NULL
-                     WHERE job_id = ?1 AND status = 'failed' AND {}",
+                     WHERE job_id = ?1 AND status = 'failed' AND status <> 'done' AND {}",
                     retryable_item_error_sql("(SELECT kind FROM jobs WHERE job_id = ?1)", "error")
                 ),
                 [job.to_string()],
@@ -745,11 +757,34 @@ impl Tx for SqliteTx<'_> {
         Ok(out)
     }
 
+    fn reset_skipped_items(&mut self, job: JobId) -> StoreResult<u64> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE job_items SET status = 'pending' WHERE job_id = ?1 AND status = 'skipped' AND status <> 'done'",
+                [job.to_string()],
+            )
+            .map_err(db)?;
+        Ok(n as u64)
+    }
+
+    fn reset_done_item(&mut self, job: JobId, key: &str) -> StoreResult<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE job_items SET status = 'pending', error = NULL, asset_id = NULL
+                  WHERE job_id = ?1 AND item_key = ?2 AND status = 'done'",
+                params![job.to_string(), key],
+            )
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
     fn skip_pending_items(&mut self, job: JobId) -> StoreResult<u64> {
         let n = self
             .conn
             .execute(
-                "UPDATE job_items SET status = 'skipped' WHERE job_id = ?1 AND status = 'pending'",
+                "UPDATE job_items SET status = 'skipped' WHERE job_id = ?1 AND status = 'pending' AND status <> 'done'",
                 [job.to_string()],
             )
             .map_err(db)?;
@@ -760,7 +795,7 @@ impl Tx for SqliteTx<'_> {
         let mut st = self
             .conn
             .prepare_cached(
-                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' ORDER BY seq LIMIT ?2",
+                "SELECT item_key, label FROM job_items WHERE job_id = ?1 AND status = 'pending' AND status <> 'done' ORDER BY seq LIMIT ?2",
             )
             .map_err(db)?;
         let items = st

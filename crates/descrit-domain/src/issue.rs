@@ -14,7 +14,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AssetId, AssetStatus, BatchId, IssueId, ReviewState, TermCategory, TermId, Timestamp};
+use crate::{
+    AssetId, AssetStatus, BatchId, IssueId, ReviewState, TargetId, TermCategory, TermId, Timestamp,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,14 +29,17 @@ pub enum IssueKind {
     BatchFailed,
     /// 通过的批次事后缺陷过多（主题：批次；撤销时自动解决）
     BatchDefects,
+    /// 目标上的修补过期：该目标最近一次编译了该资源的运行中，输入指纹不等于修补的基线指纹（主题：目标 × 资源）
+    PatchStale,
 }
 
 impl IssueKind {
-    pub const ALL: [IssueKind; 4] = [
+    pub const ALL: [IssueKind; 5] = [
         Self::PendingProposals,
         Self::UnknownTerms,
         Self::BatchFailed,
         Self::BatchDefects,
+        Self::PatchStale,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -43,6 +48,7 @@ impl IssueKind {
             Self::UnknownTerms => "unknown_terms",
             Self::BatchFailed => "batch_failed",
             Self::BatchDefects => "batch_defects",
+            Self::PatchStale => "patch_stale",
         }
     }
 
@@ -109,12 +115,14 @@ impl ResolvedBy {
     }
 }
 
-/// 问题的主题。存储为文本（`key`）：asset_id、term_id 的十进制或 batch_id。
+/// 问题的主题。存储为文本（`key`）：asset_id、term_id 的十进制、batch_id，或 `<target_id>/<asset_id>`。
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum IssueSubject {
     Asset(AssetId),
     Term(TermId),
     Batch(BatchId),
+    /// 某个目标上某个资源的修补（patch_stale）
+    Patch(TargetId, AssetId),
 }
 
 impl IssueSubject {
@@ -123,6 +131,7 @@ impl IssueSubject {
             Self::Asset(a) => a.to_string(),
             Self::Term(t) => t.0.to_string(),
             Self::Batch(b) => b.to_string(),
+            Self::Patch(t, a) => format!("{t}/{a}"),
         }
     }
 
@@ -133,6 +142,13 @@ impl IssueSubject {
             IssueKind::UnknownTerms => TermId::parse(key).map(Self::Term),
             IssueKind::BatchFailed | IssueKind::BatchDefects => {
                 BatchId::parse(key).ok().map(Self::Batch)
+            }
+            IssueKind::PatchStale => {
+                let (t, a) = key.split_once('/')?;
+                Some(Self::Patch(
+                    TargetId::parse(t).ok()?,
+                    AssetId::parse(a).ok()?,
+                ))
             }
         }
     }
@@ -147,6 +163,7 @@ impl IssueSubject {
                     IssueKind::BatchFailed | IssueKind::BatchDefects,
                     Self::Batch(_)
                 )
+                | (IssueKind::PatchStale, Self::Patch(..))
         )
     }
 }
@@ -319,6 +336,10 @@ mod tests {
                 IssueSubject::Asset(AssetId::parse(&"a".repeat(64)).unwrap())
             }
             IssueKind::UnknownTerms => IssueSubject::Term(TermId(7)),
+            IssueKind::PatchStale => IssueSubject::Patch(
+                TargetId(ulid::Ulid(5)),
+                AssetId::parse(&"b".repeat(64)).unwrap(),
+            ),
             _ => IssueSubject::Batch(BatchId(ulid::Ulid(9))),
         }
     }
@@ -483,8 +504,9 @@ mod tests {
         }
         assert_eq!(
             IssueKind::ALL.map(|k| k.resolvable_by_hand()),
-            [false, false, true, false]
+            [false, false, true, false, false]
         );
+        assert_eq!(IssueSubject::parse(IssueKind::PatchStale, "x/y"), None);
         assert_eq!(IssueSubject::parse(IssueKind::UnknownTerms, "0"), None);
         assert_eq!(IssueSubject::parse(IssueKind::PendingProposals, "7"), None);
         for status in IssueStatus::ALL {

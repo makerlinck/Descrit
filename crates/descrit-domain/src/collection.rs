@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetOrigin, AssetStatus, BatchId, BatchVerdict, CollectionId, DomainError, MediaType, Rating,
-    ReviewState, Timestamp, validate_term_name,
+    AssetOrigin, AssetStatus, BatchId, BatchVerdict, CollectionId, DatasetId, DomainError,
+    MediaType, Rating, ReviewState, Timestamp, validate_term_name,
 };
 
 pub const FILTER_TEXT_MAX_CHARS: usize = 200;
@@ -54,6 +54,18 @@ pub struct AssetFilter {
     /// 只包含该抽检批次的成员（批次不存在时不命中任何资源）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_batch: Option<AssetBatchFilter>,
+    /// 只包含该数据集的成员（数据集不存在时不命中任何资源）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<DatasetId>,
+    /// true 只包含基准有词条的资源；false 只包含没有的（含从未提交过的）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_tags: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_nl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_items: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_rating: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_after: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

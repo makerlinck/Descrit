@@ -1493,6 +1493,7 @@ async fn every_protected_operation_requires_auth() {
                 "get" => Method::GET,
                 "post" => Method::POST,
                 "patch" => Method::PATCH,
+                "put" => Method::PUT,
                 "delete" => Method::DELETE,
                 _ => continue, // parameters 等
             };
@@ -1511,9 +1512,16 @@ async fn every_protected_operation_requires_auth() {
                 .replace("{vocabulary_id}", MISSING_ULID)
                 .replace("{entity_id}", MISSING_ULID)
                 .replace("{group_id}", MISSING_ULID)
-                .replace("{batch_id}", MISSING_ULID);
+                .replace("{batch_id}", MISSING_ULID)
+                .replace("{profile_id}", MISSING_ULID)
+                .replace("{version}", "1")
+                .replace("{dataset_id}", MISSING_ULID)
+                .replace("{target_id}", MISSING_ULID)
+                .replace("{build_id}", MISSING_ULID)
+                .replace("{run_id}", MISSING_ULID)
+                .replace("{export_id}", MISSING_ULID);
             let mut rb = s.client.request(method.clone(), s.url(&path));
-            if matches!(method, Method::POST | Method::PATCH) {
+            if matches!(method, Method::POST | Method::PATCH | Method::PUT) {
                 rb = rb.json(&json!({}));
             }
             let (st, body) = s.send(template, rb).await;
@@ -1523,8 +1531,9 @@ async fn every_protected_operation_requires_auth() {
         }
     }
     assert_eq!(
-        checked, 78,
-        "受保护的接口数（M1 32、M2a 16、M2b 参考词库 7、等价与统一 5、实体 5、问题 5、批次 8）：契约中的全部接口"
+        checked, 119,
+        "受保护的接口数（M1 32、M2a 16、M2b 参考词库 7、等价与统一 5、实体 5、问题 5、批次 8、M3 profile 9、\
+         数据集与目标 12、构建与产物 15、导出 5）：契约中的全部接口"
     );
     server.stop().await;
 }

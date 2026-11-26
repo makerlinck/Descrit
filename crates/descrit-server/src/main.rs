@@ -36,10 +36,11 @@ async fn run() -> anyhow::Result<()> {
         count,
         baselines,
         review,
+        datasets,
     }) = cli.command
     {
         let started = std::time::Instant::now();
-        let (n, review) = dev_seed(&settings, count, baselines, review).await?;
+        let (n, review) = dev_seed(&settings, count, baselines, review, datasets).await?;
         println!(
             "seeded {n} assets into {} in {:.1?}",
             settings.data_dir.display(),

@@ -115,7 +115,26 @@ fn ends_with_ignore_case(name: &str, ext: &str) -> bool {
 /// 5. 第一个点之前的部分去掉末尾空白后（不区分大小写）是 Windows 保留名时在前面加 `_`；
 /// 6. 加上按 mime 的扩展名，名称已以它结尾（不区分大小写；jpeg 另外接受 `.jpeg`）时不加。
 pub fn download_filename(title: &str, media: MediaType, asset: &AssetId) -> String {
-    let replaced: String = title
+    let stem = clean_stem(title);
+    let stem = if stem.is_empty() {
+        &asset.as_str()[..12]
+    } else {
+        stem.as_str()
+    };
+    let mut name = reserved_safe(stem);
+    if !media
+        .accepted_extensions()
+        .iter()
+        .any(|ext| ends_with_ignore_case(&name, ext))
+    {
+        name.push_str(media.extension());
+    }
+    name
+}
+
+/// 第 1–3 步：替换非法字符与控制字符、去掉首尾空白与末尾的点、截断到 200 字节。结果可能为空。
+fn clean_stem(raw: &str) -> String {
+    let replaced: String = raw
         .chars()
         .map(|c| {
             if c.is_control() || ILLEGAL.contains(&c) {
@@ -125,28 +144,28 @@ pub fn download_filename(title: &str, media: MediaType, asset: &AssetId) -> Stri
             }
         })
         .collect();
-    let stem = trim_name(truncate_bytes(
+    trim_name(truncate_bytes(
         trim_name(&replaced),
         MAX_DOWNLOAD_STEM_BYTES,
-    ));
-    let stem = if stem.is_empty() {
-        &asset.as_str()[..12]
-    } else {
-        stem
-    };
+    ))
+    .to_string()
+}
+
+/// 第 5 步：Windows 保留名前加 `_`。
+fn reserved_safe(stem: &str) -> String {
     let mut name = String::with_capacity(stem.len() + 6);
     if is_windows_reserved(stem) {
         name.push('_');
     }
     name.push_str(stem);
-    if !media
-        .accepted_extensions()
-        .iter()
-        .any(|ext| ends_with_ignore_case(&name, ext))
-    {
-        name.push_str(media.extension());
-    }
     name
+}
+
+/// 按下载文件名规则的第 1–3、5 步清理一个文件或目录名（导出的 `subdir`、zip 下载的文件名）；清理后为空时为
+/// None。结果不含 `/`、`\`，不以点结尾，所以不会是 `.` 或 `..`。
+pub fn clean_file_stem(raw: &str) -> Option<String> {
+    let stem = clean_stem(raw);
+    (!stem.is_empty()).then(|| reserved_safe(&stem))
 }
 
 /// `filename*` 中可以原样出现的字符（RFC 5987 的 attr-char），其余按 UTF-8 字节百分号编码。

@@ -300,8 +300,8 @@ pub enum MemberRef {
 }
 
 /// 事务句柄，包含全部仓储操作。按「资源」「集合」「任务」「上传」「词表」「参考词库」「等价」「实体」「问题」
-/// 「抽检批次」「基准」「提议」「设置」分段。
-pub trait Tx {
+/// 「抽检批次」「基准」「提议」「设置」分段；M3 的数据集、构建与产物在 [`crate::DatasetTx`] 中。
+pub trait Tx: crate::DatasetTx {
     fn commit(self: Box<Self>) -> StoreResult<()>;
 
     // ---------- 资源与来源 ----------
@@ -321,8 +321,9 @@ pub trait Tx {
     ) -> StoreResult<Vec<AssetId>>;
     /// 回收站中的资源及其标题。
     fn trashed_assets(&mut self) -> StoreResult<Vec<(AssetId, String)>>;
-    /// 清除资源：删除资源行、来源记录、集合成员关系、基准与投影、修订、提议，减少相关词条的 usage，
-    /// 最后删除不再被任何基准或修订引用的 blob。抽检批次的成员行保留并脱离资源（`BatchMemberRecord::detached`）。
+    /// 清除资源：删除资源行、来源记录、集合与数据集的成员关系、基准与投影、修订、提议，减少相关词条的 usage，
+    /// 最后删除不再被引用的 blob（快照条目引用的冻结文档保留）。抽检批次的成员行保留并脱离资源
+    /// （`BatchMemberRecord::detached`），快照条目保留并标为已清除。
     fn delete_asset(&mut self, id: &AssetId) -> StoreResult<()>;
     /// 资源的媒体格式与状态；不存在时为 None。
     fn asset_media(&mut self, id: &AssetId) -> StoreResult<Option<(MediaType, AssetStatus)>>;
@@ -370,6 +371,11 @@ pub trait Tx {
     fn item_states(&mut self, job: JobId) -> StoreResult<Vec<ItemState>>;
     /// pending 项改为 skipped，返回数量。
     fn skip_pending_items(&mut self, job: JobId) -> StoreResult<u64>;
+    /// skipped 项改回 pending，返回数量（被取消的 compile / export 任务重试时继续处理剩余的项）。
+    fn reset_skipped_items(&mut self, job: JobId) -> StoreResult<u64>;
+    /// 已完成（done）的一项改回 pending（清掉它的结果），返回是否改了（jsonl 导出的其它项重新执行时，metadata.jsonl
+    /// 也要重写）。
+    fn reset_done_item(&mut self, job: JobId, key: &str) -> StoreResult<bool>;
     fn item_count(&mut self, job: JobId) -> StoreResult<u64>;
     /// 按插入顺序的前 `limit` 个 pending 项。
     fn next_pending_items(&mut self, job: JobId, limit: usize) -> StoreResult<Vec<JobItem>>;
@@ -583,7 +589,7 @@ pub trait Tx {
     /// 按哈希写入 blob；已存在时不做修改。
     fn insert_blob(&mut self, hash: &str, body: &str) -> StoreResult<()>;
     fn blob(&mut self, hash: &str) -> StoreResult<Option<String>>;
-    /// 删除不再被任何基准或修订引用的 blob，返回是否删除。
+    /// 删除不再被任何基准、修订、快照条目、修补或修补过的产物引用的 blob，返回是否删除。
     fn delete_unreferenced_blob(&mut self, hash: &str) -> StoreResult<bool>;
     fn revision(&mut self, asset: &AssetId, revision: u64) -> StoreResult<Option<RevisionRecord>>;
     fn insert_revision(&mut self, revision: &RevisionRecord) -> StoreResult<()>;
@@ -644,6 +650,8 @@ pub trait Cas: Send + Sync {
     fn commit(&self, staged: StagedBlob) -> io::Result<()>;
     fn discard(&self, staged: StagedBlob);
     fn path(&self, id: &AssetId) -> PathBuf;
+    /// 打开原始字节，返回读取端与字节数（导出时原样复制）；不存在时为 `NotFound`。
+    fn open(&self, id: &AssetId) -> io::Result<(Box<dyn Read + Send>, u64)>;
     /// 删除文件；不存在时视为成功。
     fn remove(&self, id: &AssetId) -> io::Result<()>;
 }

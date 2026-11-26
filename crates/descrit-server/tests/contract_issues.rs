@@ -201,6 +201,7 @@ async fn check_counts(s: &TestServer) {
             "unknown_terms",
             "batch_failed",
             "batch_defects",
+            "patch_stale",
         ]
         .into_iter()
         .map(|k| (k.to_string(), 0))

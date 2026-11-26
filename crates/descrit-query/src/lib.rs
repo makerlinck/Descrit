@@ -4,7 +4,9 @@ mod annotation;
 mod assets;
 mod batches;
 mod collections;
+mod compare;
 mod cursor;
+mod datasets;
 mod entities;
 mod filter;
 mod issues;
@@ -26,6 +28,8 @@ pub use annotation::{
     TERM_SUGGEST_MAX, TermListQuery, TermSort,
 };
 pub use batches::{BATCH_PAGE_DEFAULT, BATCH_PAGE_MAX, MEMBER_PAGE_DEFAULT, MEMBER_PAGE_MAX};
+pub use compare::*;
+pub use datasets::*;
 pub use entities::{ENTITY_PAGE_DEFAULT, ENTITY_PAGE_MAX};
 pub use issues::{ISSUE_PAGE_DEFAULT, ISSUE_PAGE_MAX};
 pub use references::{
@@ -41,6 +45,9 @@ pub enum QueryError {
     /// 请求所指的对象不存在（404）
     #[error("{0}")]
     NotFound(String),
+    /// 与当前状态冲突（409，例如没有更早的构建可以对比）
+    #[error("{0}")]
+    Conflict(String),
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
     #[error("invalid stored data: {0}")]
@@ -69,6 +76,8 @@ pub struct AssetQuery {
 pub struct Queries {
     conns: Vec<Mutex<Connection>>,
     next: AtomicUsize,
+    /// 构建与运行的对比结果（`compare`）
+    diffs: compare::DiffCache,
 }
 
 impl Queries {
@@ -86,6 +95,7 @@ impl Queries {
         Ok(Self {
             conns,
             next: AtomicUsize::new(0),
+            diffs: compare::DiffCache::default(),
         })
     }
 

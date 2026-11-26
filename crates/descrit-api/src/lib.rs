@@ -4,15 +4,19 @@ mod annotate;
 mod assets;
 mod auth;
 mod baselines;
+mod builds;
 mod collections;
+mod datasets;
 mod entities;
 mod error;
 mod events;
+mod exports;
 mod extract;
 mod imports;
 mod issues;
 mod jobs;
 mod media;
+mod profiles;
 mod references;
 mod review_batches;
 mod system;
@@ -25,7 +29,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use descrit_app::{App, Event};
 use descrit_query::Queries;
 use tokio::sync::broadcast;
@@ -263,6 +267,83 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/issues/dismiss", post(issues::dismiss))
         .route("/api/issues/resolve", post(issues::resolve))
         .route("/api/issues/reopen", post(issues::reopen))
+        .route("/api/profiles", get(profiles::list).post(profiles::create))
+        .route("/api/profiles/presets", get(profiles::presets))
+        .route(
+            "/api/profiles/{profile_id}",
+            get(profiles::get_one)
+                .patch(profiles::patch_one)
+                .delete(profiles::delete_one),
+        )
+        .route(
+            "/api/profiles/{profile_id}/versions",
+            get(profiles::versions).post(profiles::save_version),
+        )
+        .route(
+            "/api/profiles/{profile_id}/versions/{version}",
+            get(profiles::version),
+        )
+        .route("/api/datasets", get(datasets::list).post(datasets::create))
+        .route(
+            "/api/datasets/{dataset_id}",
+            get(datasets::get_one)
+                .patch(datasets::patch_one)
+                .delete(datasets::delete_one),
+        )
+        .route(
+            "/api/datasets/{dataset_id}/members/add",
+            post(datasets::add_members),
+        )
+        .route(
+            "/api/datasets/{dataset_id}/members/remove",
+            post(datasets::remove_members),
+        )
+        .route("/api/datasets/{dataset_id}/funnel", get(datasets::funnel))
+        .route(
+            "/api/datasets/{dataset_id}/targets",
+            post(datasets::create_target),
+        )
+        .route(
+            "/api/targets/{target_id}",
+            patch(datasets::patch_target).delete(datasets::delete_target),
+        )
+        .route(
+            "/api/datasets/{dataset_id}/preview",
+            post(datasets::preview),
+        )
+        .route(
+            "/api/datasets/{dataset_id}/builds",
+            get(builds::list).post(builds::create),
+        )
+        .route(
+            "/api/builds/{build_id}",
+            get(builds::get_one)
+                .patch(builds::patch_one)
+                .delete(builds::delete_one),
+        )
+        .route("/api/builds/{build_id}/runs", post(builds::create_run))
+        .route("/api/runs/{run_id}/outputs", get(builds::outputs))
+        .route("/api/runs/{run_id}/outputs/{asset_id}", get(builds::output))
+        .route("/api/builds/{build_id}/compare", get(builds::compare))
+        .route(
+            "/api/builds/{build_id}/compare/members",
+            get(builds::compare_members),
+        )
+        .route("/api/runs/{run_id}/compare", get(builds::compare_runs))
+        .route("/api/targets/{target_id}/patches", get(builds::patches))
+        .route(
+            "/api/targets/{target_id}/patches/{asset_id}",
+            put(builds::put_patch).delete(builds::delete_patch),
+        )
+        .route(
+            "/api/targets/{target_id}/patches/{asset_id}/rebase",
+            post(builds::rebase_patch),
+        )
+        .route("/api/exports/roots", get(exports::roots))
+        .route("/api/runs/{run_id}/exports", post(exports::create))
+        .route("/api/runs/{run_id}/export.zip", get(exports::download_zip))
+        .route("/api/exports", get(exports::list))
+        .route("/api/exports/{export_id}", get(exports::get_one))
         .route("/api/events", get(events::subscribe))
         .route("/media/thumbs/{asset_id}", get(media::thumbnail))
         .route("/media/originals/{asset_id}", get(media::original))

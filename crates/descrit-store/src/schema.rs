@@ -2,10 +2,12 @@
 
 use std::path::Path;
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。schema 改变时递增，旧库直接删除重建。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// 数据库文件名（位于数据目录下）。
 pub const DB_FILE: &str = "descrit.sqlite";
@@ -23,7 +25,7 @@ CREATE TABLE assets (
   width        INTEGER NOT NULL,
   height       INTEGER NOT NULL,
   origin       TEXT NOT NULL CHECK (origin IN ('imported','derived')),
-  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','trashed','purged')),
+  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','trashed')),  -- 清除时删除资源行
   title        TEXT NOT NULL DEFAULT '',
   title_fold   TEXT NOT NULL DEFAULT '',  -- search_fold(title)，文本筛选用
   imported_at  TEXT NOT NULL,
@@ -77,7 +79,8 @@ CREATE INDEX collection_members_asset ON collection_members(asset_id);
 CREATE TABLE jobs (
   job_id           TEXT PRIMARY KEY,
   kind             TEXT NOT NULL CHECK (kind IN
-                   ('import','trash_purge','annotate','review_promote','review_revoke','term_unify')),
+                   ('import','trash_purge','annotate','review_promote','review_revoke','term_unify',
+                    'compile','export')),
   params_json      TEXT NOT NULL,
   resource_class   TEXT NOT NULL CHECK (resource_class IN ('cpu','gpu','net','llm')),
   status           TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),
@@ -106,7 +109,9 @@ CREATE TABLE job_items (
   PRIMARY KEY (job_id, item_key)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX job_items_seq ON job_items(job_id, seq);
-CREATE INDEX job_items_status ON job_items(job_id, status, seq);
+-- 按状态找项（待处理、失败、跳过）的索引只含不是 done 的项：任务完成后几乎为空（10 万项的任务不再多一份
+-- 10 万行的索引）。按状态查询的语句都带上 `status <> 'done'`，使 SQLite 能用这个部分索引
+CREATE INDEX job_items_status ON job_items(job_id, status, seq) WHERE status <> 'done';
 
 CREATE TABLE upload_sessions (
   session_id        TEXT PRIMARY KEY,
@@ -490,8 +495,8 @@ END;
 CREATE TABLE issues (
   issue_id     TEXT PRIMARY KEY,              -- ULID
   kind         TEXT NOT NULL CHECK (kind IN
-               ('pending_proposals','unknown_terms','batch_failed','batch_defects')),
-  subject      TEXT NOT NULL,                 -- asset_id、term_id 或 batch_id 的文本
+               ('pending_proposals','unknown_terms','batch_failed','batch_defects','patch_stale')),
+  subject      TEXT NOT NULL,                 -- asset_id、term_id、batch_id 或 <target_id>/<asset_id> 的文本
   status       TEXT NOT NULL CHECK (status IN ('open','resolved','dismissed')),
   current      INTEGER NOT NULL CHECK (current IN (0,1)),
   resolved_by  TEXT CHECK (resolved_by IN ('system','human')),
@@ -544,6 +549,207 @@ CREATE TRIGGER issues_open_update AFTER UPDATE OF status ON issues
   UPDATE baselines SET open_issues = open_issues + (CASE WHEN NEW.status = 'open' THEN 1 ELSE -1 END)
     WHERE asset_id = NEW.subject;
 END;
+
+-- ---------- 编译配置（M3） ----------
+-- 名称不在版本化的配置里（改名不产生版本）；版本不可变，config_json 为补全默认值后的规范 JSON。
+CREATE TABLE profiles (
+  profile_id       TEXT PRIMARY KEY,           -- ULID
+  name             TEXT NOT NULL UNIQUE,
+  current_version  INTEGER NOT NULL CHECK (current_version >= 1),
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE TABLE profile_versions (
+  profile_id   TEXT NOT NULL REFERENCES profiles(profile_id),
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  config_json  TEXT NOT NULL,
+  config_hash  TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (profile_id, version)
+) WITHOUT ROWID;
+
+-- ---------- 数据集（M3） ----------
+-- dsid 是内部整数键：成员表按它与 assets.rid 引用（成员在资源被清除时删除，所以可以引用资源行）。
+CREATE TABLE datasets (
+  dsid            INTEGER PRIMARY KEY,
+  dataset_id      TEXT NOT NULL UNIQUE,      -- ULID
+  name            TEXT NOT NULL UNIQUE,
+  description     TEXT,
+  status          TEXT NOT NULL CHECK (status IN ('active','archived')),
+  next_build_seq  INTEGER NOT NULL DEFAULT 1 CHECK (next_build_seq >= 1),
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE TABLE dataset_members (
+  dsid  INTEGER NOT NULL REFERENCES datasets(dsid),
+  rid   INTEGER NOT NULL REFERENCES assets(rid),
+  PRIMARY KEY (dsid, rid)
+) WITHOUT ROWID;
+CREATE INDEX dataset_members_asset ON dataset_members(rid);
+
+CREATE TABLE dataset_targets (
+  target_id           TEXT PRIMARY KEY,      -- ULID
+  dataset_id          TEXT NOT NULL REFERENCES datasets(dataset_id),
+  name                TEXT NOT NULL,
+  profile_id          TEXT NOT NULL REFERENCES profiles(profile_id),
+  profile_version     INTEGER CHECK (profile_version IS NULL OR profile_version >= 1),  -- NULL 跟随最新
+  bindings_json       TEXT NOT NULL,         -- 规范化的参数绑定
+  exporter            TEXT NOT NULL CHECK (exporter IN ('builtin:folder','builtin:jsonl')),
+  export_params_json  TEXT NOT NULL,         -- 补全默认值的导出设置（契约 ExportSpec）
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  UNIQUE (dataset_id, name)
+);
+CREATE INDEX dataset_targets_profile ON dataset_targets(profile_id);
+
+-- 快照：构建冻结的成员与基准修订（snapshot_id 为内部整数键，不对外暴露）。条目按 asset_id 升序编号（seq），
+-- 产物按 (运行, seq) 存放；资源被清除时条目保留并标为 purged（触发器），冻结的文档仍被 content_hash 引用。
+CREATE TABLE snapshots (
+  snapshot_id   INTEGER PRIMARY KEY,
+  dataset_id    TEXT NOT NULL REFERENCES datasets(dataset_id),
+  member_count  INTEGER NOT NULL CHECK (member_count >= 0),
+  purged_count  INTEGER NOT NULL DEFAULT 0,  -- 资源已被清除的条目数（触发器维护）
+  created_at    TEXT NOT NULL
+);
+CREATE TABLE snapshot_entries (
+  snapshot_id   INTEGER NOT NULL REFERENCES snapshots(snapshot_id),
+  seq           INTEGER NOT NULL CHECK (seq >= 0),   -- 快照内按 asset_id 升序的位置，从 0 开始
+  asset_id      TEXT NOT NULL,               -- 资源被清除后保留，不加外键
+  revision      INTEGER NOT NULL,
+  content_hash  TEXT NOT NULL REFERENCES blobs(hash),
+  review_state  TEXT NOT NULL CHECK (review_state IN ('empty','draft','derived','sampled','verified')),
+  purged        INTEGER NOT NULL DEFAULT 0 CHECK (purged IN (0,1)),
+  PRIMARY KEY (snapshot_id, seq)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX snapshot_entries_asset ON snapshot_entries(snapshot_id, asset_id);
+CREATE INDEX snapshot_entries_blob ON snapshot_entries(content_hash);   -- blob 回收
+CREATE INDEX snapshot_entries_purged ON snapshot_entries(snapshot_id) WHERE purged = 1;  -- 启动检查
+-- 资源被删除（清除）时它的快照条目标为 purged：同一个文件再导入得到同一个 asset_id，但不接到旧条目上。逐个快照
+-- 按 (snapshot_id, asset_id) 探查（快照数与构建数相同）
+CREATE TRIGGER assets_snapshot_purge AFTER DELETE ON assets BEGIN
+  UPDATE snapshots SET purged_count = purged_count + 1
+    WHERE snapshot_id IN (SELECT e.snapshot_id FROM snapshot_entries e
+                           WHERE e.asset_id = OLD.asset_id AND e.purged = 0
+                             AND e.snapshot_id IN (SELECT snapshot_id FROM snapshots));
+  UPDATE snapshot_entries SET purged = 1
+    WHERE asset_id = OLD.asset_id AND purged = 0 AND snapshot_id IN (SELECT snapshot_id FROM snapshots);
+END;
+
+CREATE TABLE builds (
+  build_id     TEXT PRIMARY KEY,             -- ULID
+  dataset_id   TEXT NOT NULL REFERENCES datasets(dataset_id),
+  seq          INTEGER NOT NULL CHECK (seq >= 1),   -- 数据集内递增、不复用（datasets.next_build_seq）
+  label        TEXT,
+  note         TEXT,
+  snapshot_id  INTEGER NOT NULL UNIQUE REFERENCES snapshots(snapshot_id),
+  created_at   TEXT NOT NULL,
+  UNIQUE (dataset_id, seq)
+);
+
+-- 编译运行：一个构建中每个目标至多一次。rid 是内部整数键：产物按 (rid, seq) 存放。stats_json 的计数在每一步的
+-- 同一事务内增量维护（启动检查核对它与产物的分组计数）。
+CREATE TABLE compile_runs (
+  rid               INTEGER PRIMARY KEY,
+  run_id            TEXT NOT NULL UNIQUE,    -- ULID
+  build_id          TEXT NOT NULL REFERENCES builds(build_id),
+  target_id         TEXT NOT NULL REFERENCES dataset_targets(target_id),
+  job_id            TEXT,                    -- 任务记录被删除后为 NULL
+  snapshot_id       INTEGER NOT NULL REFERENCES snapshots(snapshot_id),
+  profile_id        TEXT NOT NULL REFERENCES profiles(profile_id),
+  profile_version   INTEGER NOT NULL,
+  bindings_json     TEXT NOT NULL,
+  compiler_version  TEXT NOT NULL,
+  resolved_seed     TEXT,
+  force             INTEGER NOT NULL CHECK (force IN (0,1)),
+  status            TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),
+  stats_json        TEXT NOT NULL,
+  revision          INTEGER NOT NULL DEFAULT 0,  -- 每次更新运行（产物改变时都在同一事务中更新）递增：对比的缓存键
+  created_at        TEXT NOT NULL,
+  finished_at       TEXT,
+  UNIQUE (build_id, target_id)
+);
+CREATE INDEX compile_runs_target ON compile_runs(target_id, rid);
+CREATE INDEX compile_runs_profile ON compile_runs(profile_id);
+CREATE INDEX compile_runs_job ON compile_runs(job_id) WHERE job_id IS NOT NULL;
+
+-- 输出缓存：按输入指纹，跨运行、构建与数据集共享。编译得到的文本直接存在行里（不进 blobs：缓存不清理，blob
+-- 回收不必为它建索引）；trace_json 为紧凑追踪（按基准 tags 的下标）。
+CREATE TABLE output_cache (
+  input_fingerprint  TEXT PRIMARY KEY,
+  status             TEXT NOT NULL CHECK (status IN ('ok','skipped')),
+  skip_reason        TEXT CHECK (skip_reason IN
+                     ('review_state','rating','missing_tags','missing_nl','missing_items','empty_output')),
+  text               TEXT,
+  warnings           INTEGER NOT NULL DEFAULT 0,   -- OutputWarning 的位
+  trace_json         TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  CHECK ((status = 'skipped') = (skip_reason IS NOT NULL)),
+  CHECK ((status = 'skipped') = (text IS NULL))
+) WITHOUT ROWID;
+
+-- 产物：(运行, 快照内的位置)。最终文本为修补（patch_hash，只在 patched 时有值）或缓存中的编译结果；追踪从缓存读。
+-- skip_reason 与 warnings 从缓存复制一份，使统计（与启动检查）只读这张表。
+CREATE TABLE outputs (
+  run                INTEGER NOT NULL REFERENCES compile_runs(rid),
+  seq                INTEGER NOT NULL,
+  input_fingerprint  TEXT NOT NULL REFERENCES output_cache(input_fingerprint),
+  status             TEXT NOT NULL CHECK (status IN ('ok','skipped','patched')),
+  skip_reason        TEXT,
+  warnings           INTEGER NOT NULL DEFAULT 0,
+  patch              TEXT NOT NULL DEFAULT 'none' CHECK (patch IN ('none','applied','stale')),
+  patch_hash         TEXT REFERENCES blobs(hash),
+  cache_hit          INTEGER NOT NULL CHECK (cache_hit IN (0,1)),
+  PRIMARY KEY (run, seq),
+  CHECK ((status = 'patched') = (patch = 'applied')),
+  CHECK ((status = 'patched') = (patch_hash IS NOT NULL)),
+  CHECK ((status = 'skipped') = (skip_reason IS NOT NULL)),
+  CHECK (status <> 'skipped' OR patch = 'none')
+) WITHOUT ROWID;
+CREATE INDEX outputs_status ON outputs(run, status, seq);
+CREATE INDEX outputs_patch ON outputs(run, patch, seq);
+-- 启动检查按运行核对统计：沿它流式分组（plans/M3-datasets.md §3.4.12）
+CREATE INDEX outputs_tally ON outputs(run, status, skip_reason, patch, cache_hit, warnings);
+CREATE INDEX outputs_patch_blob ON outputs(patch_hash) WHERE patch_hash IS NOT NULL;  -- blob 回收
+
+-- 修补属于目标；run_id 为写入或 rebase 时所基于的运行（运行被删除后为 NULL）。stale 为 patch_stale 的条件
+-- （该目标最近一次对该资源产生非跳过产物的运行中，指纹不等于 base_fingerprint），由用例维护。
+CREATE TABLE patches (
+  target_id         TEXT NOT NULL REFERENCES dataset_targets(target_id),
+  asset_id          TEXT NOT NULL,
+  run_id            TEXT,
+  base_build_seq    INTEGER NOT NULL CHECK (base_build_seq >= 1),   -- 基线运行所属构建的 seq（运行删除后保留）
+  base_fingerprint  TEXT NOT NULL,
+  content_hash      TEXT NOT NULL REFERENCES blobs(hash),
+  note              TEXT,
+  stale             INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0,1)),
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (target_id, asset_id)
+) WITHOUT ROWID;
+CREATE INDEX patches_blob ON patches(content_hash);
+CREATE INDEX patches_asset ON patches(asset_id);   -- 资源被清除时删除它的修补
+CREATE INDEX patches_run ON patches(run_id) WHERE run_id IS NOT NULL;
+
+CREATE TABLE exports (
+  export_id    TEXT PRIMARY KEY,             -- ULID
+  run_id       TEXT NOT NULL REFERENCES compile_runs(run_id),
+  target_id    TEXT NOT NULL,
+  dataset_id   TEXT NOT NULL,
+  job_id       TEXT,
+  exporter     TEXT NOT NULL CHECK (exporter IN ('builtin:folder','builtin:jsonl')),
+  params_json  TEXT NOT NULL,                -- 补全默认值的导出设置（契约 ExportSpec）
+  path         TEXT NOT NULL,                -- 服务器上的绝对路径（zip 下载不产生导出记录）
+  status       TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),
+  exported     INTEGER NOT NULL DEFAULT 0,
+  skipped      INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL,
+  finished_at  TEXT
+);
+CREATE INDEX exports_created ON exports(created_at DESC, export_id DESC);
+CREATE INDEX exports_dataset ON exports(dataset_id, created_at DESC, export_id DESC);
+CREATE INDEX exports_run ON exports(run_id);
+CREATE INDEX exports_target ON exports(target_id);   -- 删除目标时删除它的导出记录
+CREATE INDEX exports_active ON exports(status) WHERE status IN ('queued', 'running');   -- 并发导出的检查
+CREATE INDEX exports_job ON exports(job_id) WHERE job_id IS NOT NULL;
 
 -- ---------- 设置（M2a） ----------
 CREATE TABLE settings (
@@ -669,6 +875,156 @@ fn check_baselines(conn: &Connection) -> Result<(), OpenError> {
     check_issues(conn)?;
     check_equivalence_groups(conn)?;
     check_batches(conn)?;
+    check_snapshots(conn)?;
+    check_runs(conn)?;
+    check_patched_outputs(conn)?;
+    Ok(())
+}
+
+/// 每个快照的 member_count 与条目数一致、purged_count 与已清除的条目数一致（M3 计划 §3.4.12）。
+///
+/// 条目的 seq 从 0 起（CHECK）且在快照内唯一（主键），所以每个快照的条目数 ≤ MAX(seq) + 1；每个快照的
+/// MAX(seq) + 1 都等于 member_count、且全部条目数等于 member_count 之和时，每个快照的条目数都等于 member_count。
+/// 所以只需一次计数（SQLite 选最小的索引）与每个快照一次主键查找；已清除的条目沿部分索引计数。条目引用快照的外键
+/// 保证没有孤立的条目。
+fn check_snapshots(conn: &Connection) -> Result<(), OpenError> {
+    let mut st = conn.prepare("SELECT snapshot_id, member_count, purged_count FROM snapshots")?;
+    let snapshots: Vec<(i64, i64, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut max_seq =
+        conn.prepare("SELECT MAX(seq) FROM snapshot_entries WHERE snapshot_id = ?1")?;
+    let mut purged = conn
+        .prepare("SELECT COUNT(*) FROM snapshot_entries WHERE snapshot_id = ?1 AND purged = 1")?;
+    let mut members_total = 0;
+    for (id, members, purged_count) in snapshots {
+        let max: Option<i64> = max_seq.query_row([id], |r| r.get(0))?;
+        let entries = max.map_or(0, |m| m + 1);
+        if entries != members {
+            return Err(OpenError::Inconsistent(format!(
+                "snapshot {id}: member_count {members} / entries up to seq {}",
+                entries - 1
+            )));
+        }
+        let actual: i64 = purged.query_row([id], |r| r.get(0))?;
+        if actual != purged_count {
+            return Err(OpenError::Inconsistent(format!(
+                "snapshot {id}: purged_count {purged_count} / {actual} purged entries"
+            )));
+        }
+        members_total += members;
+    }
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM snapshot_entries", [], |r| r.get(0))?;
+    if total != members_total {
+        return Err(OpenError::Inconsistent(format!(
+            "snapshot entries: {total} rows, but the member_count of all snapshots is {members_total}"
+        )));
+    }
+    Ok(())
+}
+
+/// 每个运行的统计（`stats_json`，在每一步的同一事务内增量维护）与产物的分组计数一致：ok、patched、各跳过原因、
+/// 缓存命中、过期修补、警告（只计 ok 与 patched），以及「已处理 = 产物数 + 失败数」。
+///
+/// 沿索引 `outputs_tally`（按分组的列排序）流式分组：不必为 20 万行建临时 B 树，也不必把每行读到这里（两者都比它慢
+/// 一个数量级以上）。
+fn check_runs(conn: &Connection) -> Result<(), OpenError> {
+    use descrit_domain::compile::SkipReason;
+    use descrit_domain::{OutputStatus, OutputTally, PatchState, RunStats};
+    let mut actual: HashMap<i64, (RunStats, u64)> = HashMap::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT run, status, skip_reason, patch, cache_hit, warnings, COUNT(*)
+               FROM outputs INDEXED BY outputs_tally
+              GROUP BY run, status, skip_reason, patch, cache_hit, warnings",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let bad = |what: &str| OpenError::Inconsistent(format!("outputs: invalid {what}"));
+            let tally = OutputTally {
+                status: OutputStatus::parse(&r.get::<_, String>(1)?)
+                    .ok_or_else(|| bad("status"))?,
+                skip_reason: r
+                    .get::<_, Option<String>>(2)?
+                    .map(|s| SkipReason::parse(&s).ok_or_else(|| bad("skip_reason")))
+                    .transpose()?,
+                patch: PatchState::parse(&r.get::<_, String>(3)?).ok_or_else(|| bad("patch"))?,
+                cache_hit: r.get(4)?,
+                warnings: r.get(5)?,
+            };
+            let n: i64 = r.get(6)?;
+            let entry = actual.entry(r.get(0)?).or_default();
+            entry.0.tally_n(&tally, n as u64);
+            entry.1 += n as u64;
+        }
+    }
+    let mut st = conn.prepare("SELECT rid, run_id, stats_json FROM compile_runs")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let rid: i64 = r.get(0)?;
+        let run: String = r.get(1)?;
+        let stored: RunStats = serde_json::from_str(&r.get::<_, String>(2)?).map_err(|e| {
+            OpenError::Inconsistent(format!("compile run {run}: invalid stats_json ({e})"))
+        })?;
+        let (counted, outputs) = actual.remove(&rid).unwrap_or_default();
+        let expected = RunStats {
+            members: stored.members,
+            processed: outputs + stored.failed,
+            failed: stored.failed,
+            ..counted
+        };
+        if stored != expected {
+            return Err(OpenError::Inconsistent(format!(
+                "compile run {run}: stats {stored:?} do not match its outputs {expected:?}"
+            )));
+        }
+    }
+    if let Some(rid) = actual.keys().next() {
+        return Err(OpenError::Inconsistent(format!(
+            "outputs of missing compile run {rid}"
+        )));
+    }
+    Ok(())
+}
+
+/// 修补与产物（M3 计划 §3.4.12）：
+/// - 每个 patch = applied 的产物有修补文本：patch = applied 与 patch_hash 非空、status = patched 互相等价由 CHECK
+///   保证，这里沿部分索引 `outputs_patch_blob` 只读修补过的产物，核对 blob 存在。丢弃修补不改动已经应用了它的产物
+///   （历史），所以核对的是修补的文本，不要求修补记录仍存在；
+/// - 每个 patch = stale 的产物有对应的修补（丢弃修补时这些产物改为 none）：按运行沿索引 `outputs_patch` 只读过期的
+///   产物，再按主键点查快照条目与修补。
+fn check_patched_outputs(conn: &Connection) -> Result<(), OpenError> {
+    let bad: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT o.run, o.seq FROM outputs o INDEXED BY outputs_patch_blob
+              WHERE o.patch_hash IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.hash = o.patch_hash)
+              LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run, seq)) = bad {
+        return Err(OpenError::Inconsistent(format!(
+            "output {seq} of compile run {run} is patched but its patch text is missing"
+        )));
+    }
+    let orphan: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT r.rid, o.seq FROM compile_runs r
+               CROSS JOIN outputs o INDEXED BY outputs_patch ON o.run = r.rid AND o.patch = 'stale'
+               CROSS JOIN snapshot_entries e ON e.snapshot_id = r.snapshot_id AND e.seq = o.seq
+              WHERE NOT EXISTS (SELECT 1 FROM patches p WHERE p.target_id = r.target_id AND p.asset_id = e.asset_id)
+              LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run, seq)) = orphan {
+        return Err(OpenError::Inconsistent(format!(
+            "output {seq} of compile run {run} has a stale patch but the patch does not exist"
+        )));
+    }
     Ok(())
 }
 
@@ -1466,8 +1822,8 @@ mod tests {
         );
     }
 
-    /// 在已有的数据库上测量启动检查（B11：`dev-seed --count 100000 --baselines --review` 写入的库，含 10 万资源、
-    /// 约 11 万个问题、1 万个等价组、1 万成员的 open 批次）。忽略的测试，用 release 运行：
+    /// 在已有的数据库上测量启动检查（M3 计划 §3.4.12：`dev-seed --count 100000 --baselines --review --datasets`
+    /// 写入、再有两次 10 万成员构建的库，例如 `perf_m3` 用 `DESCRIT_PERF_M3_KEEP` 保留的数据；要求 < 150 ms）。忽略的测试，用 release 运行：
     /// `DESCRIT_STARTUP_CHECK_DB=<data_dir>/descrit.sqlite cargo test --release -p descrit-store
     /// startup_checks_on_existing_db -- --ignored --nocapture`。只读（检查只读这些表）；没有设置时跳过。
     #[test]
@@ -1484,11 +1840,13 @@ mod tests {
         .unwrap();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         println!(
-            "{} assets, {} issues, {} equivalence groups, {} batch members",
+            "{} assets, {} issues, {} equivalence groups, {} batch members, {} snapshot entries, {} outputs",
             count("SELECT COUNT(*) FROM assets"),
             count("SELECT COUNT(*) FROM issues"),
             count("SELECT COUNT(*) FROM equivalence_groups"),
-            count("SELECT COUNT(*) FROM review_batch_members")
+            count("SELECT COUNT(*) FROM review_batch_members"),
+            count("SELECT COUNT(*) FROM snapshot_entries"),
+            count("SELECT COUNT(*) FROM outputs")
         );
         let mut times = Vec::new();
         for _ in 0..20 {
@@ -1501,8 +1859,30 @@ mod tests {
             "startup checks: min {:?}, median {:?}, p95 {:?}, max {:?}",
             times[0], times[10], times[18], times[19]
         );
+        // 各项的中位数（找出慢的一项）
+        type Check = fn(&Connection) -> Result<(), OpenError>;
+        let parts: [(&str, Check); 7] = [
+            ("asset rows", check_asset_rows),
+            ("issues", check_issues),
+            ("equivalence groups", check_equivalence_groups),
+            ("batches", check_batches),
+            ("snapshots", check_snapshots),
+            ("runs", check_runs),
+            ("patched outputs", check_patched_outputs),
+        ];
+        for (name, check) in parts {
+            let mut t: Vec<_> = (0..11)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    check(&conn).unwrap();
+                    start.elapsed()
+                })
+                .collect();
+            t.sort();
+            println!("  {name}: median {:?}", t[5]);
+        }
         assert!(
-            times[10] < std::time::Duration::from_millis(100),
+            times[10] < std::time::Duration::from_millis(150),
             "{times:?}"
         );
     }
@@ -1516,5 +1896,193 @@ mod tests {
             .execute_batch("CREATE TABLE t (x)")
             .unwrap();
         assert!(matches!(open_writer(&path), Err(OpenError::Unversioned)));
+    }
+
+    /// 一个构建：两个资源的快照、一个运行（一个修补过的产物、一个跳过的产物）与相符的统计。
+    const ONE_BUILD: &str = r#"
+        INSERT INTO assets (asset_id, kind, mime, byte_size, width, height, origin, imported_at)
+          VALUES ('A', 'image', 'image/png', 1, 1, 1, 'imported', 't'),
+                 ('B', 'image', 'image/png', 1, 1, 1, 'imported', 't');
+        INSERT INTO blobs VALUES ('h', '{}'), ('p', 'patched text');
+        INSERT INTO baselines (rid, asset_id, revision, review_state, content_hash)
+          SELECT rid, asset_id, 1, 'verified', 'h' FROM assets;
+        INSERT INTO profiles VALUES ('P', 'p', 1, 't', 't');
+        INSERT INTO profile_versions VALUES ('P', 1, '{}', 'c', 't');
+        INSERT INTO datasets (dataset_id, name, status, created_at, updated_at) VALUES ('D', 'd', 'active', 't', 't');
+        INSERT INTO dataset_members SELECT 1, rid FROM assets;
+        INSERT INTO dataset_targets (target_id, dataset_id, name, profile_id, bindings_json, exporter,
+                                     export_params_json, created_at, updated_at)
+          VALUES ('T', 'D', 't', 'P', '{}', 'builtin:folder', '{}', 't', 't');
+        INSERT INTO snapshots (snapshot_id, dataset_id, member_count, created_at) VALUES (1, 'D', 2, 't');
+        INSERT INTO snapshot_entries (snapshot_id, seq, asset_id, revision, content_hash, review_state)
+          VALUES (1, 0, 'A', 1, 'h', 'verified'), (1, 1, 'B', 1, 'h', 'verified');
+        INSERT INTO builds VALUES ('B1', 'D', 1, NULL, NULL, 1, 't');
+        INSERT INTO compile_runs (rid, run_id, build_id, target_id, snapshot_id, profile_id, profile_version,
+                                  bindings_json, compiler_version, force, status, stats_json, created_at)
+          VALUES (1, 'R', 'B1', 'T', 1, 'P', 1, '{}', '1', 0, 'done',
+                  '{"members":2,"processed":2,"ok":0,"patched":1,"skipped":{"review_state":0,"rating":1,"missing_tags":0,"missing_nl":0,"missing_items":0,"empty_output":0},"failed":0,"cache_hits":1,"patch_stale":0,"warnings":{"unannotated":0,"unreviewed":1,"empty_content":0}}',
+                  't');
+        INSERT INTO output_cache VALUES ('f1', 'ok', NULL, 'x', 2, '{}', 't'), ('f2', 'skipped', 'rating', NULL, 0, '{}', 't');
+        INSERT INTO outputs (run, seq, input_fingerprint, status, skip_reason, warnings, patch, patch_hash, cache_hit)
+          VALUES (1, 0, 'f1', 'patched', NULL, 2, 'applied', 'p', 1), (1, 1, 'f2', 'skipped', 'rating', 0, 'none', NULL, 0);
+        INSERT INTO patches VALUES ('T', 'A', 'R', 1, 'f1', 'p', NULL, 0, 't');"#;
+
+    /// M3 §3.4.12：快照的 member_count / purged_count 与条目不一致时拒绝启动。
+    #[test]
+    fn rejects_snapshot_counts_that_do_not_match() {
+        refuses_after(
+            ONE_BUILD,
+            "UPDATE snapshots SET member_count = 3",
+            "member_count",
+        );
+        refuses_after(
+            ONE_BUILD,
+            "UPDATE snapshots SET purged_count = 1",
+            "purged_count",
+        );
+        refuses_after(
+            ONE_BUILD,
+            "DELETE FROM snapshot_entries WHERE seq = 1",
+            "member_count",
+        );
+    }
+
+    /// M3 §3.4.12：运行的统计与产物的分组计数不一致时拒绝启动（每个计数各破坏一次）。
+    #[test]
+    fn rejects_run_stats_that_do_not_match_outputs() {
+        for (from, to) in [
+            (r#""patched":1"#, r#""patched":0"#),
+            (r#""ok":0"#, r#""ok":1"#),
+            (r#""rating":1"#, r#""rating":0"#),
+            (r#""cache_hits":1"#, r#""cache_hits":0"#),
+            (r#""patch_stale":0"#, r#""patch_stale":1"#),
+            (r#""unreviewed":1"#, r#""unreviewed":0"#),
+            (r#""processed":2"#, r#""processed":3"#),
+        ] {
+            refuses_after(
+                ONE_BUILD,
+                &format!(
+                    "UPDATE compile_runs SET stats_json = replace(stats_json, '{from}', '{to}')"
+                ),
+                "do not match its outputs",
+            );
+        }
+        refuses_after(
+            ONE_BUILD,
+            "UPDATE outputs SET cache_hit = 0 WHERE seq = 0",
+            "do not match its outputs",
+        );
+    }
+
+    /// M3 §3.4.12：修补过的产物的修补文本不存在时拒绝启动（丢弃修补本身不改动已经应用了它的产物）。
+    #[test]
+    fn rejects_patched_outputs_without_patch_text() {
+        refuses_after(
+            ONE_BUILD,
+            "PRAGMA foreign_keys = OFF; DELETE FROM patches; DELETE FROM blobs WHERE hash = 'p'",
+            "patch text is missing",
+        );
+        // 修补记录被丢弃：产物保持历史，仍然一致
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let conn = open_writer(&path).unwrap();
+            conn.execute_batch(ONE_BUILD).unwrap();
+            conn.execute_batch("DELETE FROM patches").unwrap();
+        }
+        drop(open_writer(&path).unwrap());
+    }
+
+    /// M3 §3.4.12：patch = stale 的产物没有对应的修补时拒绝启动（丢弃修补时这些产物改为 none）。
+    #[test]
+    fn rejects_stale_outputs_without_patch() {
+        let stale = format!(
+            "{ONE_BUILD};
+             UPDATE compile_runs SET stats_json = replace(replace(replace(stats_json,
+               '\"ok\":0', '\"ok\":1'), '\"patched\":1', '\"patched\":0'), '\"patch_stale\":0', '\"patch_stale\":1');
+             UPDATE outputs SET status = 'ok', patch = 'stale', patch_hash = NULL WHERE seq = 0;
+             UPDATE patches SET stale = 1, base_fingerprint = 'old';"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let conn = open_writer(&path).unwrap();
+            conn.execute_batch(&stale).unwrap();
+        }
+        drop(open_writer(&path).unwrap());
+        refuses_after(&stale, "DELETE FROM patches", "the patch does not exist");
+    }
+
+    /// 清除资源：快照条目标为 purged、purged_count 随之增加，成员行由存储层删除；启动检查通过；同一个 asset_id 再插入
+    /// 也不接到旧条目上；修订 0 的冻结文档仍被引用（CHECK 与外键）。
+    #[test]
+    fn purged_assets_mark_their_snapshot_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        {
+            let conn = open_writer(&path).unwrap();
+            conn.execute_batch(ONE_BUILD).unwrap();
+            conn.execute_batch(
+                "DELETE FROM dataset_members WHERE rid = (SELECT rid FROM assets WHERE asset_id = 'B');
+                 DELETE FROM baselines WHERE asset_id = 'B';
+                 DELETE FROM assets WHERE asset_id = 'B';
+                 INSERT INTO assets (asset_id, kind, mime, byte_size, width, height, origin, imported_at)
+                   VALUES ('B', 'image', 'image/png', 1, 1, 1, 'imported', 't');
+                 INSERT INTO baselines (rid, asset_id, revision, review_state, content_hash)
+                   SELECT rid, asset_id, 0, 'empty', 'h' FROM assets WHERE asset_id = 'B';",
+            )
+            .unwrap();
+            let (purged, count): (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT purged FROM snapshot_entries WHERE asset_id = 'B'),
+                            (SELECT purged_count FROM snapshots)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((purged, count), (1, 1));
+            // 资源行被删除之前必须先删除成员行（外键）
+            conn.execute_batch("SAVEPOINT s").unwrap();
+            assert!(
+                conn.execute_batch(
+                    "DELETE FROM baselines WHERE asset_id = 'A'; DELETE FROM assets WHERE asset_id = 'A'"
+                )
+                .is_err()
+            );
+            conn.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
+        }
+        drop(open_writer(&path).unwrap());
+    }
+
+    /// schema 5 的约束：产物的状态与修补的组合、缓存的跳过原因、一个构建中每个目标一次运行、资源状态不再有 purged。
+    #[test]
+    fn schema_5_constraints() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_writer(&dir.path().join(DB_FILE)).unwrap();
+        conn.execute_batch(ONE_BUILD).unwrap();
+        let fails = |sql: &str| assert!(conn.execute_batch(sql).is_err(), "should fail: {sql}");
+        fails("UPDATE outputs SET patch = 'none' WHERE seq = 0");
+        fails("UPDATE outputs SET patch_hash = NULL WHERE seq = 0");
+        fails("UPDATE outputs SET patch = 'stale' WHERE seq = 1");
+        fails("UPDATE outputs SET skip_reason = NULL WHERE seq = 1");
+        fails("INSERT INTO output_cache VALUES ('f3', 'skipped', NULL, NULL, 0, '{}', 't')");
+        fails("INSERT INTO output_cache VALUES ('f3', 'ok', NULL, NULL, 0, '{}', 't')");
+        fails(
+            "INSERT INTO compile_runs (run_id, build_id, target_id, snapshot_id, profile_id, profile_version,
+               bindings_json, compiler_version, force, status, stats_json, created_at)
+             VALUES ('R2', 'B1', 'T', 1, 'P', 1, '{}', '1', 0, 'queued', '{}', 't')",
+        );
+        fails("INSERT INTO builds VALUES ('B2', 'D', 1, NULL, NULL, 1, 't')");
+        fails("UPDATE assets SET status = 'purged' WHERE asset_id = 'A'");
+        fails("UPDATE datasets SET status = 'deleted'");
+        fails("INSERT INTO jobs (job_id, kind, params_json, resource_class, status, progress_json, created_at)
+               VALUES ('x', 'measure', '{}', 'cpu', 'queued', '{}', 't')");
+        for kind in ["compile", "export"] {
+            conn.execute_batch(&format!(
+                "INSERT INTO jobs (job_id, kind, params_json, resource_class, status, progress_json, created_at)
+                 VALUES ('{kind}', '{kind}', '{{}}', 'cpu', 'queued', '{{}}', 't')"
+            ))
+            .unwrap();
+        }
     }
 }

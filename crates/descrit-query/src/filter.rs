@@ -310,6 +310,11 @@ fn count_plan(f: &AssetFilter, status: AssetStatus, sets: &TermSets) -> CountPla
         has_pending_proposals: f.has_pending_proposals,
         has_issues: f.has_issues,
         review_batch: f.review_batch.clone(),
+        dataset_id: f.dataset_id,
+        has_tags: f.has_tags,
+        has_nl: f.has_nl,
+        has_items: f.has_items,
+        has_rating: f.has_rating,
         ..AssetFilter::default()
     };
     if covered != *f {
@@ -340,6 +345,10 @@ fn count_plan(f: &AssetFilter, status: AssetStatus, sets: &TermSets) -> CountPla
         && !has_excluded
         && f.ratings.as_ref().is_none_or(Vec::is_empty)
         && f.review_batch.is_none()
+        && f.dataset_id.is_none()
+        && [f.has_tags, f.has_nl, f.has_items, f.has_rating]
+            .iter()
+            .all(Option::is_none)
     {
         return CountPlan::Rows; // 统计表
     }
@@ -356,6 +365,7 @@ fn count_plan(f: &AssetFilter, status: AssetStatus, sets: &TermSets) -> CountPla
         excluded: sets.excluded.clone(),
         conditions: conds,
         batch,
+        dataset: f.dataset_id.map(|d| Value::from(d.to_string())),
     })
 }
 
@@ -401,7 +411,24 @@ fn baseline_conditions(f: &AssetFilter) -> Option<(String, Vec<Value>)> {
             .into(),
         );
     }
+    clauses.extend(content_conditions(f));
     (!clauses.is_empty()).then(|| (clauses.join(" AND "), params))
+}
+
+/// `has_tags`、`has_nl`、`has_items`、`has_rating`：基准的内容摘要（漏斗的跳转用）。
+fn content_conditions(f: &AssetFilter) -> Vec<String> {
+    let mut out = Vec::new();
+    for (flag, yes, no) in [
+        (f.has_tags, "b.tag_count > 0", "b.tag_count = 0"),
+        (f.has_nl, "b.nl IS NOT NULL", "b.nl IS NULL"),
+        (f.has_items, "b.item_count > 0", "b.item_count = 0"),
+        (f.has_rating, "b.rating IS NOT NULL", "b.rating IS NULL"),
+    ] {
+        if let Some(v) = flag {
+            out.push(if v { yes } else { no }.to_string());
+        }
+    }
+    out
 }
 
 /// 按资源列表归并计数：每个 tags_include、基准上的条件各读出一个按 rid 排序的资源列表（顺序的索引或表扫描），
@@ -416,6 +443,8 @@ struct RidCount {
     conditions: Option<(String, Vec<Value>)>,
     /// 批次成员的条件（`batch_members_clause`）：成员按 asset_id 连接资源取 rid，再排序
     batch: Option<(String, Vec<Value>)>,
+    /// 数据集的成员（dataset_id）：成员表按 (dsid, rid) 有序
+    dataset: Option<Value>,
 }
 
 /// 读出一列 rid（语句的第一列）。
@@ -492,7 +521,7 @@ impl RidCount {
         Ok(if self.status == AssetStatus::Active {
             let other = rid_list(
                 conn,
-                "SELECT rid FROM assets WHERE status IN ('trashed', 'purged') ORDER BY rid",
+                "SELECT rid FROM assets WHERE status = 'trashed' ORDER BY rid",
                 &[],
             )?;
             minus(&acc, &other)
@@ -530,6 +559,14 @@ impl RidCount {
                       WHERE {clause} ORDER BY a.rid"
                 ),
                 params,
+            )?);
+        }
+        if let Some(dataset) = &self.dataset {
+            lists.push(rid_list(
+                conn,
+                "SELECT m.rid FROM dataset_members m
+                  WHERE m.dsid = (SELECT dsid FROM datasets WHERE dataset_id = ?) ORDER BY m.rid",
+                std::slice::from_ref(dataset),
             )?);
         }
         let status = Value::from(self.status.as_str().to_string());
@@ -626,7 +663,7 @@ fn count_with_terms(
         let all = count("", vec![])?;
         // 列出其它状态而不写 `<> 'active'`：后者不能走以 status 开头的索引
         let other = count(
-            " AND bt.rid IN (SELECT rid FROM assets WHERE status IN ('trashed', 'purged'))",
+            " AND bt.rid IN (SELECT rid FROM assets WHERE status = 'trashed')",
             vec![],
         )?;
         // 两条语句各自是一个读快照，并发写入时可能相差几个资源
@@ -893,6 +930,17 @@ fn push_conditions(
             ),
             None => w.push("0", []),
         }
+    }
+    if let Some(dataset) = f.dataset_id {
+        // 数据集的成员（数据集不存在时子查询为 NULL，不命中任何资源）
+        w.push(
+            "a.rid IN (SELECT m.rid FROM dataset_members m
+                        WHERE m.dsid = (SELECT dsid FROM datasets WHERE dataset_id = ?))",
+            [Value::from(dataset.to_string())],
+        );
+    }
+    for clause in content_conditions(f) {
+        w.push_baseline(clause, []);
     }
     if let Some(after) = f.imported_after {
         w.push("a.imported_at >= ?", [Value::from(after.to_rfc3339())]);

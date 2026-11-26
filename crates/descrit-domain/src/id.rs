@@ -148,6 +148,30 @@ ulid_id!(
     /// 抽检批次 ID
     BatchId
 );
+ulid_id!(
+    /// 编译配置（profile）ID
+    ProfileId
+);
+ulid_id!(
+    /// 数据集 ID
+    DatasetId
+);
+ulid_id!(
+    /// 数据集目标 ID
+    TargetId
+);
+ulid_id!(
+    /// 构建 ID
+    BuildId
+);
+ulid_id!(
+    /// 编译运行 ID
+    RunId
+);
+ulid_id!(
+    /// 导出记录 ID
+    ExportId
+);
 
 #[cfg(test)]
 mod tests {

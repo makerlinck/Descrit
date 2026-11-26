@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use descrit_domain::{
-    AnnotateCounts, AssetId, ItemStatus, JobError, JobId, JobKind, JobResult, JobStatus,
-    ResourceClass, ReviewCounts, Timestamp, UnifyCounts, retryable_item_error_sql,
+    AnnotateCounts, AssetId, CompileCounts, ExportCounts, ItemStatus, JobError, JobId, JobKind,
+    JobResult, JobStatus, ResourceClass, ReviewCounts, Timestamp, UnifyCounts,
+    retryable_item_error_sql,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
@@ -34,6 +35,8 @@ struct StoredProgress {
     annotate: AnnotateCounts,
     review: ReviewCounts,
     unify: UnifyCounts,
+    compile: CompileCounts,
+    export: ExportCounts,
 }
 
 const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progress_json, error, held, \
@@ -82,6 +85,19 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             rewritten: p.unify.rewritten,
             skipped: p.unify.skipped,
         },
+        JobKind::Compile => JobResult::Compile {
+            ok: p.compile.ok,
+            patched: p.compile.patched,
+            skipped: p.compile.skipped,
+            cache_hits: p.compile.cache_hits,
+            patch_stale: p.compile.patch_stale,
+            failed: p.failed,
+        },
+        JobKind::Export => JobResult::Export {
+            exported: p.export.exported,
+            skipped: p.export.skipped,
+            failed: p.failed,
+        },
     });
     Ok(JobRow {
         view: JobView {
@@ -126,10 +142,12 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
     let mut first_error = conn.prepare_cached(
-        "SELECT error FROM job_items WHERE job_id = ?1 AND status = 'failed' ORDER BY seq LIMIT 1",
+        "SELECT error FROM job_items WHERE job_id = ?1 AND status = 'failed' AND status <> 'done'
+          ORDER BY seq LIMIT 1",
     )?;
     let mut has_retryable = conn.prepare_cached(&format!(
-        "SELECT EXISTS (SELECT 1 FROM job_items WHERE job_id = ?1 AND status = 'failed' AND {})",
+        "SELECT EXISTS (SELECT 1 FROM job_items WHERE job_id = ?1 AND status = 'failed' AND status <> 'done'
+           AND {})",
         retryable_item_error_sql("(SELECT kind FROM jobs WHERE job_id = ?1)", "error")
     ))?;
     rows.into_iter()
@@ -150,9 +168,11 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
                     .transpose()
                     .map_err(data_err)?;
             }
-            // 与 App::retry_job 一致：整体失败的任务，或含有可重试失败项的已结束任务
+            // 与 App::retry_job 一致：整体失败的任务、被取消的 compile / export 任务（继续处理剩余的项），或含有
+            // 可重试失败项的已结束任务
             view.retryable = match view.status {
                 JobStatus::Failed => true,
+                JobStatus::Cancelled if view.kind.resumable_after_cancel() => true,
                 JobStatus::Done | JobStatus::Cancelled if view.progress.failed > 0 => {
                     has_retryable.query_row([&id], |r| r.get(0))?
                 }
@@ -289,13 +309,26 @@ impl Queries {
             let Some(kind) = kind else {
                 return Ok(None);
             };
-            // 标注任务的任务项就是资源（item_key 为 asset_id），失败的项同样给出被标注的资源
-            let annotate = JobKind::parse(&kind) == Some(JobKind::Annotate);
+            // 标注与导出任务的任务项就是资源（item_key 为 asset_id），编译任务的是快照条目（item_key 为快照内的
+            // 位置）：没有完成的项同样给出对应的资源
+            let kind = JobKind::parse(&kind);
+            let keyed_by_asset = matches!(kind, Some(JobKind::Annotate | JobKind::Export));
+            let snapshot: Option<i64> = if kind == Some(JobKind::Compile) {
+                conn.prepare_cached("SELECT snapshot_id FROM compile_runs WHERE job_id = ?1")?
+                    .query_row([id.to_string()], |r| r.get(0))
+                    .optional()?
+            } else {
+                None
+            };
             let mut params = vec![Value::from(id.to_string())];
             let mut sql = format!(
                 "SELECT seq, item_key, label, status, error, asset_id FROM job_items WHERE job_id = ? AND {}",
                 status_in("status", statuses, |s| s.as_str(), &mut params)
             );
+            if !statuses.is_empty() && !statuses.contains(&ItemStatus::Done) {
+                // 使 SQLite 能用只含未完成项的部分索引 job_items_status
+                sql.push_str(" AND status <> 'done'");
+            }
             if let Some(seq) = after {
                 sql.push_str(" AND seq > ?");
                 params.push(Value::Integer(seq));
@@ -318,8 +351,18 @@ impl Queries {
                         error: error.map(|e| serde_json::from_str(&e)).transpose().map_err(data_err)?,
                         asset_id: match asset {
                             Some(a) => Some(AssetId::parse(&a).map_err(data_err)?),
-                            None if annotate => AssetId::parse(&r.get::<_, String>(1)?).ok(),
-                            None => None,
+                            None if keyed_by_asset => AssetId::parse(&r.get::<_, String>(1)?).ok(),
+                            None => match (snapshot, r.get::<_, String>(1)?.parse::<i64>()) {
+                                (Some(snapshot), Ok(seq)) => conn
+                                    .prepare_cached(
+                                        "SELECT asset_id FROM snapshot_entries WHERE snapshot_id = ?1 AND seq = ?2",
+                                    )?
+                                    .query_row(rusqlite::params![snapshot, seq], |r| r.get::<_, String>(0))
+                                    .optional()?
+                                    .map(|a| AssetId::parse(&a).map_err(data_err))
+                                    .transpose()?,
+                                _ => None,
+                            },
                         },
                     },
                 ));

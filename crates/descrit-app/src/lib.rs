@@ -5,8 +5,12 @@ mod assets;
 mod baseline;
 mod batches;
 mod collections;
+mod compile;
+mod dataset_ports;
+mod datasets;
 mod entities;
 mod equivalence;
+mod exports;
 mod imports;
 mod issues;
 mod jobs;
@@ -22,27 +26,35 @@ mod m2b_terms_tests;
 mod m2b_tests;
 #[cfg(test)]
 mod m2b_unify_tests;
+#[cfg(test)]
+mod m3_tests;
 mod media;
 pub mod ml;
 mod models;
 mod nl;
+mod patches;
 pub mod ports;
+mod profiles;
 mod proposals;
 mod references;
 mod seed;
+mod seed_datasets;
 mod seed_review;
 mod settings;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing_datasets;
 mod unify;
 mod vocabulary;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use descrit_domain::compile::{ConfigError, TargetProblem};
 use descrit_domain::{
-    AssetId, BatchId, DomainError, EntityId, ErrorCode, JobId, MAX_EVENT_ASSET_IDS, ModelProblem,
-    TermId, VocabularyId,
+    AssetId, BatchId, BuildId, DatasetId, DomainError, EntityId, ErrorCode, JobId,
+    MAX_EVENT_ASSET_IDS, ModelProblem, ProfileId, RunId, TargetId, TermId, VocabularyId,
 };
 
 pub use annotate::{AnnotateRequest, RunRequest};
@@ -52,9 +64,16 @@ pub use baseline::{
 };
 pub use batches::{BatchCreate, STEP_MEMBERS};
 pub use collections::CollectionChange;
+pub use compile::{
+    Preview, PreviewRequest, PreviewSample, PreviewSource, STEP_ENTRIES as COMPILE_STEP_ENTRIES,
+};
+pub use dataset_ports::*;
+pub use datasets::{BuildCreate, DatasetPatch, TargetCreate, TargetPatch};
 pub use entities::{EntityCreate, EntityPatch};
+pub use exports::{ZipParams, ZipPlan};
 pub use imports::{StagedUpload, UploadBatch};
 pub use issues::IssueSelection;
+pub use issues::PatchStaleSnapshot;
 pub use jobs::{Step, StepReport};
 pub use media::THUMB_SIZES;
 pub use ml::*;
@@ -62,6 +81,7 @@ pub use models::{Annotator, ModelTest, ModelTestTag};
 pub use nl::nl_language;
 pub use ports::*;
 pub use references::{CsvOptions, ReferenceImport, ReferencePatch};
+pub use seed_datasets::DatasetSeedReport;
 pub use seed_review::{ReviewPlan, ReviewSeedReport};
 pub use settings::{AUTOFILL_KEY, AutofillPatch, read_autofill};
 pub use unify::STEP_ASSETS as UNIFY_STEP_ASSETS;
@@ -89,7 +109,17 @@ pub enum Event {
     EntitiesChanged,
     /// 这些抽检批次的状态或计数变化（至多 100 个；更多时分成几条）
     ReviewBatchesChanged(Vec<BatchId>),
+    /// 这些数据集本身、成员（含成员进出回收站与被清除）、目标、构建、修补或导出记录变化（至多 100 个；空数组
+    /// 表示数量过多，客户端整体刷新）
+    DatasetsChanged(Vec<DatasetId>),
+    /// 一个数据集中这些构建的运行状态与统计、产物或修补变化（至多 100 个）
+    BuildsChanged(DatasetId, Vec<BuildId>),
+    /// 这些 profile 新建、改名、保存了新版本或被删除（至多 100 个）
+    ProfilesChanged(Vec<ProfileId>),
 }
+
+/// 带 ID 列表的事件每条至多 100 个（契约 `DatasetsChangedEvent` 等的 `maxItems`）。
+pub const MAX_EVENT_IDS: usize = 100;
 
 impl Event {
     /// 资源变更事件；超过上限时发送空数组。
@@ -110,6 +140,35 @@ impl Event {
     /// 抽检批次变化的事件，每条至多 100 个批次（契约 `ReviewBatchesChangedEvent.batch_ids` 的 `maxItems`）。
     pub fn review_batches_changed(ids: impl IntoIterator<Item = BatchId>) -> Vec<Self> {
         batches::batches_changed(&ids.into_iter().collect())
+    }
+
+    /// 数据集变化的事件（去重；没有时不推送；超过 100 个时为空数组，表示整体刷新）。
+    pub fn datasets_changed(ids: impl IntoIterator<Item = DatasetId>) -> Vec<Self> {
+        let ids: std::collections::BTreeSet<DatasetId> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() > MAX_EVENT_IDS {
+            return vec![Event::DatasetsChanged(Vec::new())];
+        }
+        vec![Event::DatasetsChanged(ids.into_iter().collect())]
+    }
+
+    /// 构建变化的事件（同一数据集，去重，每条至多 100 个）。
+    pub fn builds_changed(dataset: DatasetId, ids: impl IntoIterator<Item = BuildId>) -> Vec<Self> {
+        let ids: std::collections::BTreeSet<BuildId> = ids.into_iter().collect();
+        let ids: Vec<BuildId> = ids.into_iter().collect();
+        ids.chunks(MAX_EVENT_IDS)
+            .map(|c| Event::BuildsChanged(dataset, c.to_vec()))
+            .collect()
+    }
+
+    pub fn profiles_changed(ids: impl IntoIterator<Item = ProfileId>) -> Vec<Self> {
+        let ids: std::collections::BTreeSet<ProfileId> = ids.into_iter().collect();
+        let ids: Vec<ProfileId> = ids.into_iter().collect();
+        ids.chunks(MAX_EVENT_IDS)
+            .map(|c| Event::ProfilesChanged(c.to_vec()))
+            .collect()
     }
 
     pub fn proposals_changed(mut ids: Vec<AssetId>) -> Self {
@@ -163,6 +222,15 @@ pub enum AppError {
     },
     #[error("path not allowed: {0}")]
     PathNotAllowed(String),
+    /// 编译配置或绑定不合法（`details.pointer`）
+    #[error("invalid request: {0}")]
+    InvalidConfig(ConfigError),
+    /// 冲突，带供界面使用的 details（契约 `ErrorCode` 的 M3 用法）
+    #[error("conflict: {message}")]
+    ConflictWith {
+        message: String,
+        details: ConflictDetails,
+    },
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("io error: {0}")]
@@ -179,9 +247,11 @@ impl AppError {
                 ErrorCode::InvalidRequest
             }
             Self::TooLarge(_) => ErrorCode::PayloadTooLarge,
-            Self::Conflict(_) | Self::VocabularyConflict { .. } | Self::EntityConflict { .. } => {
-                ErrorCode::Conflict
-            }
+            Self::Conflict(_)
+            | Self::VocabularyConflict { .. }
+            | Self::EntityConflict { .. }
+            | Self::ConflictWith { .. } => ErrorCode::Conflict,
+            Self::InvalidConfig(_) => ErrorCode::InvalidRequest,
             Self::RevisionConflict { .. } => ErrorCode::RevisionConflict,
             Self::TermExists { .. } => ErrorCode::TermExists,
             Self::NearDuplicate { .. } => ErrorCode::NearDuplicate,
@@ -189,6 +259,26 @@ impl AppError {
             Self::PathNotAllowed(_) => ErrorCode::PathNotAllowed,
             Self::Store(_) | Self::Io(_) | Self::Internal(_) => ErrorCode::Internal,
         }
+    }
+}
+
+/// 409 `conflict` 的 details（契约 `ErrorCode`）：删除被引用的 profile 时为 target_id 或 run_id；预览、构建与补编译
+/// 因目标的问题被拒绝时为 problems（构建时另带 target_id）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictDetails {
+    Target(TargetId),
+    Run(RunId),
+    /// 与之冲突的、进行中的导出（同一目录或互为上下级，§8.1 第 25 条）
+    Export(descrit_domain::ExportId),
+    Problems {
+        target: Option<TargetId>,
+        problems: Vec<TargetProblem>,
+    },
+}
+
+impl From<ConfigError> for AppError {
+    fn from(e: ConfigError) -> Self {
+        Self::InvalidConfig(e)
     }
 }
 
@@ -224,6 +314,14 @@ pub struct ImportRoot {
     pub label: String,
 }
 
+/// 服务器上允许导出的根目录（`<data>/exports` 与配置的 `export_roots`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportRoot {
+    /// 解析符号链接后的绝对路径
+    pub path: PathBuf,
+    pub label: String,
+}
+
 /// 用例需要的全部端口。
 #[derive(Clone)]
 pub struct Ports {
@@ -238,27 +336,38 @@ pub struct Ports {
     pub ids: Arc<dyn IdGen>,
     pub events: Arc<dyn EventSink>,
     pub waker: Arc<dyn JobWaker>,
+    /// 导出的写入端（服务器目录与 zip 流）
+    pub exports: Arc<dyn ExportSinks>,
 }
 
 /// 用例集合。方法是同步的（内部有 SQLite 与文件 IO），异步调用方应放到阻塞线程中执行。
 pub struct App {
     ports: Ports,
     import_roots: Vec<ImportRoot>,
+    export_roots: Vec<ExportRoot>,
+    /// 编译任务本次执行用的运行上下文（词条事实等）：任务每次开始执行（首次与续跑）时读取一次
+    compile_runs: Mutex<std::collections::HashMap<JobId, Arc<compile::RunState>>>,
     /// 标注任务的流水线：推理当前项时解码与预处理下一项
     prefetch: Mutex<Option<annotate::Prefetch>>,
 }
 
 impl App {
-    pub fn new(ports: Ports, import_roots: Vec<ImportRoot>) -> Self {
+    pub fn new(ports: Ports, import_roots: Vec<ImportRoot>, export_roots: Vec<ExportRoot>) -> Self {
         Self {
             ports,
             import_roots,
+            export_roots,
+            compile_runs: Mutex::new(std::collections::HashMap::new()),
             prefetch: Mutex::new(None),
         }
     }
 
     pub fn import_roots(&self) -> &[ImportRoot] {
         &self.import_roots
+    }
+
+    pub fn export_roots(&self) -> &[ExportRoot] {
+        &self.export_roots
     }
 
     fn publish(&self, event: Event) {

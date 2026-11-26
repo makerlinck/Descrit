@@ -41,6 +41,8 @@ impl App {
         for id in &changed {
             batches.extend(tx.pending_memberships(id)?);
         }
+        // 数据集的 member_count / trashed_member_count 与漏斗随之变化
+        let datasets = tx.datasets_of(&changed)?;
         tx.commit()?;
         let count = changed.len() as u64;
         if count > 0 {
@@ -52,6 +54,7 @@ impl App {
         for e in Event::review_batches_changed(batches) {
             self.publish(e);
         }
+        self.publish_datasets(datasets);
         Ok(count)
     }
 }

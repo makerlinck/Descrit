@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use descrit_app::{App, Clock, Event, EventSink, IdGen, ImportRoot, Ports};
+use descrit_app::{App, Clock, Event, EventSink, ExportRoot, IdGen, ImportRoot, Ports};
 use descrit_domain::Timestamp;
 use descrit_jobs::{JobSignal, Scheduler};
 use descrit_query::Queries;
@@ -34,6 +34,11 @@ pub enum RuntimeError {
     },
     #[error("import root {path}: {source}")]
     ImportRoot {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("export root {path}: {source}")]
+    ExportRoot {
         path: PathBuf,
         source: std::io::Error,
     },
@@ -116,6 +121,8 @@ impl MlSettings {
 pub struct RuntimeOptions {
     pub data_dir: PathBuf,
     pub import_roots: Vec<PathBuf>,
+    /// 导出根目录（`<data>/exports` 总是可用，不必列出）
+    pub export_roots: Vec<PathBuf>,
     pub ml: MlSettings,
     /// 测试注入点：替换推理端口（例如 `descrit_app::testing::FakeModels`），不需要 ONNX Runtime
     pub models: Option<Arc<dyn Models>>,
@@ -130,6 +137,9 @@ pub struct FileConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub import_roots: Vec<PathBuf>,
+    /// 导出根目录（与 import_roots 相同的写法）；`<data>/exports` 总是可用
+    #[serde(default)]
+    pub export_roots: Vec<PathBuf>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     pub web_dir: Option<PathBuf>,
@@ -217,6 +227,7 @@ impl Runtime {
         Self::open_with(RuntimeOptions {
             data_dir: data_dir.to_path_buf(),
             import_roots: import_roots.to_vec(),
+            export_roots: Vec::new(),
             ml: MlSettings::default(),
             models: None,
         })
@@ -249,6 +260,29 @@ impl Runtime {
             })
             .collect::<Result<Vec<_>, RuntimeError>>()?;
 
+        // 导出根目录：<data>/exports 总是可用（不存在时创建），其余来自配置（必须已存在）
+        let default_exports = data_dir.join("exports");
+        std::fs::create_dir_all(&default_exports).map_err(|source| RuntimeError::ExportRoot {
+            path: default_exports.clone(),
+            source,
+        })?;
+        let mut export_roots = Vec::new();
+        for p in std::iter::once(&default_exports).chain(&options.export_roots) {
+            let path =
+                descrit_store::canonicalize(p).map_err(|source| RuntimeError::ExportRoot {
+                    path: p.clone(),
+                    source,
+                })?;
+            if export_roots.iter().any(|r: &ExportRoot| r.path == path) {
+                continue;
+            }
+            let label = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            export_roots.push(ExportRoot { path, label });
+        }
+
         let db_path = data_dir.join(DB_FILE);
         let store = SqliteStore::open(&db_path)?;
         let queries = Queries::open(&db_path, READ_CONNECTIONS)?;
@@ -279,9 +313,10 @@ impl Runtime {
             ids: Arc::new(UlidGen(Mutex::new(ulid::Generator::new()))),
             events: Arc::new(BroadcastEvents(events.clone())),
             waker: Arc::new(signal.clone()),
+            exports: Arc::new(descrit_export::FsExports),
         };
         Ok(Self {
-            app: Arc::new(App::new(ports, roots)),
+            app: Arc::new(App::new(ports, roots, export_roots)),
             queries: Arc::new(queries),
             events,
             signal,

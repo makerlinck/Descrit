@@ -11,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use descrit_app::Event;
-use descrit_domain::{AssetId, BatchId, JobId};
+use descrit_domain::{AssetId, BatchId, BuildId, DatasetId, JobId, ProfileId};
 use descrit_query::JobView;
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -53,6 +53,15 @@ enum WireEvent {
     EntitiesChanged,
     #[serde(rename = "review_batches.changed")]
     ReviewBatchesChanged { batch_ids: Vec<BatchId> },
+    #[serde(rename = "datasets.changed")]
+    DatasetsChanged { dataset_ids: Vec<DatasetId> },
+    #[serde(rename = "builds.changed")]
+    BuildsChanged {
+        dataset_id: DatasetId,
+        build_ids: Vec<BuildId>,
+    },
+    #[serde(rename = "profiles.changed")]
+    ProfilesChanged { profile_ids: Vec<ProfileId> },
 }
 
 pub async fn subscribe(
@@ -96,6 +105,12 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
         Event::IssuesChanged => WireEvent::IssuesChanged,
         Event::EntitiesChanged => WireEvent::EntitiesChanged,
         Event::ReviewBatchesChanged(batch_ids) => WireEvent::ReviewBatchesChanged { batch_ids },
+        Event::DatasetsChanged(dataset_ids) => WireEvent::DatasetsChanged { dataset_ids },
+        Event::BuildsChanged(dataset_id, build_ids) => WireEvent::BuildsChanged {
+            dataset_id,
+            build_ids,
+        },
+        Event::ProfilesChanged(profile_ids) => WireEvent::ProfilesChanged { profile_ids },
     }))
 }
 

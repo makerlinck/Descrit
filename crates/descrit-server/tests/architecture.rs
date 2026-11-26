@@ -1,7 +1,7 @@
 //! 架构约束：crate 之间的依赖方向（docs/05 §1）。
 //!
 //! 外层依赖内层，内层不知道外层：domain 不依赖任何 crate；app 只依赖 domain；
-//! 适配器（store、ml、jobs）实现 app 的端口；api 只看到 app 与 query；runtime 是组装根。
+//! 适配器（store、ml、jobs、export）实现 app 的端口；api 只看到 app 与 query；runtime 是组装根。
 //! 只检查正常依赖（含按平台的依赖），dev-dependencies 不受限制（测试可以组装具体实现）。
 //! 新增 crate 时必须在 `ALLOWED` 中登记它允许的依赖。
 
@@ -15,6 +15,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("descrit-store", &["descrit-app", "descrit-domain"]),
     ("descrit-ml", &["descrit-app", "descrit-domain"]),
     ("descrit-jobs", &["descrit-app", "descrit-domain"]),
+    ("descrit-export", &["descrit-app", "descrit-domain"]),
     (
         "descrit-api",
         &["descrit-app", "descrit-query", "descrit-domain"],
@@ -24,6 +25,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "descrit-app",
             "descrit-domain",
+            "descrit-export",
             "descrit-jobs",
             "descrit-ml",
             "descrit-query",

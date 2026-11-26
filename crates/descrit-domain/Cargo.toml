@@ -10,9 +10,9 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+# 编译配置（ProfileConfig）按 JSON 树逐字段校验，错误带 JSON Pointer（契约 details.pointer）
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true

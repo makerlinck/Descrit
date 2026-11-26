@@ -69,6 +69,15 @@ impl<S: Send + Sync> FromRequestParts<S> for PathParams2 {
     }
 }
 
+/// 区分「未提供」与「显式为 null」（`#[serde(default, deserialize_with = "present")]`）。
+pub fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(d).map(Some)
+}
+
 /// `term_id`：正整数，否则 404。
 pub fn term_id(raw: &str) -> ApiResult<TermId> {
     TermId::parse(raw).ok_or_else(|| ApiError::not_found(format!("term {raw}")))

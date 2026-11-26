@@ -5,18 +5,20 @@
 //! - 取消在两项之间生效（由 `App::run_job_step` 检查）；
 //! - 启动时把 running 的任务改回 queued，续跑未完成项；
 //! - 同一任务的进度事件至多每 250ms 推送一次；状态变化（开始、结束）立即推送；
-//! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals / review_batches.changed）按批合并，同一任务
-//!   至多每秒一条；
+//! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals / review_batches / builds / datasets.changed）
+//!   按批合并，同一任务至多每秒一条；
 //! - 定期取消空闲的上传会话、卸载空闲的模型会话。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use descrit_app::{App, AppError, Event, EventSink, JobWaker, Step, StepReport};
-use descrit_domain::{AssetId, BatchId, JobId, MAX_EVENT_ASSET_IDS, ResourceClass};
+use descrit_domain::{
+    AssetId, BatchId, BuildId, DatasetId, JobId, MAX_EVENT_ASSET_IDS, ResourceClass,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -302,6 +304,10 @@ struct Changes {
     delta_proposals: Vec<AssetId>,
     /// 状态或计数变化了的抽检批次（批次任务的进度、清空回收站时 still_sampled 的变化）
     delta_batches: BTreeSet<BatchId>,
+    /// 运行统计或产物变化了的构建（编译任务的进度），按数据集
+    delta_builds: BTreeMap<DatasetId, BTreeSet<BuildId>>,
+    /// 变化了的数据集（导出记录的计数）
+    delta_datasets: BTreeSet<DatasetId>,
     library: bool,
     terms: bool,
     issues: bool,
@@ -322,6 +328,10 @@ impl Changes {
             report.baseline.is_some() || report.proposals.is_some() || !report.revised.is_empty();
         self.annotated |= annotation;
         self.delta_batches.extend(report.batches);
+        for (dataset, build) in report.builds {
+            self.delta_builds.entry(dataset).or_default().insert(build);
+        }
+        self.delta_datasets.extend(report.datasets);
         if let Some(b) = report.baseline {
             self.delta_baselines.push(b);
         }
@@ -349,6 +359,8 @@ impl Changes {
             || !self.delta_baselines.is_empty()
             || !self.delta_proposals.is_empty()
             || !self.delta_batches.is_empty()
+            || !self.delta_builds.is_empty()
+            || !self.delta_datasets.is_empty()
             || self.terms
             || self.issues
     }
@@ -395,6 +407,14 @@ impl Changes {
             events.publish(Event::IssuesChanged);
         }
         for e in Event::review_batches_changed(std::mem::take(&mut self.delta_batches)) {
+            events.publish(e);
+        }
+        for (dataset, builds) in std::mem::take(&mut self.delta_builds) {
+            for e in Event::builds_changed(dataset, builds) {
+                events.publish(e);
+            }
+        }
+        for e in Event::datasets_changed(std::mem::take(&mut self.delta_datasets)) {
             events.publish(e);
         }
     }

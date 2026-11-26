@@ -17,6 +17,7 @@ descrit-jobs = { path = "crates/descrit-jobs" }
 descrit-api = { path = "crates/descrit-api" }
 descrit-runtime = { path = "crates/descrit-runtime" }
 descrit-ml = { path = "crates/descrit-ml" }
+descrit-export = { path = "crates/descrit-export" }
 
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
@@ -24,6 +25,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 csv = "1.4"
 dunce = "1"
 getrandom = "0.4"
+# zip 下载的流式响应体（axum 的 Body 实现所需的 Frame 类型）
+http-body = "1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 kamadak-exif = "0.6"
 # 动态加载 ONNX Runtime：构建期不下载、不链接原生库（不启用 download-binaries / copy-dylibs / TLS）
@@ -42,6 +45,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "3", default-features = false }
 whatlang = "0.18"
+# 导出的 zip 流（descrit-export）：只用 STORE 与 ZIP64，不启用压缩、加密与时间特性
+zip = { version = "9.8.2", default-features = false }
 
 # 仅测试
 futures-util = "0.3"

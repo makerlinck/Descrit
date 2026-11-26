@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnnotateRun, AssetId, BatchId, CollectionId, DomainError, EquivalenceGroupId, JobId, TermId,
-    Timestamp, UploadSessionId,
+    AnnotateRun, AssetId, BatchId, CollectionId, DomainError, EquivalenceGroupId, ExportId, JobId,
+    OutputStatus, RunId, TermId, Timestamp, UploadSessionId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -19,16 +19,22 @@ pub enum JobKind {
     ReviewRevoke,
     /// 「统一资源库中的词条记录」：把基准中组内其它资源库词条改写为代表词条
     TermUnify,
+    /// 编译一个运行（构建 × 目标）的全部快照条目
+    Compile,
+    /// 把一个运行的产物导出到服务器目录
+    Export,
 }
 
 impl JobKind {
-    pub const ALL: [JobKind; 6] = [
+    pub const ALL: [JobKind; 8] = [
         Self::Import,
         Self::TrashPurge,
         Self::Annotate,
         Self::ReviewPromote,
         Self::ReviewRevoke,
         Self::TermUnify,
+        Self::Compile,
+        Self::Export,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -39,11 +45,18 @@ impl JobKind {
             Self::ReviewPromote => "review_promote",
             Self::ReviewRevoke => "review_revoke",
             Self::TermUnify => "term_unify",
+            Self::Compile => "compile",
+            Self::Export => "export",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// 被取消后可以重试：继续处理剩余的项（契约 `Job.retryable`：compile 与 export）。
+    pub fn resumable_after_cancel(self) -> bool {
+        matches!(self, Self::Compile | Self::Export)
     }
 
     /// 能否取消（契约 `cancelJob`）：批次的升级与撤销任务执行批次已经做出的决定，不能取消。
@@ -226,9 +239,17 @@ pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
             ErrorCode::MediaTooLarge,
             ErrorCode::InvalidRequest,
         ],
-        JobKind::Import | JobKind::TrashPurge | JobKind::ReviewPromote | JobKind::ReviewRevoke => {
-            &ErrorCode::CONTENT_ERRORS
-        }
+        // C1 断言失败是实现错误（internal），重试结果不会改变
+        JobKind::Compile => &[
+            ErrorCode::UnsupportedMedia,
+            ErrorCode::MediaTooLarge,
+            ErrorCode::Internal,
+        ],
+        JobKind::Import
+        | JobKind::TrashPurge
+        | JobKind::ReviewPromote
+        | JobKind::ReviewRevoke
+        | JobKind::Export => &ErrorCode::CONTENT_ERRORS,
     }
 }
 
@@ -305,6 +326,14 @@ pub enum JobParams {
         representative: TermId,
         others: Vec<TermId>,
     },
+    /// 编译一个运行；任务项（每个快照条目一项）在开始时生成
+    Compile {
+        run_id: RunId,
+    },
+    /// 导出到服务器目录；任务项（每个 ok / patched 的产物一项，jsonl 另有最后的 metadata.jsonl）在开始时生成
+    Export {
+        export_id: ExportId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -325,6 +354,8 @@ impl JobParams {
             Self::ReviewPromote { .. } => JobKind::ReviewPromote,
             Self::ReviewRevoke { .. } => JobKind::ReviewRevoke,
             Self::TermUnify { .. } => JobKind::TermUnify,
+            Self::Compile { .. } => JobKind::Compile,
+            Self::Export { .. } => JobKind::Export,
         }
     }
 
@@ -371,6 +402,47 @@ pub enum JobResult {
         rewritten: u64,
         skipped: u64,
     },
+    /// 契约 `CompileResult`
+    Compile {
+        ok: u64,
+        patched: u64,
+        skipped: u64,
+        cache_hits: u64,
+        patch_stale: u64,
+        failed: u64,
+    },
+    /// 契约 `ExportResult`
+    Export {
+        exported: u64,
+        skipped: u64,
+        failed: u64,
+    },
+}
+
+/// 编译任务的计数（契约 `CompileResult`）：`skipped` 为各跳过原因之和（被跳过的产物，不是取消时跳过的项）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct CompileCounts {
+    pub ok: u64,
+    pub patched: u64,
+    pub skipped: u64,
+    pub cache_hits: u64,
+    pub patch_stale: u64,
+}
+
+/// 导出任务的计数（契约 `ExportResult`）：`skipped` 为资源已被清除而跳过的产物（不是取消时跳过的项）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct ExportCounts {
+    pub exported: u64,
+    pub skipped: u64,
+}
+
+/// 编译一个快照条目的结果（计入任务的 `CompileCounts`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CompiledItem {
+    pub status: OutputStatus,
+    pub cache_hit: bool,
+    /// 修补过期、产物使用编译结果
+    pub patch_stale: bool,
 }
 
 /// 统一任务的计数（契约 `TermUnifyResult`）：`rewritten` 为产生了 term_unify 修订的基准，`skipped` 为处理时已
@@ -414,6 +486,14 @@ pub enum ItemOutcome {
     ReviewChanged,
     /// 基准中的词条已统一为代表词条
     Unified,
+    /// 快照条目已编译（产物可能是被跳过的）
+    Compiled(CompiledItem),
+    /// 导出了一个产物的文件（或最后的 metadata.jsonl）
+    Exported,
+    /// 资源已被清除，没有导出（计入 `ExportResult.skipped`；任务项本身已处理）
+    ExportSkipped,
+    /// 写出了 metadata.jsonl（不计入产物数）
+    ExportMetadata,
 }
 
 /// 单项的处理结果。
@@ -475,6 +555,10 @@ pub struct Job {
     pub review: ReviewCounts,
     /// 统一任务的计数
     pub unify: UnifyCounts,
+    /// 编译任务的计数
+    pub compile: CompileCounts,
+    /// 导出任务的计数
+    pub export: ExportCounts,
     /// status=failed 时的整体错误
     pub error: Option<JobError>,
     pub cancel_requested: bool,
@@ -505,6 +589,8 @@ impl Job {
             annotate: AnnotateCounts::default(),
             review: ReviewCounts::default(),
             unify: UnifyCounts::default(),
+            compile: CompileCounts::default(),
+            export: ExportCounts::default(),
             error: None,
             cancel_requested: false,
             held: false,
@@ -581,10 +667,12 @@ impl Job {
         self.skipped += count;
     }
 
-    /// 重试：有失败项的已结束任务，或整体失败的任务。调用方负责把失败项置回 pending。
+    /// 重试：有失败项的已结束任务、整体失败的任务，或被取消的 compile 与 export 任务（继续处理剩余的项）。
+    /// 调用方负责把失败项（以及被取消的 compile / export 任务跳过的项）置回 pending。
     pub fn retry(&mut self) -> Result<(), DomainError> {
         let allowed = match self.status {
             JobStatus::Failed => true,
+            JobStatus::Cancelled if self.kind().resumable_after_cancel() => true,
             JobStatus::Done | JobStatus::Cancelled => self.failed > 0,
             JobStatus::Queued | JobStatus::Running => false,
         };
@@ -619,6 +707,18 @@ impl Job {
                     }
                     ItemOutcome::ReviewChanged => self.review.changed += 1,
                     ItemOutcome::Unified => self.unify.rewritten += 1,
+                    ItemOutcome::Compiled(c) => {
+                        match c.status {
+                            OutputStatus::Ok => self.compile.ok += 1,
+                            OutputStatus::Patched => self.compile.patched += 1,
+                            OutputStatus::Skipped => self.compile.skipped += 1,
+                        }
+                        self.compile.cache_hits += u64::from(c.cache_hit);
+                        self.compile.patch_stale += u64::from(c.patch_stale);
+                    }
+                    ItemOutcome::Exported => self.export.exported += 1,
+                    ItemOutcome::ExportSkipped => self.export.skipped += 1,
+                    ItemOutcome::ExportMetadata => {}
                 }
             }
             ItemResult::Failed(_) => self.failed += 1,
@@ -687,6 +787,19 @@ impl Job {
             JobKind::TermUnify => JobResult::TermUnify {
                 rewritten: self.unify.rewritten,
                 skipped: self.unify.skipped,
+            },
+            JobKind::Compile => JobResult::Compile {
+                ok: self.compile.ok,
+                patched: self.compile.patched,
+                skipped: self.compile.skipped,
+                cache_hits: self.compile.cache_hits,
+                patch_stale: self.compile.patch_stale,
+                failed: self.failed,
+            },
+            JobKind::Export => JobResult::Export {
+                exported: self.export.exported,
+                skipped: self.export.skipped,
+                failed: self.failed,
             },
         })
     }

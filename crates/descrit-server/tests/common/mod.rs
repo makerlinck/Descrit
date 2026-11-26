@@ -146,6 +146,8 @@ pub struct TestServer {
     pub base: String,
     pub data_dir: PathBuf,
     pub import_root: PathBuf,
+    /// 配置的导出根目录（`<data>/exports` 之外的另一个）
+    pub export_root: PathBuf,
     /// 导入根目录之外的目录（同一个临时目录下）
     pub outside: PathBuf,
     pub client: reqwest::Client,
@@ -201,11 +203,14 @@ impl TestServer {
         let data_dir = opts.data_dir.unwrap_or_else(|| dir.path().join("data"));
         let import_root = dir.path().join("imports");
         std::fs::create_dir_all(&import_root).unwrap();
+        let export_root = dir.path().join("exports-extra");
+        std::fs::create_dir_all(&export_root).unwrap();
         let settings = Settings {
             data_dir: data_dir.clone(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: TOKEN.into(),
             import_roots: vec![import_root.clone()],
+            export_roots: vec![export_root.clone()],
             allowed_hosts: vec!["descrit.test".into()],
             web_dir: opts.web_dir,
             max_upload_batch_bytes: opts.max_upload_batch_bytes,
@@ -230,6 +235,7 @@ impl TestServer {
             data_dir,
             // 与服务端相同的规范化方式（Windows 上不带 verbatim 前缀）
             import_root: dunce::canonicalize(&import_root).unwrap(),
+            export_root: dunce::canonicalize(&export_root).unwrap(),
             outside: dunce::canonicalize(&outside).unwrap(),
             client: reqwest::Client::new(),
             settings,
@@ -1060,13 +1066,140 @@ pub fn assert_counts_consistent(data_dir: &Path) {
         "INSERT INTO reference_terms_fts (reference_terms_fts, rank) VALUES ('integrity-check', 1)",
     )
     .expect("reference_terms_fts integrity-check");
-    // revision 0 的空文档在第一次提交时回收，清空回收站时删除被清除资源的文档：没有孤立的 blob
+    // revision 0 的空文档在第一次提交时回收，清空回收站时删除被清除资源的文档；删除构建、目标与数据集、丢弃修补时
+    // 回收它们引用的文档与修补文本：没有孤立的 blob
     assert_eq!(
         count(
             "SELECT COUNT(*) FROM blobs WHERE hash NOT IN (SELECT content_hash FROM baselines)
-               AND hash NOT IN (SELECT content_hash FROM baseline_revisions)"
+               AND hash NOT IN (SELECT content_hash FROM baseline_revisions)
+               AND hash NOT IN (SELECT content_hash FROM snapshot_entries)
+               AND hash NOT IN (SELECT content_hash FROM patches)
+               AND hash NOT IN (SELECT patch_hash FROM outputs WHERE patch_hash IS NOT NULL)"
         ),
         0,
         "不被引用的 blob"
+    );
+    // M3：快照、运行统计、修补与 patch_stale（启动检查核对前三项）
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM snapshots s WHERE member_count <>
+               (SELECT COUNT(*) FROM snapshot_entries e WHERE e.snapshot_id = s.snapshot_id)
+               OR purged_count <> (SELECT COUNT(*) FROM snapshot_entries e
+                                    WHERE e.snapshot_id = s.snapshot_id AND e.purged = 1)"
+        ),
+        0,
+        "快照的 member_count 与 purged_count"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM snapshot_entries e WHERE e.purged = 0
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.asset_id = e.asset_id)"
+        ),
+        0,
+        "资源被清除时它的快照条目都标为 purged"
+    );
+    let stat = |field: &str, cond: &str| -> i64 {
+        count(&format!(
+            "SELECT COUNT(*) FROM compile_runs r WHERE json_extract(r.stats_json, '$.{field}') <>
+               (SELECT COUNT(*) FROM outputs o WHERE o.run = r.rid AND ({cond}))"
+        ))
+    };
+    for (field, cond) in [
+        ("ok", "o.status = 'ok'"),
+        ("patched", "o.status = 'patched'"),
+        ("cache_hits", "o.cache_hit = 1"),
+        ("patch_stale", "o.patch = 'stale'"),
+        ("skipped.review_state", "o.skip_reason = 'review_state'"),
+        ("skipped.rating", "o.skip_reason = 'rating'"),
+        ("skipped.missing_tags", "o.skip_reason = 'missing_tags'"),
+        ("skipped.missing_nl", "o.skip_reason = 'missing_nl'"),
+        ("skipped.missing_items", "o.skip_reason = 'missing_items'"),
+        ("skipped.empty_output", "o.skip_reason = 'empty_output'"),
+        (
+            "warnings.unannotated",
+            "o.status <> 'skipped' AND o.warnings & 1",
+        ),
+        (
+            "warnings.unreviewed",
+            "o.status <> 'skipped' AND o.warnings & 2",
+        ),
+        (
+            "warnings.empty_content",
+            "o.status <> 'skipped' AND o.warnings & 4",
+        ),
+    ] {
+        assert_eq!(stat(field, cond), 0, "运行统计 {field}");
+    }
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM compile_runs r WHERE json_extract(r.stats_json, '$.processed') <>
+               (SELECT COUNT(*) FROM outputs o WHERE o.run = r.rid) + json_extract(r.stats_json, '$.failed')
+               OR json_extract(r.stats_json, '$.members') <>
+                  (SELECT member_count FROM snapshots s WHERE s.snapshot_id = r.snapshot_id)"
+        ),
+        0,
+        "运行的 processed 与 members"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM outputs o JOIN output_cache c ON c.input_fingerprint = o.input_fingerprint
+              WHERE o.skip_reason IS NOT c.skip_reason
+                 OR (o.status <> 'skipped' AND o.warnings <> c.warnings)"
+        ),
+        0,
+        "产物复制的跳过原因与警告与缓存一致"
+    );
+    // 修补的 stale：该目标对该资源最近一次的运行（按构建顺序：所属构建 seq 最大的）中，指纹不等于 base_fingerprint，
+    // 或者那次运行所属的构建早于修补的基线构建（契约 8ceaadc）
+    let latest = |col: &str| {
+        format!(
+            "(SELECT {col} FROM compile_runs r
+                JOIN builds b ON b.build_id = r.build_id
+                JOIN snapshot_entries e ON e.snapshot_id = r.snapshot_id AND e.asset_id = p.asset_id
+                JOIN outputs o ON o.run = r.rid AND o.seq = e.seq
+               WHERE r.target_id = p.target_id AND o.status <> 'skipped' ORDER BY b.seq DESC LIMIT 1)"
+        )
+    };
+    let (fp, seq) = (latest("o.input_fingerprint"), latest("b.seq"));
+    assert_eq!(
+        count(&format!(
+            "SELECT COUNT(*) FROM patches p
+              WHERE p.stale <> COALESCE({fp} <> p.base_fingerprint OR {seq} < p.base_build_seq, 0)"
+        )),
+        0,
+        "修补的 stale"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM outputs o JOIN compile_runs r ON r.rid = o.run
+               JOIN snapshot_entries e ON e.snapshot_id = r.snapshot_id AND e.seq = o.seq
+              WHERE o.patch = 'stale'
+                AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.target_id = r.target_id AND p.asset_id = e.asset_id)"
+        ),
+        0,
+        "patch = stale 的产物有对应的修补（丢弃时改为 none）"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM patches p WHERE p.stale = 1 AND NOT EXISTS (SELECT 1 FROM issues i
+               WHERE i.kind = 'patch_stale' AND i.subject = p.target_id || '/' || p.asset_id AND i.current = 1)"
+        ) + count(
+            "SELECT COUNT(*) FROM issues i WHERE i.kind = 'patch_stale' AND i.current = 1
+               AND NOT EXISTS (SELECT 1 FROM patches p WHERE p.stale = 1
+                                AND i.subject = p.target_id || '/' || p.asset_id)"
+        ),
+        0,
+        "patch_stale：current 问题 ⇔ 条件成立"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM compile_runs r WHERE r.status IN ('queued', 'running', 'done', 'failed', 'cancelled')
+               AND r.job_id IS NOT NULL AND r.status <> (SELECT status FROM jobs j WHERE j.job_id = r.job_id)"
+        ) + count(
+            "SELECT COUNT(*) FROM exports x WHERE x.job_id IS NOT NULL
+               AND x.status <> (SELECT status FROM jobs j WHERE j.job_id = x.job_id)"
+        ),
+        0,
+        "运行与导出记录的状态随任务"
     );
 }

@@ -11,13 +11,14 @@
 //! | unknown_terms | 资源库词条 | 人工提交与自动填充（usage 变化的词条，含新建的）、`PATCH /api/terms`、unknown 的补全（参考词库的导入 / 启用 / 映射 / 排序 / 模型登记）、清空回收站；统一（统一工作包） |
 //! | batch_failed | 批次 | 决定时由批次工作包用 [`open_manual`] 打开，没有自动条件 |
 //! | batch_defects | 批次 | 批次工作包按批次的计数判断条件，经 [`apply_condition`] |
+//! | patch_stale | 目标 × 资源 | 编译任务的每一步（有修补的资源）、修补的写入 / rebase / 丢弃、删除目标 / 构建 / 数据集 |
 //!
 //! 清空回收站时被清除资源的问题直接删除（`Tx::delete_issues_of`）。
 
 use std::collections::BTreeSet;
 
 use descrit_domain::{
-    AssetId, ConditionStep, Issue, IssueId, IssueKind, IssueStatus, IssueSubject, TermId,
+    AssetId, ConditionStep, Issue, IssueId, IssueKind, IssueStatus, IssueSubject, TargetId, TermId,
     Timestamp, condition_step, pending_proposals_condition, unknown_terms_condition,
 };
 
@@ -30,20 +31,29 @@ pub(crate) struct IssueChanges {
     pub assets: BTreeSet<AssetId>,
     /// unknown_terms：分类或 usage 可能变化的资源库词条
     pub terms: BTreeSet<TermId>,
+    /// patch_stale：修补或它的 stale 可能变化的（目标，资源）
+    pub patches: BTreeSet<(TargetId, AssetId)>,
 }
 
 impl IssueChanges {
     pub(crate) fn assets(assets: impl IntoIterator<Item = AssetId>) -> Self {
         Self {
             assets: assets.into_iter().collect(),
-            terms: BTreeSet::new(),
+            ..Self::default()
         }
     }
 
     pub(crate) fn terms(terms: impl IntoIterator<Item = TermId>) -> Self {
         Self {
-            assets: BTreeSet::new(),
             terms: terms.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn patches(patches: impl IntoIterator<Item = (TargetId, AssetId)>) -> Self {
+        Self {
+            patches: patches.into_iter().collect(),
+            ..Self::default()
         }
     }
 
@@ -212,8 +222,64 @@ pub(crate) fn sync(
             Applied::Detached | Applied::Unchanged => {}
         }
     }
+    for (target, asset) in &changes.patches {
+        let holds = tx.patch(*target, asset)?.is_some_and(|p| p.stale);
+        let subject = IssueSubject::Patch(*target, asset.clone());
+        let snapshot = if holds {
+            patch_snapshot(tx, *target, asset)?
+        } else {
+            None
+        };
+        match apply_condition(tx, clock, IssueKind::PatchStale, subject, holds, || {
+            snapshot
+        })? {
+            Applied::Opened | Applied::Resolved => effects.changed = true,
+            Applied::Detached | Applied::Unchanged => {}
+        }
+    }
     // 批次的问题（batch_defects）由批次工作包在产生事后缺陷的提交与撤销中经 apply_condition 维护
     Ok(effects)
+}
+
+/// patch_stale 打开时的快照（`ref_json`）：数据集、目标与过期所在的运行。目标、数据集或运行被删除之后（问题被
+/// 自动解决），读取时用这些值（契约 `PatchStaleIssue`）。
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PatchStaleSnapshot {
+    pub dataset_id: descrit_domain::DatasetId,
+    pub dataset_name: String,
+    pub target_name: String,
+    pub run_id: descrit_domain::RunId,
+    pub build_id: descrit_domain::BuildId,
+    pub build_seq: u64,
+}
+
+fn patch_snapshot(tx: &mut dyn Tx, target: TargetId, asset: &AssetId) -> AppResult<Option<String>> {
+    let Some(t) = tx.target(target)? else {
+        return Ok(None);
+    };
+    let Some(d) = tx.dataset(t.dataset)? else {
+        return Ok(None);
+    };
+    let Some(latest) = tx.latest_output(target, asset)? else {
+        return Ok(None);
+    };
+    let Some(run) = tx.run(latest.run)? else {
+        return Ok(None);
+    };
+    let Some(build) = tx.build(run.build)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        serde_json::to_string(&PatchStaleSnapshot {
+            dataset_id: d.id,
+            dataset_name: d.name,
+            target_name: t.name,
+            run_id: run.id,
+            build_id: build.id,
+            build_seq: build.seq,
+        })
+        .expect("snapshot serializes"),
+    ))
 }
 
 /// 批量处理的问题（契约 `IssueSelection`）。

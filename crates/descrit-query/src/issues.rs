@@ -49,7 +49,7 @@ fn ts(s: String) -> QueryResult<Timestamp> {
 }
 
 /// 一行 → 契约形状。主题已不存在时（资源被清除后问题随之删除，正常情况下不会出现）为 None。
-fn issue_from_row(r: &Row<'_>) -> QueryResult<Option<IssueView>> {
+fn issue_from_row(conn: &rusqlite::Connection, r: &Row<'_>) -> QueryResult<Option<IssueView>> {
     let text = |i: usize| -> rusqlite::Result<String> { r.get(i) };
     let kind = IssueKind::parse(&text(1)?).ok_or_else(|| data_err("issue kind"))?;
     let status = IssueStatus::parse(&text(3)?).ok_or_else(|| data_err("issue status"))?;
@@ -68,6 +68,17 @@ fn issue_from_row(r: &Row<'_>) -> QueryResult<Option<IssueView>> {
     };
     let at = COLUMNS_LEN;
     Ok(Some(match kind {
+        IssueKind::PatchStale => {
+            let (dataset, target, asset, run) =
+                crate::datasets::patch_stale_refs(conn, &text(2)?, ref_json.as_deref())?;
+            IssueView::PatchStale {
+                common,
+                dataset,
+                target,
+                asset,
+                run,
+            }
+        }
         IssueKind::PendingProposals => {
             let Some(title) = r.get::<_, Option<String>>(at)? else {
                 return Ok(None);
@@ -216,7 +227,7 @@ impl Queries {
                     more = true;
                     break;
                 }
-                if let Some(item) = issue_from_row(row)? {
+                if let Some(item) = issue_from_row(conn, row)? {
                     items.push(item);
                 }
             }
