@@ -215,8 +215,8 @@ paths:
       summary: 清空回收站（以任务执行）
       description: |
         删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。清除的资源从数据集的成员列表中移除；
-        被构建快照引用的资源，快照条目（冻结修订的文档）、产物与修补保留，标为已清除（purged），导出时跳过；
-        同一文件之后再导入得到的资源不接到旧的快照条目上。
+        被构建快照引用的资源，快照条目（冻结修订的文档）与产物（含已应用的修补文本）保留，标为已清除（purged），导出时跳过；
+        该资源的修补记录删除，相关的 patch_stale 问题由系统解决。同一文件之后再导入得到的资源不接到旧的快照条目与修补上。
       responses:
         "202":
           description: 已创建任务
@@ -591,6 +591,7 @@ paths:
         - status=failed（整体失败）的任务：整个任务回到 queued 重新执行；
         - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
         - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
+        - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
         - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
       responses:
         "200":
@@ -1901,8 +1902,8 @@ paths:
       summary: 保存新版本
       description: |
         版本不可变，每次保存生成新的版本号（当前版本 + 1）。
-        - expected_version 不是当前版本：409 `revision_conflict`（details.current_revision 为当前版本），不做任何修改；
-        - config 按 ProfileConfig 校验，不合法时 400（details.pointer）；
+        - 先校验：config 按 ProfileConfig 校验，不合法时 400（details.pointer）；
+        - 再比较：expected_version 不是当前版本：409 `revision_conflict`（details.current_revision 为当前版本），不做任何修改；
         - 规范化后的配置与当前版本相同（config_hash 相等）时不产生新版本，返回 200 与当前的 Profile；否则 201；
         - 跟随最新版本的目标从下一次构建与预览起使用新版本；已有的构建不变。
       requestBody:
@@ -2543,9 +2544,9 @@ paths:
       description: |
         修补是唯一允许人工写入任意文本的地方，按原样保存（不做词条规范化），单独计数。
         基于 run_id 这次运行中该资源的产物写入：base_fingerprint 取该产物的输入指纹，该运行中的产物改为 patched；
-        写入时只改变 run_id 这次运行中的产物；之后编译的运行按指纹应用（指纹等于 base_fingerprint 时为 patched，否则修补过期）；
-        已经完成的其它运行不变。
-        - run_id 必须是该目标对该资源最近一次的运行（PatchStaleIssue.run 的定义：创建得最晚、产生了非 skipped 产物的运行），
+        写入时只改变 run_id 这次运行中的产物；之后编译的、所属构建 seq 不小于基线运行所属构建的运行按指纹应用
+        （指纹等于 base_fingerprint 时为 patched，否则修补过期）；更早的构建的运行（包括之后才补编译或重试的）不应用修补；已经完成的其它运行不变。
+        - run_id 必须是该目标对该资源最近一次的运行（PatchStaleIssue.run 的定义：构建顺序上最新、产生了非 skipped 产物的运行：在该目标的运行中取所属构建 seq 最大的（每个构建中一个目标至多一次运行）），
           否则 409 `conflict`（details.run_id 为最近一次的运行）：修补的基线总是写入时最新的产物，较早的构建只读；
         - run_id 不是该目标的运行：400；该运行中没有该资源的产物：404；该产物为 skipped：409 `conflict`；
         - text 至多 65 536 字节（UTF-8），可以为空串。
@@ -2569,7 +2570,8 @@ paths:
       operationId: deletePatch
       summary: 丢弃修补
       description: |
-        已经应用了它的产物不变（历史）：仍为 patched、patch = applied，文本为当时的修补；修补在其中过期的产物改为 patch = none。
+        该目标对该资源最近一次的运行中，产物回到编译结果（ok、patch = none）；其它运行中已经应用了它的产物不变（历史）：
+        仍为 patched、patch = applied，文本为当时的修补；修补在其中过期的产物改为 patch = none。
         该资源在这个目标上的 patch_stale 问题随之自动解决。
       responses:
         "204": { description: 已删除 }
@@ -2630,7 +2632,10 @@ paths:
       description: |
         - export 默认取目标上的设置；
         - path 为服务器上的绝对路径，必须位于某个导出根目录之内（解析符号链接后判断），否则 403 `path_not_allowed`；
-          已存在且不是空目录：409 `conflict`（不覆盖已有文件）；
+          不在导出根目录之内的路径一律 403，不返回该路径的其它信息；
+          已存在且不是空目录、在根目录之内但不是目录：409 `conflict`（不覆盖已有文件）；
+          与一个 queued / running 的导出的路径相同、是它的上级或下级目录：409 `conflict`（details.export_id）；
+          任务开始执行时再检查一次目录（不存在或为空，或只有本次导出写入的文件），不满足时任务失败；
         - 运行不是 done：409 `conflict`；
         - 只导出 ok 与 patched 的产物，按快照顺序；资源已被清除的跳过（ExportResult.skipped）；图片原样复制，不用硬链接（I5）；
         - 每个文件先写临时名再重命名；服务重启后续跑，覆盖未完成的临时文件。
@@ -2661,7 +2666,9 @@ paths:
       summary: 以 zip 流式下载导出
       description: |
         与 createExport 相同的布局（不含导出目录本身），逐个文件写进 zip 流（STORE，不压缩；超过 4 GiB 时使用 ZIP64），
-        不在服务器上落盘，不产生导出记录；中断后需要重新下载。读不到文件（已被清除）的资源跳过。
+        不在服务器上落盘，不产生导出记录；中断后需要重新下载。资源已被清除的跳过（与 createExport 相同）。
+        不会给出不完整而看似正常的压缩包：生成途中运行被删除（删除了构建、目标或数据集），或未清除的资源的文件读不到时，
+        响应体中止（连接在压缩包写完之前关闭），客户端得到下载失败；导出任务中同样的情况为失败项。
         不带任何导出参数时取目标上的设置；带 exporter 时导出参数全部由查询参数给出，未给出的取该导出器的默认值
         （例如不给 subdir 即没有子目录，与目标上的设置无关）。只给其它参数而不给 exporter：400。
         响应带 `Content-Disposition: attachment`：文件名由「<数据集名> #<seq> <目标名>」按 getOriginal 下载文件名规则的第 1–3、5 步生成，
@@ -5281,8 +5288,9 @@ components:
           required: [run_id, build_id, build_seq]
           additionalProperties: false
           description: |
-            该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）。「最近一次」指该目标创建得最晚、
-            对该资源产生了非 skipped 产物的运行（资源被跳过的运行不涉及修补；补编译到较早构建上的运行按创建时间算）
+            该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）。「最近一次」按构建顺序：
+            该目标的运行中，所属构建 seq 最大、对该资源产生了非 skipped 产物的那次（资源被跳过的运行不涉及修补；补编译到较早构建上的运行
+            不会成为最近一次，无论它何时创建）
           properties:
             run_id: { $ref: "#/components/schemas/Ulid" }
             build_id: { $ref: "#/components/schemas/Ulid" }
@@ -5654,7 +5662,9 @@ components:
           type: [string, "null"]
           maxLength: 64
           default: null
-          description: null 时由构建生成并记在 CompileRun.resolved_seed（预览时用预览的 seed）
+          description: |
+            null 时取目标的 target_id（同一目标的各次构建相同，缓存与修补不会因为重新构建而失效），记在 CompileRun.resolved_seed；
+            要换一种顺序就填写种子。预览时用预览的 seed
         underscore:
           type: string
           enum: [keep, space]
@@ -6332,7 +6342,7 @@ components:
             - { type: "null" }
         latest_run:
           description: |
-            该目标对该资源最近一次的运行（定义同 PatchStaleIssue.run：创建得最晚、产生了非 skipped 产物的运行）；
+            该目标对该资源最近一次的运行（定义同 PatchStaleIssue.run：构建顺序上最新、产生了非 skipped 产物的运行：在该目标的运行中取所属构建 seq 最大的（每个构建中一个目标至多一次运行））；
             修补的写入与 rebase 只能针对它。该资源在该目标的所有运行中都被跳过时为 null
           oneOf:
             - type: object

@@ -120,7 +120,7 @@ CREATE TABLE builds (
     "format": "tags",                       // tags；nl | mixed | json（M4）
     "target_vocabulary": null,              // 输出命名基准：某个参考词库的 ID；null 表示用资源库词表的名称（见 §7）
     "tag_order": "baseline",                // baseline | category | shuffle
-    "shuffle_seed": null,                   // 为 null 时由运行生成并记录
+    "shuffle_seed": null,                   // 为 null 时取 target_id（各次构建相同）
     "underscore": "space",                  // keep | space：下划线转空格；verbatim 词条不转换
     "escape_parens": false,                 // true：把 ( ) 转义为 \( \)，避免被当成权重语法
     "separator": ", ",
@@ -261,7 +261,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 
 渲染：
 
-- `tag_order`：`baseline` 按人工排序；`category` 按 character → copyright → artist → general → meta → unknown，同类保持基准顺序；`shuffle` 按 `sha256(seed ‖ "\n" ‖ asset_id ‖ "\n" ‖ 输出名)` 的十六进制升序排列（是确定的排序，不用伪随机数生成器，任何实现都能复现）。插入的 token 不参与排序：开头的在最前，结尾的在最后；`shuffle_seed` 为 null 时由运行生成并记录。训练器通常自己会打乱词序，预设都不使用 `shuffle`；
+- `tag_order`：`baseline` 按人工排序；`category` 按 character → copyright → artist → general → meta → unknown，同类保持基准顺序；`shuffle` 按 `sha256(seed ‖ "\n" ‖ asset_id ‖ "\n" ‖ 输出名)` 的十六进制升序排列（是确定的排序，不用伪随机数生成器，任何实现都能复现）。插入的 token 不参与排序：开头的在最前，结尾的在最后；`shuffle_seed` 为 null 时取目标的 `target_id`，同一目标各次构建的顺序相同，缓存与修补不会因为重新构建而失效。训练器通常自己会打乱词序，预设都不使用 `shuffle`；
 - **命名基准**（`target_vocabulary`，可选；M3 实现）：渲染前，已弃用的词条先换成替代词条（沿替代链，没有替代时保持原样），再换成它所在等价组中该参考词库的成员（docs/01「等价」），没有时保持原样，不丢弃。转换在删除集之后、字符转换之前进行。转换结果作为该资源的词条事实进入指纹（§8），不使用参考词库的版本：导入的参考词库没有版本号，记录或移除等价也不改变任何参考词库；
 - **字符转换**：`underscore`、`escape_parens` 只作用于渲染输出，基准里的词条保持原样；带 `verbatim` 特征的词条与插入的 token 不做任何转换。转换后如果两项变成相同文本（如 `a_b` 与 `a b`），渲染时只保留第一个，并记录在追踪中；插入的 token 也参与去重（开头的插入排在最前，所以与内容词条相同时保留插入的那个）；
 - `json`（M4）：由 `json_shape` 指定结构。例如 `moss.v1` 输出 `caption.short/medium/long` + `watermark[]` + `borders[]`，其中 short/medium 由 LLM 从 long 压缩得到，压缩结果只做 C2 检查，不做 C4。
@@ -281,7 +281,7 @@ C2–C4 都基于字符串匹配，只能拦住明显的问题。原文如果用
 ```text
 input_fingerprint = sha256(canonical_json({
   compiler:  COMPILER_VERSION,                  管线语义改变时递增
-  profile:   profile_version.config_hash,
+  profile:   profile 配置的语义投影的哈希（不含规则名、参数说明、未启用的规则，非 shuffle 时不含 shuffle_seed）,
   bindings:  规范化的参数绑定,
   run_facts: 规则中的词条名与绑定实体按当前词表解析的结果,
   review:    审核状态在准入中的作用（excluded / unannotated / unreviewed / reviewed）,
@@ -294,7 +294,7 @@ input_fingerprint = sha256(canonical_json({
 }))
 ```
 
-**词条事实**：基准文档中只有名称。编译任务每次开始执行（首次与续跑）时读取一次词表，得到每个词条的分类、`verbatim` 特征、等价类、按等价类计算的蕴含闭包、作为哪个实体的身份词条、是哪些实体的固有属性、弃用的替代、命名基准下的输出名。每个资源的指纹只包含它用到的那部分事实：编译实际读到的词表信息变了，指纹就变；词表中与本资源无关的变化不影响缓存。审核状态不在基准文档中，但决定准入与警告，按它在准入中的作用进入指纹；shuffle 的排序键含 asset_id，所以只在这时 asset_id 进入指纹。
+**词条事实**：基准文档中只有名称。编译任务每次开始执行（首次与续跑）时读取一次词表，得到每个词条的分类、`verbatim` 特征、等价类、按等价类计算的蕴含闭包、作为哪个实体的身份词条、是哪些实体的固有属性、弃用的替代、命名基准下的输出名。每个资源的指纹只包含它用到的那部分事实（并且只含配置的规则与渲染会读到的字段）：编译实际读到的词表信息变了，指纹就变；词表中与本资源无关的变化不影响缓存。审核状态不在基准文档中，但决定准入与警告，按它在准入中的作用进入指纹；shuffle 的排序键含 asset_id，所以只在这时 asset_id 进入指纹。
 
 ```sql
 CREATE TABLE compile_runs (
