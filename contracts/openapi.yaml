@@ -1392,7 +1392,8 @@ paths:
       description: |
         - 同一 kind 下名称已存在：409 `conflict`；
         - terms（身份词条）的分类必须与 kind 对应（character / copyright / artist 对应同名分类，object 对应 general），否则 400；
-          已关联到其它实体的词条：409 `conflict`（details.entity_id）；
+          已关联到其它实体的词条：409 `conflict`（details.entity_id）；身份词条所在的等价组中有关联到其它实体的资源库词条
+          （与 addEquivalence 的约束对称）：409 `conflict`（details.entity_id 为那个实体）；
         - intrinsics 不得包含身份词条，否则 400；词条不存在：400。
       requestBody:
         required: true
@@ -1986,6 +1987,7 @@ components:
         - revision_conflict：基准提交的 expected_revision 不是当前修订（details.current_revision）；
         - term_exists：词条名或别名已存在（details.term_id）；
         - near_duplicate：与已有词条只差大小写或空格/下划线（details.term_ids）；
+        - conflict：因实体关联而冲突时（createEntity、patchEntity、patchTerm、addEquivalence）带 details.entity_id；
         - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
 
     # ---------- 系统 ----------
@@ -3813,7 +3815,7 @@ components:
         note: { type: [string, "null"], maxLength: 2000 }
         terms:
           type: array
-          description: 身份词条（character / copyright / artist 分类的词条，object 实体为 general 词条）
+          description: 身份词条（character / copyright / artist 分类的词条，object 实体为 general 词条）；按名称升序
           items: { $ref: "#/components/schemas/TermBrief" }
         intrinsics:
           type: array
@@ -4165,7 +4167,7 @@ components:
             - { $ref: "#/components/schemas/Timestamp" }
             - { type: "null" }
         batch: { $ref: "#/components/schemas/ReviewBatchRef" }
-        pass_rate: { type: number, minimum: 0, maximum: 1 }
+        pass_rate: { type: number, minimum: 0, maximum: 1, description: 决定时的合格率（快照，之后不变） }
         pass_threshold: { type: number, minimum: 0, maximum: 1 }
     BatchDefectsIssue:
       type: object
@@ -4250,6 +4252,7 @@ components:
           minItems: 1
           maxItems: 1000
           uniqueItems: true
+          description: 不存在的 issue_id 忽略（不计入 CountResult）
           items: { $ref: "#/components/schemas/Ulid" }
     IssueSelectionFilter:
       type: object
@@ -4388,7 +4391,7 @@ components:
       required: [type]
       additionalProperties: false
       description: |
-        问题被打开、解决、忽略或重新打开，客户端重新拉取 /api/issues/stats 与可见的问题列表。
+        问题被打开、解决、忽略、重新打开，或随资源清除（清空回收站）而删除，客户端重新拉取 /api/issues/stats 与可见的问题列表。
         关联到资源的问题变化时，另外推送这些资源的 assets.changed（issue_count）与 library.changed（with_issues）。
         同一个写事务或同一任务的一批变化只推送一条。
       properties:
