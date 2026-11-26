@@ -1124,7 +1124,7 @@ paths:
       tags: [terms]
       operationId: previewUnify
       summary: 预览「统一资源库中的词条记录」
-      description: 只读。representative 必须是组中的资源库词条，否则 400。
+      description: 只读。representative 必须是组中的资源库词条（不存在或不在组中都是 400）。
       requestBody:
         required: true
         content:
@@ -1153,8 +1153,10 @@ paths:
           开放批次成员的入批修订随之更新；
         - 重复时保留靠前的位置，条目的关联词条同样处理；
         - 被改写掉的词条仍留在词表与等价组中（usage 变为 0）；deprecate_others 为 true 时，同时把它们设为已弃用、替代为 representative，
-          这样以后的提供方输出也会落到 representative 上；
-        - representative 不是组中的资源库词条：400；组中没有其它资源库词条，或同一组已有进行中的统一任务：409 `conflict`。
+          这样以后的提供方输出也会落到 representative 上；组外以这些词条为替代的词条，替代改为 representative；
+        - 处理时内容不合法的基准计入 progress.failed；已被清除的资源计入 skipped；
+        - representative 不是组中的资源库词条：400；组中没有其它资源库词条、同一组已有进行中的统一任务，
+          或 deprecate_others 为 true 而 representative 本身已弃用：409 `conflict`。
       requestBody:
         required: true
         content:
@@ -1813,9 +1815,14 @@ paths:
           required: false
           description: |
             为 true 时响应另带 `Content-Disposition: attachment; filename="<ASCII 回退名>"; filename*=UTF-8''<名称>`，
-            供拖出导出与下载使用。名称 = 资源标题（把 `\ / : * ? " < > |` 与控制字符换成 `_`，去掉首尾空白与末尾的点，
-            截断到 200 字节以内）+ 按 mime 的扩展名（`.jpg` / `.png` / `.webp`，标题已以它结尾时不重复）；
-            标题处理后为空时用 asset_id 的前 12 位。ASCII 回退名把非 ASCII 字符换成 `_`。其余（缓存头、Range）与不带参数时相同。
+            供拖出导出与下载使用；只有 true 生效，其它值按未提供处理。前后端按同一规则生成名称，依次：
+            1. 取资源标题，把 `\ / : * ? " < > |` 与控制字符（Unicode 通用类别 Cc，含 U+0080–U+009F）换成 `_`；
+            2. 反复去掉首尾的空白（Unicode White_Space 属性；U+FEFF 不算空白）与末尾的点，直到不再变化；
+            3. 截断到 200 字节以内（不截断在 UTF-8 字符中间），截断后再做一次第 2 步；
+            4. 结果为空时用 asset_id 的前 12 位；
+            5. 第一个点之前的部分不区分大小写等于 Windows 保留名（CON、PRN、AUX、NUL、COM1–COM9、LPT1–LPT9）时，在前面加 `_`；
+            6. 加上按 mime 的扩展名 `.jpg` / `.png` / `.webp`；名称已以该扩展名结尾（不区分大小写；jpeg 另外接受 `.jpeg`）时不再添加。
+            ASCII 回退名把名称中的非 ASCII 字符换成 `_`。其余（缓存头、Range）与不带参数时相同。
           schema: { type: boolean, default: false }
       responses:
         "200":
@@ -3609,7 +3616,9 @@ components:
         representative: { $ref: "#/components/schemas/TermBrief" }
         rewrites:
           type: array
-          description: 组中其它资源库词条各自会被改写的基准数（含回收站中的资源），按当前审核状态拆分；统一不改变这些状态
+          description: |
+            组中其它资源库词条各自会被改写的基准数（含回收站中的资源）。trashed 为回收站中的；四个审核状态只计 active 的，
+            trashed + draft + derived + sampled + verified = total。统一不改变审核状态
           items:
             type: object
             required: [term, total, trashed, draft, derived, sampled, verified]
