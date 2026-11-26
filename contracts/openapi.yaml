@@ -2188,7 +2188,7 @@ paths:
         - target_id：用该目标解析到的版本与绑定；profile：用请求中的配置与绑定（可以是尚未保存的配置，按 ProfileConfig 校验，
           不合法时 400 带 details.pointer）。二者恰好提供一个，否则 400；
         - 目标属于其它数据集：400；目标有 problems（profile 形式时按同样的规则检查绑定）：409 `conflict`（details.problems）；
-        - 结果写入输出缓存（未保存的配置按它自己的 config_hash 计算指纹）；准入未通过的样本照常返回，追踪中记跳过原因；
+        - 结果写入输出缓存（指纹按配置的语义投影计算，与保存与否无关）；准入未通过的样本照常返回，追踪中记跳过原因；
         - render.shuffle_seed 为 null 时，打乱顺序用本次预览的 seed。
       requestBody:
         required: true
@@ -2243,7 +2243,7 @@ paths:
         - 数据集已归档、没有目标、没有 active 成员：409 `conflict`；
         - 任一目标有 problems：409 `conflict`（details.target_id、details.problems），不创建任何东西；
         - force：编译时不读取输出缓存（结果仍写入缓存）；
-        - 跟随最新版本的目标解析为此时的当前版本；render.tag_order 为 shuffle 且 shuffle_seed 为 null 时生成种子，记在 CompileRun.resolved_seed。
+        - 跟随最新版本的目标解析为此时的当前版本；render.tag_order 为 shuffle 且 shuffle_seed 为 null 时种子取 target_id，记在 CompileRun.resolved_seed。
       requestBody:
         required: true
         content:
@@ -6049,7 +6049,9 @@ components:
           uniqueItems: true
           description: 实际改变了文本的字符转换
           items: { type: string, enum: [underscore, escape_parens] }
-        verbatim: { type: boolean, description: 带 verbatim 特征，不做字符转换 }
+        verbatim:
+          type: boolean
+          description: 带 verbatim 特征，因此没有做字符转换；只在本次渲染配置了字符转换（underscore 或 escape_parens）时记录，没有字符转换时总是 false
         deduplicated: { type: boolean, description: 转换后与前面的 token 相同而被去掉 }
         output: { type: [string, "null"], description: 渲染后的文本；删除时为 null }
         output_index:
@@ -6456,7 +6458,9 @@ components:
             - { type: "null" }
         stale:
           type: boolean
-          description: 该目标最近一次编译了该资源的运行中，输入指纹不等于 base_fingerprint
+          description: |
+            该目标对该资源最近一次的运行中，输入指纹不等于 base_fingerprint；或者最近一次的运行所属构建早于修补的基线构建
+            （基线构建已被删除，修补不会再应用到任何现有的运行）。两种情况都开 patch_stale 问题，由人沿用（rebase）或丢弃
         updated_at: { $ref: "#/components/schemas/Timestamp" }
     PatchPage:
       type: object
