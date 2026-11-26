@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll } from "vitest";
+import { resetDeletedIds } from "../api/deleted";
 import { resetEventsSync } from "../api/events";
 import { resetJobEvents, resetRefreshState } from "../api/hooks";
 import { authStore } from "../auth/authStore";
@@ -54,6 +55,7 @@ afterEach(() => {
   disposeMockDb();
   resetJobEvents();
   resetRefreshState();
+  resetDeletedIds();
   resetEventsSync();
   authStore.reset();
   ui.reset();

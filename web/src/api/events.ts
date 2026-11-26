@@ -5,6 +5,12 @@ import type { QueryClient } from "@tanstack/react-query";
 import { authStore } from "../auth/authStore";
 import { annotationKeys } from "./annotation";
 import { api, eventsUrl, unwrap } from "./client";
+import {
+  invalidateBuildOutputs,
+  invalidateBuildsChanged,
+  invalidateDataset,
+  invalidateProfile,
+} from "./datasets";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
 import { reviewKeys } from "./review";
 import type { ApiEvent, AssetQuery, Collection, Job } from "./types";
@@ -44,6 +50,8 @@ export interface EventsOptions {
   listThrottleMs?: number;
   /** 任务中心分页列表与任务逐项状态的失效至多每隔多久一次（进度事件每个任务至多每 250ms 一条） */
   jobThrottleMs?: number;
+  /** 产物页的重新拉取至多每隔多久一次（M3：编译进行中 builds.changed 至多每秒一条） */
+  outputThrottleMs?: number;
 }
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
@@ -61,6 +69,9 @@ const KNOWN_EVENTS: ReadonlySet<string> = new Set([
   "review_batches.changed",
   "entities.changed",
   "reference_vocabularies.changed",
+  "datasets.changed",
+  "builds.changed",
+  "profiles.changed",
 ]);
 
 /** 解析一条事件；未知的事件类型忽略（契约：客户端遇到未知的事件类型时应忽略） */
@@ -95,6 +106,8 @@ export function connectEvents(opts: EventsOptions): () => void {
 
   // 合并短时间内的多个失效请求（导入过程中 assets.changed 会很频繁）
   const pending = new Set<string>();
+  // builds.changed：合并窗口内每个数据集变化的构建（评审 N2：对比只按这些构建刷新）
+  const changedBuilds = new Map<string, Set<string>>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   const schedule = (key: string) => {
     pending.add(key);
@@ -153,6 +166,19 @@ export function connectEvents(opts: EventsOptions): () => void {
           void qc.invalidateQueries({ queryKey: vocabKeys.entitiesAll });
         } else if (k === "references") {
           void qc.invalidateQueries({ queryKey: vocabKeys.referencesAll });
+        } else if (k === "datasets") {
+          invalidateDataset(qc, null);
+        } else if (k.startsWith("dataset:")) {
+          invalidateDataset(qc, k.slice(8));
+        } else if (k.startsWith("builds-of:")) {
+          const ds = k.slice(10);
+          const ids = changedBuilds.get(ds);
+          changedBuilds.delete(ds);
+          invalidateBuildsChanged(qc, ds, ids ? [...ids] : []);
+        } else if (k === "profiles") {
+          invalidateProfile(qc, null);
+        } else if (k.startsWith("profile:")) {
+          invalidateProfile(qc, k.slice(8));
         } else if (k === "settings") {
           void qc.invalidateQueries({ queryKey: annotationKeys.settings });
           void qc.invalidateQueries({ queryKey: annotationKeys.models });
@@ -186,6 +212,24 @@ export function connectEvents(opts: EventsOptions): () => void {
           void qc.invalidateQueries({ queryKey: ["jobs", "items", k.slice(6)] });
         }
       }
+    }, wait);
+  };
+
+  // 产物页：编译进行中 builds.changed 至多每秒一条，已加载的产物页按构建节流重新拉取
+  const outputThrottleMs = opts.outputThrottleMs ?? 2000;
+  const pendingOutputs = new Set<string>();
+  let lastOutputFlush = 0;
+  let outputTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleOutputs = (buildId: string) => {
+    pendingOutputs.add(buildId);
+    if (outputTimer) return;
+    const wait = Math.max(coalesceMs, lastOutputFlush + outputThrottleMs - Date.now());
+    outputTimer = setTimeout(() => {
+      outputTimer = null;
+      lastOutputFlush = Date.now();
+      const ids = [...pendingOutputs];
+      pendingOutputs.clear();
+      for (const id of ids) invalidateBuildOutputs(qc, id);
     }, wait);
   };
 
@@ -307,6 +351,31 @@ export function connectEvents(opts: EventsOptions): () => void {
       case "reference_vocabularies.changed":
         schedule("references");
         break;
+      // M3：数据集（含成员、目标、构建、修补、导出记录）、构建的运行与产物、profile
+      case "datasets.changed":
+        // 空数组：受影响的数据集超过 100 个（9bb203d），整体刷新
+        if (event.dataset_ids.length === 0 || event.dataset_ids.length > 20) schedule("datasets");
+        else for (const id of event.dataset_ids) schedule(`dataset:${id}`);
+        break;
+      case "builds.changed":
+        // 只刷新随编译变化的数据（评审 #6）：不刷新漏斗、导出记录与成员网格
+        {
+          let ids = changedBuilds.get(event.dataset_id);
+          if (!ids) {
+            ids = new Set();
+            changedBuilds.set(event.dataset_id, ids);
+          }
+          for (const id of event.build_ids) {
+            ids.add(id);
+            scheduleOutputs(id);
+          }
+          schedule(`builds-of:${event.dataset_id}`);
+        }
+        break;
+      case "profiles.changed":
+        if (event.profile_ids.length > 20) schedule("profiles");
+        else for (const id of event.profile_ids) schedule(`profile:${id}`);
+        break;
     }
   };
 
@@ -379,6 +448,7 @@ export function connectEvents(opts: EventsOptions): () => void {
     if (flushTimer) clearTimeout(flushTimer);
     if (listTimer) clearTimeout(listTimer);
     if (jobTimer) clearTimeout(jobTimer);
+    if (outputTimer) clearTimeout(outputTimer);
     if (ws) {
       ws.onclose = null;
       ws.close();

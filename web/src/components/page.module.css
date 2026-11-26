@@ -180,7 +180,7 @@
 }
 
 .empty {
-  padding: var(--space-10) var(--space-8);
+  padding: var(--space-9) var(--space-8);
   color: var(--text-tertiary);
   font-size: var(--font-size-md);
 }

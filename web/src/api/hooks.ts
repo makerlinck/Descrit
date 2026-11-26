@@ -12,6 +12,7 @@ import {
 import { useMemo } from "react";
 import { splitSelection } from "../lib/selection";
 import { ApiRequestError, api, unwrap, unwrapVoid } from "./client";
+import { isDeletedQuery } from "./deleted";
 import type {
   AssetDetail,
   AssetPage,
@@ -582,7 +583,10 @@ export function invalidateLibrary(qc: QueryClient, hint: RefreshHint) {
 /** 重新拉取全部数据（断线重连、解锁之后）；资源列表按未知变化刷新 */
 export function refreshAll(qc: QueryClient): Promise<unknown> {
   return Promise.all([
-    qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.assetsAll[0] }),
+    // 本客户端删除了的数据集、构建与 profile 的查询不刷新（评审 N1，否则仍显示着它的页面以 404 拉取）
+    qc.invalidateQueries({
+      predicate: (q) => q.queryKey[0] !== queryKeys.assetsAll[0] && !isDeletedQuery(qc, q.queryKey),
+    }),
     refreshAssetLists(qc),
   ]);
 }

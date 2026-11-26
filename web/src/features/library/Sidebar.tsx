@@ -198,6 +198,7 @@ export function Sidebar({
   onScope,
   inert,
   onDropAssets,
+  onCreateDataset,
 }: {
   scope: LibraryScope;
   filter: LibraryFilter;
@@ -206,6 +207,8 @@ export function Sidebar({
   inert?: boolean;
   /** 把拖动的资源放到手动集合或回收站（docs/07 S1） */
   onDropAssets?: (target: AssetDropTarget) => void;
+  /** 以该集合的资源新建数据集（docs/07 S1，M3） */
+  onCreateDataset?: (collectionId: string) => void;
 }) {
   const stats = useLibraryStats();
   const collections = useCollections();
@@ -463,6 +466,16 @@ export function Sidebar({
                   >
                     {t.common.rename}
                   </MenuItem>
+                  {onCreateDataset ? (
+                    <MenuItem
+                      onClick={() => {
+                        close();
+                        onCreateDataset(c.collection_id);
+                      }}
+                    >
+                      {t.selection.createDataset}
+                    </MenuItem>
+                  ) : null}
                   {c.parent_id ? (
                     <MenuItem
                       onClick={() => {
@@ -687,6 +700,16 @@ export function Sidebar({
                             >
                               {t.common.rename}
                             </MenuItem>
+                            {onCreateDataset ? (
+                              <MenuItem
+                                onClick={() => {
+                                  close();
+                                  onCreateDataset(c.collection_id);
+                                }}
+                              >
+                                {t.selection.createDataset}
+                              </MenuItem>
+                            ) : null}
                             {activeId === c.collection_id && hasConditions ? (
                               <MenuItem
                                 onClick={() => {

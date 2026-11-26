@@ -1,6 +1,6 @@
 // 应用根：查询客户端、路由与全局层（解锁对话框、导入面板、设置弹窗、轻提示）。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useLayoutEffect, useState } from "react";
+import { lazy, type ReactNode, Suspense, useLayoutEffect, useState } from "react";
 import { createBrowserRouter, Navigate, type RouteObject, RouterProvider } from "react-router";
 import { ApiRequestError } from "./api/client";
 import { LibraryPage } from "./features/library/LibraryPage";
@@ -23,6 +23,29 @@ const IssuesPage = lazy(() =>
 const VocabPage = lazy(() =>
   import("./features/vocab/VocabPage").then((m) => ({ default: m.VocabPage })),
 );
+// M3：数据集与编译配置各页按需加载（plan §4.4「代码分割」）
+const DatasetsPage = lazy(() =>
+  import("./features/datasets/DatasetsPage").then((m) => ({ default: m.DatasetsPage })),
+);
+const DatasetPage = lazy(() =>
+  import("./features/datasets/DatasetPage").then((m) => ({ default: m.DatasetPage })),
+);
+const BuildPage = lazy(() =>
+  import("./features/datasets/BuildPage").then((m) => ({ default: m.BuildPage })),
+);
+const PreviewPage = lazy(() =>
+  import("./features/datasets/PreviewPage").then((m) => ({ default: m.PreviewPage })),
+);
+const ProfilesPage = lazy(() =>
+  import("./features/profiles/ProfilesPage").then((m) => ({ default: m.ProfilesPage })),
+);
+const ProfileEditor = lazy(() =>
+  import("./features/profiles/ProfileEditor").then((m) => ({ default: m.ProfileEditor })),
+);
+
+function Lazy({ children }: { children: ReactNode }) {
+  return <Suspense fallback={null}>{children}</Suspense>;
+}
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -89,6 +112,54 @@ export const routes: RouteObject[] = [
           <Suspense fallback={null}>
             <VocabPage />
           </Suspense>
+        ),
+      },
+      {
+        path: "datasets",
+        element: (
+          <Lazy>
+            <DatasetsPage />
+          </Lazy>
+        ),
+      },
+      {
+        path: "datasets/:datasetId",
+        element: (
+          <Lazy>
+            <DatasetPage />
+          </Lazy>
+        ),
+      },
+      {
+        path: "datasets/:datasetId/builds/:buildId",
+        element: (
+          <Lazy>
+            <BuildPage />
+          </Lazy>
+        ),
+      },
+      {
+        path: "datasets/:datasetId/preview",
+        element: (
+          <Lazy>
+            <PreviewPage />
+          </Lazy>
+        ),
+      },
+      {
+        path: "profiles",
+        element: (
+          <Lazy>
+            <ProfilesPage />
+          </Lazy>
+        ),
+      },
+      {
+        path: "profiles/:profileId",
+        element: (
+          <Lazy>
+            <ProfileEditor />
+          </Lazy>
         ),
       },
       { path: "*", element: <Navigate to="/library" replace /> },

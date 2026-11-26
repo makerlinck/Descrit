@@ -49,6 +49,13 @@ export interface LibraryFilter {
   hasIssues: boolean | null;
   /** 只看某个抽检批次的成员（抽检上下文的胶片条来源，M2b） */
   reviewBatch: AssetBatchFilter | null;
+  /** 只看某个数据集的成员（数据集成员与漏斗跳转，M3） */
+  datasetId: Ulid | null;
+  /** 基准有没有词条 / NL / 区域条目 / 分级；null 不限（漏斗跳转，M3） */
+  hasTags: boolean | null;
+  hasNl: boolean | null;
+  hasItems: boolean | null;
+  hasRating: boolean | null;
 }
 
 export interface LibraryView {
@@ -79,6 +86,11 @@ export const emptyFilter: LibraryFilter = {
   hasPendingProposals: null,
   hasIssues: null,
   reviewBatch: null,
+  datasetId: null,
+  hasTags: null,
+  hasNl: null,
+  hasItems: null,
+  hasRating: null,
 };
 
 /** 词条筛选中的名称：去掉首尾空白；空、过长、含逗号或控制字符的丢弃（契约 TermName） */
@@ -130,6 +142,11 @@ export function filterConditions(filter: LibraryFilter): AssetFilter {
   if (filter.hasPendingProposals !== null) out.has_pending_proposals = filter.hasPendingProposals;
   if (filter.hasIssues !== null) out.has_issues = filter.hasIssues;
   if (filter.reviewBatch) out.review_batch = filter.reviewBatch;
+  if (filter.datasetId) out.dataset_id = filter.datasetId;
+  if (filter.hasTags !== null) out.has_tags = filter.hasTags;
+  if (filter.hasNl !== null) out.has_nl = filter.hasNl;
+  if (filter.hasItems !== null) out.has_items = filter.hasItems;
+  if (filter.hasRating !== null) out.has_rating = filter.hasRating;
   return out;
 }
 
@@ -196,6 +213,11 @@ function timestamp(params: URLSearchParams, key: string): string | null {
 
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 
+function ulidParam(params: URLSearchParams, key: string): string | null {
+  const v = params.get(key);
+  return v && ULID_RE.test(v) ? v : null;
+}
+
 /** 抽检批次的筛选：batch（批次 ID）、batch_sampled（1 / 0）、verdict（逗号分隔） */
 function batchParam(params: URLSearchParams): AssetBatchFilter | null {
   const id = params.get("batch");
@@ -248,6 +270,11 @@ export function parseFilterParams(params: URLSearchParams): {
       hasPendingProposals: bool(params, "pending"),
       hasIssues: bool(params, "issues"),
       reviewBatch: batchParam(params),
+      datasetId: ulidParam(params, "dataset"),
+      hasTags: bool(params, "has_tags"),
+      hasNl: bool(params, "has_nl"),
+      hasItems: bool(params, "has_items"),
+      hasRating: bool(params, "has_rating"),
     },
     sort,
   };
@@ -280,6 +307,11 @@ export function writeFilterParams(
     "batch",
     "batch_sampled",
     "verdict",
+    "dataset",
+    "has_tags",
+    "has_nl",
+    "has_items",
+    "has_rating",
     "sort",
   ]) {
     params.delete(key);
@@ -310,8 +342,63 @@ export function writeFilterParams(
       params.set("verdict", c.review_batch.verdicts.join(","));
     }
   }
+  if (c.dataset_id) params.set("dataset", c.dataset_id);
+  for (const [key, v] of [
+    ["has_tags", c.has_tags],
+    ["has_nl", c.has_nl],
+    ["has_items", c.has_items],
+    ["has_rating", c.has_rating],
+  ] as const) {
+    if (v !== undefined) params.set(key, v ? "1" : "0");
+  }
   if (sort !== DEFAULT_SORT) params.set("sort", sort);
   return params;
+}
+
+/**
+ * 契约 AssetFilter → 资源库的范围与筛选条件（漏斗跳转等由数据生成的筛选，M3）。
+ * status 为 trashed 时是回收站，有 collection_id 时是该集合，其余条件逐项对应；不认识的条件忽略。
+ */
+export function viewFromAssetFilter(f: AssetFilter): Pick<LibraryView, "scope" | "filter"> {
+  const scope: LibraryScope =
+    f.status === "trashed"
+      ? { kind: "trash" }
+      : f.collection_id
+        ? { kind: "collection", collectionId: f.collection_id }
+        : { kind: "all" };
+  return {
+    scope,
+    filter: {
+      ...emptyFilter,
+      text: f.text ?? "",
+      reviewStates: ordered(f.review_states ?? [], REVIEW_STATES),
+      mimes: ordered(f.mime ?? [], ASSET_MIMES),
+      origin: f.origin ?? null,
+      importedAfter: f.imported_after ?? null,
+      importedBefore: f.imported_before ?? null,
+      minWidth: f.min_width ?? null,
+      minHeight: f.min_height ?? null,
+      tagsInclude: cleanTagNames(f.tags_include ?? []),
+      tagsExclude: cleanTagNames(f.tags_exclude ?? []),
+      ratings: ordered(f.ratings ?? [], RATINGS),
+      protected: f.protected ?? null,
+      hasPendingProposals: f.has_pending_proposals ?? null,
+      hasIssues: f.has_issues ?? null,
+      reviewBatch: f.review_batch ?? null,
+      datasetId: f.dataset_id ?? null,
+      hasTags: f.has_tags ?? null,
+      hasNl: f.has_nl ?? null,
+      hasItems: f.has_items ?? null,
+      hasRating: f.has_rating ?? null,
+    },
+  };
+}
+
+/** 打开资源库并带上这个筛选的地址 */
+export function libraryPathFor(f: AssetFilter): string {
+  const view = viewFromAssetFilter(f);
+  const q = writeFilterParams(new URLSearchParams(), view.filter, DEFAULT_SORT).toString();
+  return `${scopePath(view.scope)}${q ? `?${q}` : ""}`;
 }
 
 // ---------- 路由 ----------

@@ -168,7 +168,9 @@ export interface paths {
         put?: never;
         /**
          * 清空回收站（以任务执行）
-         * @description 删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。
+         * @description 删除回收站中全部资源的 CAS 文件、缩略图与元数据行（见 docs/01 §5）。清除的资源从数据集的成员列表中移除；
+         *     被构建快照引用的资源，快照条目（冻结修订的文档）与产物（含已应用的修补文本）保留，标为已清除（purged），导出时跳过；
+         *     该资源的修补记录删除，相关的 patch_stale 问题由系统解决。同一文件之后再导入得到的资源不接到旧的快照条目与修补上。
          */
         post: operations["emptyTrash"];
         delete?: never;
@@ -458,6 +460,7 @@ export interface paths {
          * @description queued 的任务立即变为 cancelled；running 的任务在当前项处理完后变为 cancelled。
          *     剩余的 pending 项标记为 skipped，计入 progress.skipped。已结束的任务返回 409。
          *     review_promote 与 review_revoke 不能取消（409 `conflict`）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
+         *     compile 与 export 可以取消：编译运行或导出记录随之为 cancelled，已处理的项保留；之后可以 retry 继续。
          */
         post: operations["cancelJob"];
         delete?: never;
@@ -481,6 +484,8 @@ export interface paths {
          * 重试
          * @description - status=failed（整体失败）的任务：整个任务回到 queued 重新执行；
          *     - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
+         *     - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
+         *     - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
          *     - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
          */
         post: operations["retryJob"];
@@ -1030,6 +1035,7 @@ export interface paths {
         /**
          * @description 删除参考词库及其词条；等价组中它的成员一并移除（组只剩一个成员时解散）。资源库词表与基准不受影响。
          *     模型登记的参考词库（origin.kind = model）不能删除，只能停用：409 `conflict`。
+         *     被目标的命名基准（render.target_vocabulary）引用时不拒绝，这些目标出现 problems（vocabulary_not_found）。
          */
         delete: operations["deleteReferenceVocabulary"];
         options?: never;
@@ -1108,7 +1114,7 @@ export interface paths {
         get: operations["getEntity"];
         put?: never;
         post?: never;
-        /** @description 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。 */
+        /** @description 解除身份词条的关联并删除固有属性列表；词条与基准不受影响。被目标绑定或 profile 规则引用的实体删除后，这些目标出现 problems（entity_not_found）。 */
         delete: operations["deleteEntity"];
         options?: never;
         head?: never;
@@ -1361,6 +1367,696 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** profile 列表（按 name 升序） */
+        get: operations["listProfiles"];
+        put?: never;
+        /**
+         * 新建 profile（得到版本 1）
+         * @description config 按 ProfileConfig 校验，不合法时 400 `invalid_request`（details.pointer 指向出错的字段）；名称已存在：409 `conflict`。
+         *     保存前补全默认值并规范化，config_hash 按补全后的规范 JSON 计算。
+         */
+        post: operations["createProfile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 内置预设
+         * @description 预设是新建 profile 时的模板，由服务端内置，不出现在 profile 列表中；config 可以原样用于 createProfile。
+         */
+        get: operations["listProfilePresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/{profile_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        /** profile 详情（当前版本的配置） */
+        get: operations["getProfile"];
+        put?: never;
+        post?: never;
+        /** @description 连同全部版本删除。被目标引用（details.target_id）或被编译运行引用（details.run_id）时 409 `conflict`。 */
+        delete: operations["deleteProfile"];
+        options?: never;
+        head?: never;
+        /**
+         * 改名（不产生版本）
+         * @description 名称不在版本化的配置中，改名不产生新版本；名称已存在：409 `conflict`。
+         */
+        patch: operations["patchProfile"];
+        trace?: never;
+    };
+    "/api/profiles/{profile_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 版本历史（version 倒序，游标分页） */
+        get: operations["listProfileVersions"];
+        put?: never;
+        /**
+         * 保存新版本
+         * @description 版本不可变，每次保存生成新的版本号（当前版本 + 1）。
+         *     - 先校验：config 按 ProfileConfig 校验，不合法时 400（details.pointer）；
+         *     - 再比较：expected_version 不是当前版本：409 `revision_conflict`（details.current_revision 为当前版本），不做任何修改；
+         *     - 规范化后的配置与当前版本相同（config_hash 相等）时不产生新版本，返回 200 与当前的 Profile；否则 201；
+         *     - 跟随最新版本的目标从下一次构建与预览起使用新版本；已有的构建不变。
+         */
+        post: operations["saveProfileVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/{profile_id}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+                version: components["parameters"]["VersionPath"];
+            };
+            cookie?: never;
+        };
+        /** 某个版本的配置 */
+        get: operations["getProfileVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 数据集列表（按 name 升序，游标分页） */
+        get: operations["listDatasets"];
+        put?: never;
+        /**
+         * 新建数据集
+         * @description 数据集自己保存成员的资源 ID，与集合没有关联：成员为 selection 结果中 status=active 的资源（复制一次），
+         *     之后来源集合被修改或删除都不影响数据集；不提供 selection 时为空数据集。从集合新建时，界面传 `{kind: filter, filter: {collection_id}}`。
+         *     成员上限 200 000，超过时 400，不创建。名称已存在：409 `conflict`。
+         */
+        post: operations["createDataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 数据集详情（含目标列表） */
+        get: operations["getDataset"];
+        put?: never;
+        post?: never;
+        /**
+         * @description 连同成员列表、目标、构建（快照）、编译运行、产物、修补与导出记录一并删除，之后回收不再被引用的 blob；已经导出到磁盘的文件不动。
+         *     有 queued / running 的编译或导出任务时 409 `conflict`。
+         */
+        delete: operations["deleteDataset"];
+        options?: never;
+        head?: never;
+        /**
+         * 改名、说明、归档或取消归档
+         * @description 名称已存在：409 `conflict`。归档只是隐藏：已归档的数据集不能新建构建与补编译，其余照常。
+         */
+        patch: operations["patchDataset"];
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/members/add": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description 只加入选择中 status=active 的资源；返回新加入的数量（已是成员的不计）。加入后成员数会超过 200 000 时 400，不加入任何资源。
+         *     只影响以后的构建与当前的漏斗、预览。
+         */
+        post: operations["addDatasetMembers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/members/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description 返回实际移除的数量（选择中不是成员的忽略）。回收站中的成员用 status=trashed 的筛选移除。
+         *     只影响以后的构建；已有构建的快照不变。
+         */
+        post: operations["removeDatasetMembers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/funnel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 每个目标的准入漏斗
+         * @description 对当前 active 成员，按每个目标解析到的 profile 版本（固定的版本，或跟随最新时的当前版本）的准入条件计数。
+         *     只读基准的审核状态、分级与内容摘要，不编译；删除之后才能判断的 empty_output 不在其中。各级依次为前一级的子集。
+         */
+        get: operations["getDatasetFunnel"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 新建目标
+         * @description - profile 不存在，或 profile_version 指定的版本不存在：404；
+         *     - bindings 按解析到的版本的参数声明校验：绑定未声明的参数、entity 参数的值不是 ULID：400（details.pointer）；
+         *     - 缺少必填参数、引用的实体不存在、命名基准的参考词库不存在不拒绝，记在 Target.problems 中（有 problems 的目标不能预览与构建）；
+         *     - 名称在数据集内已存在：409 `conflict`。
+         */
+        post: operations["createTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{target_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * @description 连同它的编译运行、产物、修补与导出记录删除，之后回收不再被引用的 blob；已经导出到磁盘的文件不动。
+         *     有 queued / running 的编译或导出任务时 409 `conflict`。
+         */
+        delete: operations["deleteTarget"];
+        options?: never;
+        head?: never;
+        /** @description 规则同 createTarget；bindings 整体替换。只影响以后的构建与预览，已有的编译运行不变。 */
+        patch: operations["patchTarget"];
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 预览（同步，不建构建）
+         * @description 从当前 active 成员中按 sha256(seed ‖ asset_id) 的十六进制升序取前 sample_size 个（提供 asset_ids 时只在其中属于成员的资源里取），
+         *     用当前修订编译。
+         *     - target_id：用该目标解析到的版本与绑定；profile：用请求中的配置与绑定（可以是尚未保存的配置，按 ProfileConfig 校验，
+         *       不合法时 400 带 details.pointer）。二者恰好提供一个，否则 400；
+         *     - 目标属于其它数据集：400；目标有 problems（profile 形式时按同样的规则检查绑定）：409 `conflict`（details.problems）；
+         *     - 结果写入输出缓存（指纹按配置的语义投影计算，与保存与否无关）；准入未通过的样本照常返回，追踪中记跳过原因；
+         *     - render.shuffle_seed 为 null 时，打乱顺序用本次预览的 seed。
+         */
+        post: operations["previewDataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/datasets/{dataset_id}/builds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 构建历史（seq 倒序，游标分页） */
+        get: operations["listBuilds"];
+        put?: never;
+        /**
+         * 新建构建（冻结快照，为每个目标创建编译任务）
+         * @description 在一个事务内同步完成：冻结快照（当前 active 成员按 asset_id 升序，记录当前修订、内容哈希与审核状态；回收站中的成员不进入），
+         *     为每个目标写一个 queued 的编译运行与一个 compile 任务，返回 Build（201）。编译进度见各 CompileRun.job_id 指向的任务。
+         *     - target_ids 默认为全部目标；其中有不属于该数据集的目标：400；
+         *     - 数据集已归档、没有目标、没有 active 成员：409 `conflict`；
+         *     - 任一目标有 problems：409 `conflict`（details.target_id、details.problems），不创建任何东西；
+         *     - force：编译时不读取输出缓存（结果仍写入缓存）；
+         *     - 跟随最新版本的目标解析为此时的当前版本；render.tag_order 为 shuffle 且 shuffle_seed 为 null 时种子取 target_id，记在 CompileRun.resolved_seed。
+         */
+        post: operations["createBuild"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/builds/{build_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 构建详情（快照计数、各目标的运行与统计） */
+        get: operations["getBuild"];
+        put?: never;
+        post?: never;
+        /**
+         * @description 连同快照、编译运行、产物与导出记录删除，之后回收不再被引用的 blob；修补属于目标，保留（Patch.run_id 随之为 null）；
+         *     已经导出到磁盘的文件不动。seq 不复用。有 queued / running 的编译或导出任务时 409 `conflict`。
+         */
+        delete: operations["deleteBuild"];
+        options?: never;
+        head?: never;
+        /** 改标签与备注 */
+        patch: operations["patchBuild"];
+        trace?: never;
+    };
+    "/api/builds/{build_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 为已有构建补编译一个目标
+         * @description 用该构建冻结的快照编译构建之后才加入的目标。一个构建中每个目标至多一次运行：已有该目标的运行时 409 `conflict`
+         *     （需要重新编译时新建构建）。目标不属于该构建的数据集：400；目标有 problems（details.problems）或数据集已归档：409 `conflict`。
+         */
+        post: operations["createCompileRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/outputs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 产物表（按快照顺序即 asset_id 升序，游标分页）
+         * @description 运行未结束时只包含已处理的资源。各筛选条件取交集。
+         */
+        get: operations["listOutputs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/outputs/{asset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 产物详情（追踪、指纹、是否命中缓存、修补）
+         * @description 该运行中没有该资源的产物（不在快照中，或尚未处理）：404。
+         */
+        get: operations["getOutput"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/builds/{build_id}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 与另一个构建的对比摘要
+         * @description against 默认为同一数据集中 seq 小于本构建的最近一个构建；没有更早的构建且未提供 against：409 `conflict`。
+         *     against 属于其它数据集或等于本构建：400。产物的对比只包含两个构建中都有运行的目标。
+         */
+        get: operations["compareBuilds"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/builds/{build_id}/compare/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 对比的成员变化（按 asset_id 升序，游标分页）
+         * @description against 的规则同 compareBuilds。只列出有变化的成员。
+         */
+        get: operations["listBuildMemberChanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 两次运行的产物变化（按 asset_id 升序，游标分页）
+         * @description against 必须是同一目标的另一次运行，否则 400；不存在：404。只列出有变化的资源，比较的是最终文本（含修补）：
+         *     added 为本运行有文本、against 中没有（不在快照中或被跳过）；removed 相反；changed 为两边都有文本且不同。
+         */
+        get: operations["listOutputChanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{target_id}/patches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+            };
+            cookie?: never;
+        };
+        /** 目标的修补（按 asset_id 升序，游标分页） */
+        get: operations["listPatches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{target_id}/patches/{asset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * 写入修补（新建或替换）
+         * @description 修补是唯一允许人工写入任意文本的地方，按原样保存（不做词条规范化），单独计数。
+         *     基于 run_id 这次运行中该资源的产物写入：base_fingerprint 取该产物的输入指纹，该运行中的产物改为 patched；
+         *     写入时只改变 run_id 这次运行中的产物；之后编译的、所属构建 seq 不小于基线运行所属构建的运行按指纹应用
+         *     （指纹等于 base_fingerprint 时为 patched，否则修补过期）；更早的构建的运行（包括之后才补编译或重试的）不应用修补；已经完成的其它运行不变。
+         *     - run_id 必须是该目标对该资源最近一次的运行（PatchStaleIssue.run 的定义：构建顺序上最新、产生了非 skipped 产物的运行：在该目标的运行中取所属构建 seq 最大的（每个构建中一个目标至多一次运行）），
+         *       否则 409 `conflict`（details.run_id 为最近一次的运行）：修补的基线总是写入时最新的产物，较早的构建只读；
+         *     - run_id 不是该目标的运行：400；该运行中没有该资源的产物：404；该产物为 skipped：409 `conflict`；
+         *     - text 至多 65 536 字节（UTF-8），可以为空串。
+         */
+        put: operations["putPatch"];
+        post?: never;
+        /**
+         * 丢弃修补
+         * @description 该目标对该资源最近一次的运行中，产物回到编译结果（ok、patch = none）；其它运行中已经应用了它的产物不变（历史）：
+         *     仍为 patched、patch = applied，文本为当时的修补；修补在其中过期的产物改为 patch = none。
+         *     该资源在这个目标上的 patch_stale 问题随之自动解决。
+         */
+        delete: operations["deletePatch"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{target_id}/patches/{asset_id}/rebase": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 沿用修补（更新基线指纹）
+         * @description base_fingerprint 改为 run_id 这次运行中该资源的输入指纹，修补不再过期，该运行中的产物改为 patched；
+         *     该资源在这个目标上的 patch_stale 问题随之自动解决。修补不存在：404；其余规则同 putPatch（run_id 必须是最近一次的运行）。
+         */
+        post: operations["rebasePatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/exports/roots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 服务器上允许导出的根目录
+         * @description 总是包含 `<数据目录>/exports`，其余来自服务器配置 export_roots（与导入根目录相同的写法）。
+         *     桌面形态允许任意本地路径（以 Meta.mode 区分），列表中仍有 `<数据目录>/exports`。
+         */
+        get: operations["listExportRoots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 导出到服务器目录（以任务执行）
+         * @description - export 默认取目标上的设置；
+         *     - path 为服务器上的绝对路径，必须位于某个导出根目录之内（解析符号链接后判断），否则 403 `path_not_allowed`；
+         *       不在导出根目录之内的路径一律 403，不返回该路径的其它信息；
+         *       已存在且不是空目录、在根目录之内但不是目录：409 `conflict`（不覆盖已有文件）；
+         *       与一个 queued / running 的导出的路径相同、是它的上级或下级目录：409 `conflict`（details.export_id）；
+         *       任务开始执行时再检查一次目录（不存在或为空，或只有本次导出写入的文件），不满足时任务失败；
+         *     - 运行不是 done：409 `conflict`；
+         *     - 只导出 ok 与 patched 的产物，按快照顺序；资源已被清除的跳过（ExportResult.skipped）；图片原样复制，不用硬链接（I5）；
+         *     - 每个文件先写临时名再重命名；服务重启后续跑，覆盖未完成的临时文件。
+         *     返回导出记录（202），进度见 ExportRecord.job_id 指向的 export 任务。布局见 FolderExportParams 与 JsonlExportParams。
+         */
+        post: operations["createExport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/export.zip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 以 zip 流式下载导出
+         * @description 与 createExport 相同的布局（不含导出目录本身），逐个文件写进 zip 流（STORE，不压缩；超过 4 GiB 时使用 ZIP64），
+         *     不在服务器上落盘，不产生导出记录；中断后需要重新下载。资源已被清除的跳过（与 createExport 相同）。
+         *     不会给出不完整而看似正常的压缩包：生成途中运行被删除（删除了构建、目标或数据集），或未清除的资源的文件读不到时，
+         *     响应体中止（连接在压缩包写完之前关闭），客户端得到下载失败；导出任务中同样的情况为失败项。
+         *     不带任何导出参数时取目标上的设置；带 exporter 时导出参数全部由查询参数给出，未给出的取该导出器的默认值
+         *     （例如不给 subdir 即没有子目录，与目标上的设置无关）。只给其它参数而不给 exporter：400。
+         *     响应带 `Content-Disposition: attachment`：文件名由「<数据集名> #<seq> <目标名>」按 getOriginal 下载文件名规则的第 1–3、5 步生成，
+         *     再加 `.zip`。运行不是 done：409 `conflict`。
+         */
+        get: operations["downloadExportZip"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 导出记录（按 created_at 倒序，游标分页） */
+        get: operations["listExports"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/exports/{export_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                export_id: components["parameters"]["ExportIdPath"];
+            };
+            cookie?: never;
+        };
+        get: operations["getExport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -1454,6 +2150,14 @@ export interface components {
          *     - near_duplicate：与已有词条只差大小写或空格/下划线（details.term_ids）；
          *     - conflict：因实体关联而冲突时（createEntity、patchEntity、patchTerm、addEquivalence）带 details.entity_id；
          *     - model_unavailable：模型文件或推理运行库不可用（details.problem 为 ModelProblem）；也用作任务与任务项的错误码。
+         *     M3 新增用法：
+         *     - revision_conflict：保存 profile 版本时 expected_version 不是当前版本（details.current_revision 为当前版本）；
+         *     - invalid_request：profile 配置或目标的绑定不合法时带 details.pointer（JSON Pointer，指向出错的字段）。配置的错误相对于 ProfileConfig 本身
+         *       （如 `/delete/2/entities/0`；createProfile、saveProfileVersion 与 previewDataset 的 profile 形式相同）；绑定的错误为 `/bindings/<参数名>`
+         *       （createTarget、patchTarget、previewDataset 的 profile 形式）；
+         *     - conflict：预览、构建、补编译因目标的问题被拒绝时带 details.problems（TargetProblem 数组），构建时另带 details.target_id；
+         *       删除被引用的 profile 时带 details.target_id 或 details.run_id；
+         *     - path_not_allowed：导出路径不在导出根目录之内。
          * @enum {string}
          */
         ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "internal";
@@ -1515,7 +2219,7 @@ export interface components {
             tags_preview: string[];
             /** @description status=pending 的提议数 */
             pending_proposals: number;
-            /** @description 该资源 open 的问题数（M2b 中只有 pending_proposals 关联到资源，所以为 0 或 1） */
+            /** @description 该资源 open 的问题数（只有 pending_proposals 关联到资源，所以为 0 或 1；patch_stale 属于目标的产物，不计入） */
             issue_count: number;
         };
         /** @description AssetSummary 的全部字段，加上 sources 与 collections。与 AssetSummary 的同名字段含义完全相同，修改时两处同步。 */
@@ -1591,10 +2295,20 @@ export interface components {
             tags_exclude?: components["schemas"]["TermName"][];
             /** @description true 只包含有待审提议的资源；false 只包含没有的 */
             has_pending_proposals?: boolean;
-            /** @description true 只包含有 open 问题的资源（M2b 中即 pending_proposals 问题）；false 只包含没有的 */
+            /** @description true 只包含有 open 问题的资源（即 pending_proposals 问题；patch_stale 属于目标的产物，不计入）；false 只包含没有的 */
             has_issues?: boolean;
             /** @description 只包含该抽检批次的成员（批次不存在时不命中任何资源；已清除的成员不算，清除后再导入的同一文件也不算） */
             review_batch?: components["schemas"]["AssetBatchFilter"];
+            /** @description 只包含该数据集的成员（数据集不存在时不命中任何资源） */
+            dataset_id?: components["schemas"]["Ulid"];
+            /** @description true 只包含基准有词条的资源；false 只包含没有的（含从未提交过的） */
+            has_tags?: boolean;
+            /** @description true 只包含基准有 NL 的资源；false 只包含没有的 */
+            has_nl?: boolean;
+            /** @description true 只包含基准有区域条目的资源；false 只包含没有的 */
+            has_items?: boolean;
+            /** @description true 只包含基准有分级的资源；false 只包含没有的 */
+            has_rating?: boolean;
             imported_after?: components["schemas"]["Timestamp"];
             imported_before?: components["schemas"]["Timestamp"];
             min_width?: number;
@@ -1718,7 +2432,7 @@ export interface components {
             received: number;
         };
         /** @enum {string} */
-        JobKind: "import" | "trash_purge" | "annotate" | "review_promote" | "review_revoke" | "term_unify";
+        JobKind: "import" | "trash_purge" | "annotate" | "review_promote" | "review_revoke" | "term_unify" | "compile" | "export";
         /**
          * @description done 表示处理结束，可能含失败项（progress.failed > 0，界面归入「失败」组）；
          *     failed 表示任务整体失败（例如路径不可读），见 error。
@@ -1780,14 +2494,14 @@ export interface components {
             /** @description 本次运行因自动填充而新建的资源库词条数（分类取自模型的参考词库，不在其中的为 unknown） */
             new_terms: number;
         };
-        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"] | components["schemas"]["ReviewBatchJobResult"] | components["schemas"]["TermUnifyResult"];
+        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"] | components["schemas"]["ReviewBatchJobResult"] | components["schemas"]["TermUnifyResult"] | components["schemas"]["CompileResult"] | components["schemas"]["ExportResult"];
         Job: {
             job_id: components["schemas"]["Ulid"];
             kind: components["schemas"]["JobKind"];
             /**
              * @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
              *     annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
-             *     review_promote / review_revoke：批次标题。term_unify：代表词条的名称。
+             *     review_promote / review_revoke：批次标题。term_unify：代表词条的名称。compile 与 export：`<数据集名> · <目标名>`。
              */
             subject: string | null;
             status: components["schemas"]["JobStatus"];
@@ -1805,6 +2519,7 @@ export interface components {
              * @description 调用 retry 是否有意义：status=failed 的任务，或含有可重试失败项的已结束任务为 true。
              *     只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
              *     annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
+             *     被取消的 compile 与 export 任务为 true（重试时继续处理剩余的项）。
              */
             retryable: boolean;
             /** @description 结束后的结构化结果；界面文案由前端生成 */
@@ -1819,11 +2534,11 @@ export interface components {
         };
         JobItem: {
             item_key: string;
-            /** @description 如文件的相对路径；annotate 为资源标题 */
+            /** @description 如文件的相对路径；annotate、compile 与 export 为资源标题（已清除的资源为空串） */
             label: string;
             status: components["schemas"]["JobItemStatus"];
             error: components["schemas"]["JobError"] | null;
-            /** @description 导入成功后对应的资源；annotate 为被标注的资源 */
+            /** @description 导入成功后对应的资源；annotate 为被标注的资源；compile 与 export 为对应的快照条目的资源 */
             asset_id: components["schemas"]["AssetId"] | null;
         };
         JobItemPage: {
@@ -2749,14 +3464,17 @@ export interface components {
             verdicts?: components["schemas"]["BatchVerdict"][];
         };
         /**
-         * @description M2b 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
+         * @description M2b 与 M3 实现的类型（docs/02 §6 的其余类型随对应的里程碑加入）：
          *     - pending_proposals（自动）：active 资源的基准为 verified 或 sampled，且有待审提议；条件消失时自动解决；
          *     - unknown_terms（自动）：分类为 unknown、且 usage > 0 的资源库词条（每个词条一个问题）；改分类或 usage 降为 0 时自动解决；
          *     - batch_failed（手动）：抽检批次未通过；只能手动解决或忽略；
-         *     - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略。
+         *     - batch_defects（自动开、手动处理）：通过的批次事后缺陷数 ≥ 3 且缺陷率超过 defect_threshold；批次撤销时自动解决，否则手动忽略；
+         *     - patch_stale（自动，M3）：某个目标上的修补存在，且该目标最近一次编译了该资源的运行中，输入指纹不等于修补的 base_fingerprint
+         *       （基准、profile、绑定或相关词表变化之后）；每个「目标 × 资源」一个问题。rebase、丢弃修补，或删除目标、构建、数据集使条件消失时自动解决。
+         *       它属于目标的产物，不计入资源的 issue_count 与 AssetFilter.has_issues。
          * @enum {string}
          */
-        IssueKind: "pending_proposals" | "unknown_terms" | "batch_failed" | "batch_defects";
+        IssueKind: "pending_proposals" | "unknown_terms" | "batch_failed" | "batch_defects" | "patch_stale";
         /** @enum {string} */
         IssueStatus: "open" | "resolved" | "dismissed";
         PendingProposalsIssue: {
@@ -2831,7 +3549,39 @@ export interface components {
             defect_rate: number;
             defect_threshold: number;
         };
-        Issue: components["schemas"]["PendingProposalsIssue"] | components["schemas"]["UnknownTermsIssue"] | components["schemas"]["BatchFailedIssue"] | components["schemas"]["BatchDefectsIssue"];
+        /** @description 目标、数据集或运行被删除后（问题已由系统解决），dataset、target、run 为问题打开时的值 */
+        PatchStaleIssue: {
+            issue_id: components["schemas"]["Ulid"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "patch_stale";
+            status: components["schemas"]["IssueStatus"];
+            resolved_by: ("system" | "human") | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            closed_at: components["schemas"]["Timestamp"] | null;
+            dataset: components["schemas"]["DatasetRef"];
+            target: components["schemas"]["TargetRef"];
+            asset: {
+                asset_id: components["schemas"]["AssetId"];
+                /** @description 资源已被清除时为空串 */
+                title: string;
+                purged: boolean;
+            };
+            /**
+             * @description 该目标最近一次编译了该资源、修补在其中过期的运行（「打开」进入该运行的产物详情）。「最近一次」按构建顺序：
+             *     该目标的运行中，所属构建 seq 最大、对该资源产生了非 skipped 产物的那次（资源被跳过的运行不涉及修补；补编译到较早构建上的运行
+             *     不会成为最近一次，无论它何时创建）
+             */
+            run: {
+                run_id: components["schemas"]["Ulid"];
+                build_id: components["schemas"]["Ulid"];
+                build_seq: number;
+            };
+        };
+        Issue: components["schemas"]["PendingProposalsIssue"] | components["schemas"]["UnknownTermsIssue"] | components["schemas"]["BatchFailedIssue"] | components["schemas"]["BatchDefectsIssue"] | components["schemas"]["PatchStaleIssue"];
         IssuePage: {
             items: components["schemas"]["Issue"][];
             next_cursor: string | null;
@@ -2841,6 +3591,7 @@ export interface components {
             unknown_terms: number;
             batch_failed: number;
             batch_defects: number;
+            patch_stale: number;
         };
         IssueStats: {
             /** @description 顶栏与导航显示的计数 */
@@ -2874,7 +3625,901 @@ export interface components {
         IssueActionRequest: {
             selection: components["schemas"]["IssueSelection"];
         };
-        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"];
+        /** @description 参数名；在规则中写作 `${name}` */
+        ParamName: string;
+        /** @description 对参数的引用 `${name}`，只能作为数组中的一整个元素出现 */
+        ParamRef: string;
+        ParamDecl: {
+            /**
+             * @description string 为文本（用于 constant.tokens）；entity 为实体（用于 entity_intrinsics.entities），绑定值为 entity_id
+             * @enum {string}
+             */
+            type: "string" | "entity";
+            /**
+             * @description 必填参数必须绑定（string 参数不能为空串），否则目标有 problems。可选参数可以不绑定；
+             *     string 参数未绑定或为空串时，引用它的 token 不输出（例如没有触发词）；entity 参数未绑定时，它在 entities 中的元素不生效
+             * @default false
+             */
+            required: boolean;
+            description?: string | null;
+        };
+        /**
+         * @description 参数名 → 取值：string 参数为文本，entity 参数为 entity_id。
+         *     创建与修改目标时，绑定未声明的参数、entity 参数的值不是 ULID：400；profile 换版本后不再声明的参数被忽略（不进入指纹）。
+         */
+        Bindings: {
+            [key: string]: string;
+        };
+        /**
+         * @description 编译配置 descrit.profile.v1（docs/03 §2），这里只含 M3 实现的部分。nl / mixed / json 格式、plugin 规则、bucket 插入、
+         *     nl_deletion、translation、checks 不在本 schema 中，按不合法处理（400），随对应的里程碑加入。
+         *     - 服务端保存前补全默认值并规范化；config_hash 为补全后规范 JSON 的 SHA-256；返回的 config 总是补全后的形式；
+         *     - 参数：`${name}` 只能作为数组中的一整个元素出现，并且类型与位置相符：constant.tokens 中引用 string 参数，
+         *       entity_intrinsics.entities 中引用 entity 参数。引用未声明的参数、类型与位置不符、`${` 出现在其它位置：400（details.pointer）。
+         *       「其它位置」指进入编译的字符串：constant.tokens 中不是整个元素的、terms、map 的值、separator、shuffle_seed；
+         *       规则的 label 与参数的 description 是界面文字，不检查；
+         *     - 规则按数组下标编号，追踪按下标引用；enabled 为 false 的规则不生效，编号不变；
+         *     - 删除集 D 为各条启用的删除规则结果的并集；结构删除只从基准中去掉 D 中的词条与条目（只删不增，I3）；
+         *     - 规则与命名基准引用的实体、参考词库在保存时不要求存在（profile 是模板），由目标的 problems 与构建时检查。
+         */
+        ProfileConfig: {
+            /** @constant */
+            schema: "descrit.profile.v1";
+            /** @default {} */
+            params: {
+                [key: string]: components["schemas"]["ParamDecl"];
+            };
+            admission: components["schemas"]["ProfileAdmission"];
+            /** @default [] */
+            delete: components["schemas"]["DeleteRule"][];
+            /** @default [] */
+            insert: components["schemas"]["InsertRule"][];
+            render: components["schemas"]["ProfileRender"];
+        };
+        /** @description 准入依次判断审核状态 → 分级 → 必需字段，第一个不满足的作为跳过原因（SkipReason）。 */
+        ProfileAdmission: {
+            /**
+             * @description 准入的审核状态集合（取代 docs/03 的 min_review_state：draft 与 derived 没有先后）。
+             *     可以包含 empty、draft、derived，用于需要编译未标注或未审核的图的特殊情况：这些资源照常编译，
+             *     产物带警告（empty 为 unannotated，draft / derived 为 unreviewed）并单独计数
+             */
+            review_states: components["schemas"]["ReviewState"][];
+            /**
+             * @description null 不限制；数组时没有分级或分级不在其中的资源跳过（rating）
+             * @default null
+             */
+            ratings: components["schemas"]["Rating"][] | null;
+            /**
+             * @description - tags：产物必须有内容词条：基准没有词条的跳过（missing_tags），删除之后没有内容词条的也跳过（empty_output，插入的 token 不算内容）；
+             *       不含 tags 时照常输出（可能只有插入的 token，也可能为空串），带 empty_content 警告；
+             *     - nl / items：基准没有 NL / 区域条目的跳过（missing_nl / missing_items）
+             * @default []
+             */
+            require: ("tags" | "nl" | "items")[];
+        };
+        DeleteRule: components["schemas"]["CategoryDeleteRule"] | components["schemas"]["EntityIntrinsicsDeleteRule"] | components["schemas"]["TermsDeleteRule"] | components["schemas"]["ItemLabelsDeleteRule"];
+        /** @description 删除分类在 categories 中的词条（按编译时词条的分类） */
+        CategoryDeleteRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "category";
+            categories: components["schemas"]["TermCategory"][];
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        /**
+         * @description 删除这些实体的固有属性词条（与固有属性词条同一等价类的词条都算）；include_identity 时连同身份词条（同样按等价类）。
+         *     entities 为 "present" 时指画面中出现的实体：有身份词条（按等价类）出现在 tags 中的实体；区域条目的 entity 在 M3 中不存储。
+         *     列表中的元素为 entity_id 或 entity 参数的引用；未绑定的可选参数不生效。
+         */
+        EntityIntrinsicsDeleteRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "entity_intrinsics";
+            entities: "present" | (components["schemas"]["Ulid"] | components["schemas"]["ParamRef"])[];
+            /** @default false */
+            include_identity: boolean;
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        /**
+         * @description 名称按词条名或别名解析（无法解析的名称不命中）；删除与之同一等价类的词条。expand_implied 时再删除（直接或间接）
+         *     蕴含它们的词条，例如删 long_hair 时连带删 very_long_hair；蕴含在等价类之间计算（与 AssetFilter.tags_include 相同）。
+         *     terms 中不能引用参数。
+         */
+        TermsDeleteRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "terms";
+            terms: components["schemas"]["TermName"][];
+            /** @default true */
+            expand_implied: boolean;
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        /**
+         * @description 删除这些类型的区域条目。with_grounded_terms 时再删除只关联在被删条目上的词条：一个词条关联到的条目全部在删除集 D 的条目中
+         *     （D 为所有启用的 item_labels 规则删除的条目的并集，与规则顺序无关），并且其中至少一个是本规则删除的，就由本规则删除；
+         *     没有关联到任何条目的词条不算。例如一个词条只关联在一个 watermark 条目和一个 censor 条目上，两者分别由两条规则删除时，
+         *     这个词条被删除，追踪中记为开启了 with_grounded_terms 的那些规则删除。
+         */
+        ItemLabelsDeleteRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "item_labels";
+            labels: components["schemas"]["ItemLabel"][];
+            /** @default false */
+            with_grounded_terms: boolean;
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        InsertRule: components["schemas"]["ConstantInsertRule"] | components["schemas"]["MapInsertRule"];
+        /**
+         * @description head 在全部内容词条之前，tail 在之后；同一位置的多个插入按规则顺序与 tokens 顺序
+         * @enum {string}
+         */
+        InsertPosition: "head" | "tail";
+        /**
+         * @description 插入写死的 token，按写法原样输出（不做下划线转换与括号转义），不参与排序与子集检查。
+         *     元素可以是 string 参数的引用（如触发词 `${trigger}`）；参数未绑定或为空串时该元素不输出。
+         */
+        ConstantInsertRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "constant";
+            tokens: string[];
+            position: components["schemas"]["InsertPosition"];
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        /** @description 按基准字段映射为 token（M3 只有分级）；基准没有分级、或映射中没有该分级时不插入。输出规则同 constant。 */
+        MapInsertRule: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "map";
+            /** @constant */
+            field: "rating";
+            map: {
+                general?: string;
+                sensitive?: string;
+                questionable?: string;
+                explicit?: string;
+            };
+            position: components["schemas"]["InsertPosition"];
+            /** @default true */
+            enabled: boolean;
+            label?: string | null;
+        };
+        /**
+         * @description 渲染依次为：改名 → 排序 → 字符转换 → 去重 → 以 separator 连接。
+         *     - 改名：已弃用且有替代的词条换成替代词条（沿替代链，遇到环时停在环前）；再按命名基准换名；
+         *     - 字符转换只作用于输出，基准中的词条不变；带 verbatim 特征的词条与插入的 token 不做任何转换；
+         *     - 去重：转换后文本相同的 token 只保留第一个（插入的 token 也参与；开头的插入排在最前，所以与内容词条相同时保留插入的那个），记在追踪中。
+         */
+        ProfileRender: {
+            /**
+             * @description M3 只有 tags；nl / mixed / json 随 M4 加入
+             * @constant
+             */
+            format: "tags";
+            /**
+             * @description 输出命名基准：参考词库的 ID（与是否启用无关）。渲染前，每个词条换成它所在等价组中该参考词库的成员名，没有时保持原样，不丢弃。
+             *     null 表示用资源库词表的名称
+             * @default null
+             */
+            target_vocabulary: components["schemas"]["Ulid"] | null;
+            /**
+             * @description baseline 按基准中的人工排序；category 按 character → copyright → artist → general → meta → unknown，同类保持基准顺序；
+             *     shuffle 按 sha256(种子 ‖ "\n" ‖ asset_id ‖ "\n" ‖ 改名后的名称) 的十六进制升序（不用伪随机数生成器，任何实现都能复现）。
+             *     插入的 token 不参与排序
+             * @default baseline
+             * @enum {string}
+             */
+            tag_order: "baseline" | "category" | "shuffle";
+            /**
+             * @description null 时取目标的 target_id（同一目标的各次构建相同，缓存与修补不会因为重新构建而失效），记在 CompileRun.resolved_seed；
+             *     要换一种顺序就填写种子。预览时用预览的 seed
+             * @default null
+             */
+            shuffle_seed: string | null;
+            /**
+             * @description space 把 `_` 换成空格
+             * @default keep
+             * @enum {string}
+             */
+            underscore: "keep" | "space";
+            /**
+             * @description true 把 `(` `)` 换成 `\(` `\)`，避免被当成权重语法
+             * @default false
+             */
+            escape_parens: boolean;
+            /** @default , */
+            separator: string;
+        };
+        ProfileRef: {
+            profile_id: components["schemas"]["Ulid"];
+            name: string;
+            current_version: number;
+        };
+        ProfileListItem: {
+            profile_id: components["schemas"]["Ulid"];
+            name: string;
+            current_version: number;
+            /** @description 当前版本声明的参数 */
+            params: {
+                [key: string]: components["schemas"]["ParamDecl"];
+            };
+            /** @description 引用它的目标数 */
+            target_count: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        ProfileList: {
+            items: components["schemas"]["ProfileListItem"][];
+        };
+        Profile: {
+            profile_id: components["schemas"]["Ulid"];
+            name: string;
+            current_version: number;
+            /** @description 当前版本的配置（补全默认值后的形式） */
+            config: components["schemas"]["ProfileConfig"];
+            config_hash: components["schemas"]["Sha256Hex"];
+            target_count: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        ProfileCreate: {
+            /** @description 去掉首尾空白；唯一 */
+            name: string;
+            config: components["schemas"]["ProfileConfig"];
+        };
+        ProfilePatch: {
+            name: string;
+        };
+        ProfileVersionCreate: {
+            config: components["schemas"]["ProfileConfig"];
+            /** @description 编辑所基于的版本，必须是当前版本 */
+            expected_version: number;
+        };
+        ProfileVersion: {
+            profile_id: components["schemas"]["Ulid"];
+            version: number;
+            config: components["schemas"]["ProfileConfig"];
+            config_hash: components["schemas"]["Sha256Hex"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        ProfileVersionSummary: {
+            version: number;
+            config_hash: components["schemas"]["Sha256Hex"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        ProfileVersionPage: {
+            items: components["schemas"]["ProfileVersionSummary"][];
+            next_cursor: string | null;
+        };
+        ProfilePreset: {
+            /** @description 稳定的标识，如 booru_tags（「booru tags · 通用」）、character_lora（「角色 LoRA · booru」） */
+            preset_id: string;
+            name: string;
+            config: components["schemas"]["ProfileConfig"];
+        };
+        ProfilePresetList: {
+            items: components["schemas"]["ProfilePreset"][];
+        };
+        /** @description SHA-256 小写十六进制（配置哈希、输入指纹） */
+        Sha256Hex: string;
+        /**
+         * @description archived 只是隐藏：不能新建构建与补编译，其余照常
+         * @enum {string}
+         */
+        DatasetStatus: "active" | "archived";
+        DatasetRef: {
+            dataset_id: components["schemas"]["Ulid"];
+            name: string;
+        };
+        DatasetListItem: {
+            dataset_id: components["schemas"]["Ulid"];
+            name: string;
+            description: string | null;
+            status: components["schemas"]["DatasetStatus"];
+            /** @description active 成员数 */
+            member_count: number;
+            target_count: number;
+            /** @description seq 最大的构建 */
+            latest_build: components["schemas"]["Build"] | null;
+            /** @description 该数据集各目标 open 的 patch_stale 问题数 */
+            open_patch_stale: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        DatasetPage: {
+            items: components["schemas"]["DatasetListItem"][];
+            next_cursor: string | null;
+        };
+        Dataset: {
+            dataset_id: components["schemas"]["Ulid"];
+            name: string;
+            description: string | null;
+            status: components["schemas"]["DatasetStatus"];
+            /** @description active 成员数（进入新构建的成员） */
+            member_count: number;
+            /** @description 在回收站中的成员数：留在成员列表中，但不进入新的构建、不计入漏斗；恢复后回来，清除时从列表中移除 */
+            trashed_member_count: number;
+            /** @description 按 name 升序 */
+            targets: components["schemas"]["Target"][];
+            latest_build: components["schemas"]["Build"] | null;
+            open_patch_stale: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        DatasetCreate: {
+            /** @description 去掉首尾空白；唯一 */
+            name: string;
+            description?: string | null;
+            /** @description 初始成员（取其结果中 status=active 的资源）；不提供时为空数据集 */
+            selection?: components["schemas"]["Selection"];
+        };
+        DatasetPatch: {
+            name?: string;
+            description?: string | null;
+            status?: components["schemas"]["DatasetStatus"];
+        };
+        TargetRef: {
+            target_id: components["schemas"]["Ulid"];
+            name: string;
+        };
+        /**
+         * @description 目标不能预览与构建的原因：
+         *     - missing_param：必填参数没有绑定（string 参数为空串也算）；
+         *     - invalid_binding：绑定的值与参数类型不符（例如 profile 换版本后参数类型改变）；
+         *     - entity_not_found：规则或绑定引用的实体不存在；
+         *     - vocabulary_not_found：render.target_vocabulary 指向的参考词库不存在。
+         */
+        TargetProblem: {
+            /** @enum {string} */
+            kind: "missing_param" | "invalid_binding" | "entity_not_found" | "vocabulary_not_found";
+            /** @description 相关的参数名 */
+            param: string | null;
+            entity_id: components["schemas"]["Ulid"] | null;
+            vocabulary_id: components["schemas"]["Ulid"] | null;
+        };
+        Target: {
+            target_id: components["schemas"]["Ulid"];
+            dataset_id: components["schemas"]["Ulid"];
+            /** @description 如「booru」；在数据集内唯一 */
+            name: string;
+            profile: components["schemas"]["ProfileRef"];
+            /** @description 固定的版本；null 表示跟随最新版本 */
+            profile_version: number | null;
+            /** @description 现在预览或构建会使用的版本 */
+            resolved_version: number;
+            bindings: components["schemas"]["Bindings"];
+            export: components["schemas"]["ExportSpec"];
+            /** @description 按 resolved_version 检查；非空时不能预览与构建 */
+            problems: components["schemas"]["TargetProblem"][];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        TargetCreate: {
+            name: string;
+            profile_id: components["schemas"]["Ulid"];
+            /** @description null（默认）跟随最新版本 */
+            profile_version?: number | null;
+            /** @description 默认为空 */
+            bindings?: components["schemas"]["Bindings"];
+            /** @description 默认 `{exporter: builtin:folder}` */
+            export?: components["schemas"]["ExportSpec"];
+        };
+        TargetPatch: {
+            name?: string;
+            profile_id?: components["schemas"]["Ulid"];
+            profile_version?: number | null;
+            /** @description 整体替换 */
+            bindings?: components["schemas"]["Bindings"];
+            export?: components["schemas"]["ExportSpec"];
+        };
+        TargetFunnel: {
+            target_id: components["schemas"]["Ulid"];
+            /** @description 计数所用的版本 */
+            profile_version: number;
+            /** @description 审核状态在 review_states 中的成员数 */
+            state_ok: number;
+            /** @description 同时满足分级的成员数 */
+            rating_ok: number;
+            /** @description 同时满足必需字段的成员数，即可编译的成员数（删除之后的 empty_output 不在其中） */
+            admitted: number;
+            /** @description admitted 中审核状态为 empty 的数量（产物会带 unannotated 警告） */
+            unannotated: number;
+            /** @description admitted 中审核状态为 draft 或 derived 的数量 */
+            unreviewed: number;
+        };
+        DatasetFunnel: {
+            /** @description active 成员数 */
+            members: number;
+            /** @description 顺序同 Dataset.targets */
+            targets: components["schemas"]["TargetFunnel"][];
+        };
+        /**
+         * @description review_state / rating / missing_*：准入未通过（依次判断，取第一个）；
+         *     empty_output：require 含 tags，删除之后没有内容词条
+         * @enum {string}
+         */
+        SkipReason: "review_state" | "rating" | "missing_tags" | "missing_nl" | "missing_items" | "empty_output";
+        /**
+         * @description unannotated：审核状态为 empty；unreviewed：审核状态为 draft 或 derived；
+         *     empty_content：require 不含 tags，产物没有内容词条（只有插入的 token，或为空串）
+         * @enum {string}
+         */
+        OutputWarning: "unannotated" | "unreviewed" | "empty_content";
+        SkipCounts: {
+            review_state: number;
+            rating: number;
+            missing_tags: number;
+            missing_nl: number;
+            missing_items: number;
+            empty_output: number;
+        };
+        WarningCounts: {
+            unannotated: number;
+            unreviewed: number;
+            empty_content: number;
+        };
+        TraceRename: {
+            /**
+             * @description deprecated 为弃用词条换成替代词条；target_vocabulary 为按命名基准换成参考词库的成员名
+             * @enum {string}
+             */
+            reason: "deprecated" | "target_vocabulary";
+            from: string;
+            to: string;
+        };
+        TraceTag: {
+            /** @description 基准中的名称 */
+            name: string;
+            /** @description 删除它的规则（ProfileConfig.delete 的下标，升序）；为空表示保留 */
+            deleted_by: number[];
+            /** @description 依次应用的改名 */
+            renamed: components["schemas"]["TraceRename"][];
+            /** @description 实际改变了文本的字符转换 */
+            transforms: ("underscore" | "escape_parens")[];
+            /** @description 带 verbatim 特征，因此没有做字符转换；只在本次渲染配置了字符转换（underscore 或 escape_parens）时记录，没有字符转换时总是 false */
+            verbatim: boolean;
+            /** @description 转换后与前面的 token 相同而被去掉 */
+            deduplicated: boolean;
+            /** @description 渲染后的文本；删除时为 null */
+            output: string | null;
+            /** @description 在最终 token 序列中的位置（从 0 开始，含插入的 token）；删除或去重时为 null */
+            output_index: number | null;
+        };
+        TraceItem: {
+            id: string;
+            label: components["schemas"]["ItemLabel"];
+            /** @description 删除它的规则下标；为空表示保留 */
+            deleted_by: number[];
+        };
+        TraceInsert: {
+            token: string;
+            /** @description ProfileConfig.insert 的下标 */
+            rule: number;
+            position: components["schemas"]["InsertPosition"];
+            deduplicated: boolean;
+            output_index: number | null;
+        };
+        /**
+         * @description 一个资源的编译追踪，预览与产物详情共用。前端按它画 diff：删除标红删除线、插入标绿、保留为中性色，
+         *     改名与字符转换用单独的标记。只记录编译结果，修补见 OutputDetail。
+         */
+        CompileTrace: {
+            /** @description 编译所用的基准修订（从未提交过的资源为 0） */
+            revision: number;
+            review_state: components["schemas"]["ReviewState"];
+            skip_reason: components["schemas"]["SkipReason"] | null;
+            /** @description 按基准 tags 的顺序；准入未通过时为空数组 */
+            tags: components["schemas"]["TraceTag"][];
+            /** @description 按基准 items 的顺序；准入未通过时为空数组 */
+            items: components["schemas"]["TraceItem"][];
+            inserted: components["schemas"]["TraceInsert"][];
+            /** @description 编译得到的文本；跳过时为 null */
+            text: string | null;
+            warnings: components["schemas"]["OutputWarning"][];
+        };
+        /** @description target_id 与 profile 恰好提供一个 */
+        DatasetPreviewRequest: {
+            target_id?: components["schemas"]["Ulid"];
+            /** @description 尚未保存的配置与绑定（profile 编辑器中边改边看） */
+            profile?: {
+                config: components["schemas"]["ProfileConfig"];
+                bindings?: components["schemas"]["Bindings"];
+            };
+            /** @default 50 */
+            sample_size: number;
+            /** @description 默认为数据集 ID；换一组样本时由界面给新种子 */
+            seed?: string;
+            /** @description 只在这些资源中取样（不是 active 成员的忽略） */
+            asset_ids?: components["schemas"]["AssetId"][];
+        };
+        PreviewSample: {
+            asset_id: components["schemas"]["AssetId"];
+            title: string;
+            trace: components["schemas"]["CompileTrace"];
+        };
+        DatasetPreview: {
+            seed: string;
+            sample_size: number;
+            /** @description 参与取样的成员数 */
+            candidates: number;
+            /** @description target_id 形式时为解析到的版本；profile 形式时为 null */
+            profile_version: number | null;
+            /** @description 按取样顺序 */
+            samples: components["schemas"]["PreviewSample"][];
+            skipped: components["schemas"]["SkipCounts"];
+            warnings: components["schemas"]["WarningCounts"];
+        };
+        BuildRef: {
+            build_id: components["schemas"]["Ulid"];
+            seq: number;
+            label: string | null;
+        };
+        /** @enum {string} */
+        CompileRunStatus: "queued" | "running" | "done" | "failed" | "cancelled";
+        RunStats: {
+            /** @description 快照条目数（本次运行要处理的资源数） */
+            members: number;
+            /** @description 已处理的资源数（含跳过与失败） */
+            processed: number;
+            ok: number;
+            patched: number;
+            skipped: components["schemas"]["SkipCounts"];
+            /** @description 失败的资源数（C1 断言失败等实现错误） */
+            failed: number;
+            cache_hits: number;
+            /** @description 修补过期、产物使用编译结果的资源数 */
+            patch_stale: number;
+            /** @description 只计 ok 与 patched 的产物 */
+            warnings: components["schemas"]["WarningCounts"];
+            /** @description patched / (ok + patched)；没有产物时为 null */
+            patch_rate: number | null;
+        };
+        CompileRun: {
+            run_id: components["schemas"]["Ulid"];
+            build_id: components["schemas"]["Ulid"];
+            target_id: components["schemas"]["Ulid"];
+            target_name: string;
+            profile_id: components["schemas"]["Ulid"];
+            /** @description 本次使用的版本（跟随最新时为创建运行时的当前版本） */
+            profile_version: number;
+            bindings: components["schemas"]["Bindings"];
+            compiler_version: string;
+            /** @description tag_order 为 shuffle 时使用的种子 */
+            resolved_seed: string | null;
+            /** @description 不读取输出缓存 */
+            force: boolean;
+            status: components["schemas"]["CompileRunStatus"];
+            /** @description compile 任务；任务记录被移除后为 null */
+            job_id: components["schemas"]["Ulid"] | null;
+            stats: components["schemas"]["RunStats"];
+            created_at: components["schemas"]["Timestamp"];
+            finished_at: components["schemas"]["Timestamp"] | null;
+        };
+        CompileRunCreate: {
+            target_id: components["schemas"]["Ulid"];
+            /** @default false */
+            force: boolean;
+        };
+        Build: {
+            build_id: components["schemas"]["Ulid"];
+            dataset_id: components["schemas"]["Ulid"];
+            /** @description 数据集内递增，不复用 */
+            seq: number;
+            label: string | null;
+            note: string | null;
+            /** @description 快照的成员数 */
+            member_count: number;
+            /** @description 快照中资源已被清除的数量（产物仍可读，导出时跳过） */
+            purged_count: number;
+            /** @description 按目标名升序 */
+            runs: components["schemas"]["CompileRun"][];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        BuildPage: {
+            items: components["schemas"]["Build"][];
+            next_cursor: string | null;
+        };
+        BuildCreate: {
+            label?: string | null;
+            note?: string | null;
+            /** @description 默认为全部目标 */
+            target_ids?: components["schemas"]["Ulid"][];
+            /**
+             * @description 强制重编译：不读取输出缓存
+             * @default false
+             */
+            force: boolean;
+        };
+        BuildPatch: {
+            label?: string | null;
+            note?: string | null;
+        };
+        /**
+         * @description patched 为产物使用了修补的文本
+         * @enum {string}
+         */
+        OutputStatus: "ok" | "skipped" | "patched";
+        /**
+         * @description none：没有作用于本次运行的修补（资源被跳过时也是 none）；applied：产物使用了修补（status=patched）；
+         *     stale：修补存在但输入指纹与 base_fingerprint 不同，产物为编译结果
+         * @enum {string}
+         */
+        PatchState: "none" | "applied" | "stale";
+        OutputSummary: {
+            asset_id: components["schemas"]["AssetId"];
+            /** @description 资源已被清除时为空串 */
+            title: string;
+            /** @description 资源已从回收站清除：冻结的产物仍可读，导出时跳过 */
+            purged: boolean;
+            status: components["schemas"]["OutputStatus"];
+            skip_reason: components["schemas"]["SkipReason"] | null;
+            /** @description 最终文本（编译结果或修补）；跳过时为 null */
+            text: string | null;
+            patch: components["schemas"]["PatchState"];
+            /** @description 只有 ok 与 patched 的产物带警告；skipped（含 empty_output）为空数组 */
+            warnings: components["schemas"]["OutputWarning"][];
+        };
+        OutputPage: {
+            items: components["schemas"]["OutputSummary"][];
+            next_cursor: string | null;
+            /** @description 满足筛选条件的总数 */
+            total: number;
+        };
+        OutputDetail: {
+            asset_id: components["schemas"]["AssetId"];
+            title: string;
+            purged: boolean;
+            status: components["schemas"]["OutputStatus"];
+            skip_reason: components["schemas"]["SkipReason"] | null;
+            /** @description 最终文本（编译结果或修补） */
+            text: string | null;
+            /** @description 编译得到的文本（不含修补）；跳过时为 null */
+            compiled_text: string | null;
+            patch: components["schemas"]["PatchState"];
+            warnings: components["schemas"]["OutputWarning"][];
+            input_fingerprint: components["schemas"]["Sha256Hex"];
+            /** @description 本次运行的结果取自输出缓存 */
+            cache_hit: boolean;
+            trace: components["schemas"]["CompileTrace"];
+            /** @description 该目标上该资源当前的修补（可能作用于之后的运行）；没有时为 null */
+            patch_record: components["schemas"]["Patch"] | null;
+            /**
+             * @description 该目标对该资源最近一次的运行（定义同 PatchStaleIssue.run：构建顺序上最新、产生了非 skipped 产物的运行：在该目标的运行中取所属构建 seq 最大的（每个构建中一个目标至多一次运行））；
+             *     修补的写入与 rebase 只能针对它。该资源在该目标的所有运行中都被跳过时为 null
+             */
+            latest_run: {
+                run_id: components["schemas"]["Ulid"];
+                build_id: components["schemas"]["Ulid"];
+                build_seq: number;
+            } | null;
+        };
+        /**
+         * @description added 只在本构建的快照中；removed 只在 against 中；revised 两边都有但冻结的修订不同
+         * @enum {string}
+         */
+        MemberChangeKind: "added" | "removed" | "revised";
+        MemberChange: {
+            asset_id: components["schemas"]["AssetId"];
+            /** @description 资源已被清除时为空串 */
+            title: string;
+            purged: boolean;
+            change: components["schemas"]["MemberChangeKind"];
+            /** @description 本构建冻结的修订；removed 时为 null */
+            revision: number | null;
+            /** @description against 冻结的修订；added 时为 null */
+            against_revision: number | null;
+        };
+        MemberChangePage: {
+            items: components["schemas"]["MemberChange"][];
+            next_cursor: string | null;
+        };
+        /**
+         * @description added、removed、changed 的规则同 listOutputChanges（比较最终文本，含修补）；unchanged 为两边都有文本且相同的资源数。
+         *     两边都没有文本的资源（都不在快照中或都被跳过）不计入任何一项
+         */
+        TargetCompare: {
+            target_id: components["schemas"]["Ulid"];
+            target_name: string;
+            run_id: components["schemas"]["Ulid"];
+            against_run_id: components["schemas"]["Ulid"];
+            added: number;
+            removed: number;
+            changed: number;
+            unchanged: number;
+            /** @description 本构建的运行中修补过期的资源数 */
+            patch_stale: number;
+        };
+        CompareSummary: {
+            build_id: components["schemas"]["Ulid"];
+            against: components["schemas"]["BuildRef"];
+            members: {
+                added: number;
+                removed: number;
+                revised: number;
+                unchanged: number;
+            };
+            /** @description 两个构建中都有运行的目标，按目标名升序 */
+            targets: components["schemas"]["TargetCompare"][];
+        };
+        /** @enum {string} */
+        OutputChangeKind: "added" | "removed" | "changed";
+        OutputChange: {
+            asset_id: components["schemas"]["AssetId"];
+            title: string;
+            purged: boolean;
+            change: components["schemas"]["OutputChangeKind"];
+            /** @description 本运行的最终文本 */
+            text: string | null;
+            /** @description against 的最终文本 */
+            against_text: string | null;
+        };
+        OutputChangePage: {
+            items: components["schemas"]["OutputChange"][];
+            next_cursor: string | null;
+        };
+        Patch: {
+            target_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            /** @description 资源已被清除时为空串 */
+            title: string;
+            purged: boolean;
+            text: string;
+            note: string | null;
+            base_fingerprint: components["schemas"]["Sha256Hex"];
+            /** @description 写入或 rebase 时所基于的运行；运行被删除后为 null */
+            run_id: components["schemas"]["Ulid"] | null;
+            /**
+             * @description 该目标对该资源最近一次的运行中，输入指纹不等于 base_fingerprint；或者最近一次的运行所属构建早于修补的基线构建
+             *     （基线构建已被删除，修补不会再应用到任何现有的运行）。两种情况都开 patch_stale 问题，由人沿用（rebase）或丢弃
+             */
+            stale: boolean;
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        PatchPage: {
+            items: components["schemas"]["Patch"][];
+            next_cursor: string | null;
+        };
+        PatchWrite: {
+            run_id: components["schemas"]["Ulid"];
+            /** @description 至多 65 536 字节（UTF-8）；可以为空串 */
+            text: string;
+            note?: string | null;
+        };
+        PatchRebase: {
+            run_id: components["schemas"]["Ulid"];
+        };
+        CompileResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "compile";
+            ok: number;
+            patched: number;
+            /** @description 各跳过原因之和 */
+            skipped: number;
+            cache_hits: number;
+            patch_stale: number;
+            failed: number;
+        };
+        /** @description 导出器与参数；返回时总是补全默认值 */
+        ExportSpec: components["schemas"]["FolderExportParams"] | components["schemas"]["JsonlExportParams"];
+        /**
+         * @description kohya sd-scripts / ai-toolkit 使用的布局：`<目录>/[<subdir>/]<asset_id>.<扩展名>` 与同名的 caption 文件，按快照顺序，只含 ok 与 patched 的产物。
+         *     - 图片扩展名按 mime：`.jpg` / `.png` / `.webp`；图片原样复制；
+         *     - caption 文件的形式随产物格式：文本格式（M3 的 tags）为 `<asset_id><caption_extension>`，UTF-8、无 BOM、末尾不加换行；
+         *       结构化格式（M4 的 json）为 `<asset_id>.json`，不受 caption_extension 影响；
+         *     - include_images 为 false 时只写 caption 文件。
+         */
+        FolderExportParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            exporter: "builtin:folder";
+            /**
+             * @description 一个普通的目录名（kohya 的 `10_name` 由用户自己写，核心不解释它）；保存前按 getOriginal 下载文件名规则的第 1–3、5 步清理
+             *     （`/`、`\` 等换成 `_`），清理后为空时 400
+             * @default null
+             */
+            subdir: string | null;
+            /**
+             * @default .txt
+             * @enum {string}
+             */
+            caption_extension: ".txt" | ".caption";
+            /** @default true */
+            include_images: boolean;
+        };
+        /**
+         * @description Hugging Face imagefolder 的布局：`<目录>/<asset_id>.<扩展名>` 与 `<目录>/metadata.jsonl`，
+         *     每行 `{"file_name": "<asset_id>.<扩展名>", "text": "<caption>"}`，按快照顺序，只含 ok 与 patched 的产物；
+         *     metadata.jsonl 在最后写出。结构化格式的产物（M4）以对象写入该行。include_images 为 false 时只写 metadata.jsonl。
+         */
+        JsonlExportParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            exporter: "builtin:jsonl";
+            /** @default true */
+            include_images: boolean;
+        };
+        ExportRoots: {
+            roots: {
+                /** @description 服务器上的绝对路径 */
+                path: string;
+                label: string;
+            }[];
+        };
+        ExportCreate: {
+            /**
+             * @description 服务器上的绝对路径，位于某个导出根目录之内（可以是根目录本身），解析符号链接后判断，否则 403 path_not_allowed；
+             *     必须不存在或为空目录，否则 409。不存在时连同中间目录一并创建
+             */
+            path: string;
+            /** @description 默认取目标上的设置 */
+            export?: components["schemas"]["ExportSpec"];
+        };
+        /** @enum {string} */
+        ExportStatus: "queued" | "running" | "done" | "failed" | "cancelled";
+        ExportRecord: {
+            export_id: components["schemas"]["Ulid"];
+            dataset: components["schemas"]["DatasetRef"];
+            target: components["schemas"]["TargetRef"];
+            build: components["schemas"]["BuildRef"];
+            run_id: components["schemas"]["Ulid"];
+            export: components["schemas"]["ExportSpec"];
+            path: string;
+            status: components["schemas"]["ExportStatus"];
+            /** @description export 任务；任务记录被移除后为 null */
+            job_id: components["schemas"]["Ulid"] | null;
+            /** @description 已写出的产物数 */
+            exported: number;
+            /** @description 资源已被清除而跳过的产物数 */
+            skipped: number;
+            created_at: components["schemas"]["Timestamp"];
+            finished_at: components["schemas"]["Timestamp"] | null;
+        };
+        ExportPage: {
+            items: components["schemas"]["ExportRecord"][];
+            next_cursor: string | null;
+        };
+        ExportResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "export";
+            exported: number;
+            /** @description 资源已被清除而跳过的产物数 */
+            skipped: number;
+            failed: number;
+        };
+        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
             /**
@@ -2993,6 +4638,48 @@ export interface components {
              */
             type: "reference_vocabularies.changed";
         };
+        /**
+         * @description 这些数据集本身、成员、目标、构建（新建、修改、删除）、修补或导出记录变化；引用了某个 profile 的数据集在该 profile 变化时也会收到。
+         *     导出记录只在新建、状态改变与删除时推送；导出的进度只经任务事件（job.updated）推送，不产生本事件。
+         *     成员被移入或移出回收站、被清除时（member_count、trashed_member_count 与漏斗随之变化），也推送给这些资源所属的数据集；
+         *     资源被清除时，快照中含有它的构建所属的数据集也会收到（Build.purged_count、产物的 purged 随之变化）。
+         *     客户端收到后刷新这些数据集下的全部数据，包括构建、运行与产物（构建的修改与删除只推送本事件）。
+         *     运行的进度与产物另有 builds.changed。
+         */
+        DatasetsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "datasets.changed";
+            /** @description 超过 100 个时为空数组，表示整体刷新 */
+            dataset_ids: components["schemas"]["Ulid"][];
+        };
+        /**
+         * @description 这些构建的运行状态与统计、产物或修补变化（编译任务的进度、补编译、修补的写入、rebase 与丢弃）。
+         *     编译任务中按批合并，同一任务至多每秒一条；patch_stale 问题变化时另有 issues.changed。
+         */
+        BuildsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "builds.changed";
+            dataset_id: components["schemas"]["Ulid"];
+            build_ids: components["schemas"]["Ulid"][];
+        };
+        /**
+         * @description 这些 profile 新建、改名、保存了新版本或被删除；引用它们的目标新建、删除或改为其它 profile 时（列表中的被引用数随之变化）也推送。
+         *     客户端让 profile 列表与详情的缓存失效（编辑中的配置不被覆盖）
+         */
+        ProfilesChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "profiles.changed";
+            profile_ids: components["schemas"]["Ulid"][];
+        };
     };
     responses: {
         /** @description 请求格式或参数错误（invalid_request） */
@@ -3063,6 +4750,13 @@ export interface components {
         GroupIdPath: components["schemas"]["Ulid"];
         BatchIdPath: components["schemas"]["Ulid"];
         RevisionPath: number;
+        ProfileIdPath: components["schemas"]["Ulid"];
+        DatasetIdPath: components["schemas"]["Ulid"];
+        TargetIdPath: components["schemas"]["Ulid"];
+        BuildIdPath: components["schemas"]["Ulid"];
+        RunIdPath: components["schemas"]["Ulid"];
+        ExportIdPath: components["schemas"]["Ulid"];
+        VersionPath: number;
     };
     requestBodies: never;
     headers: never;
@@ -5094,6 +6788,1131 @@ export interface operations {
             };
             400: components["responses"]["InvalidRequest"];
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    listProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listProfilePresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfilePresetList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfilePatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listProfileVersions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileVersionPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    saveProfileVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileVersionCreate"];
+            };
+        };
+        responses: {
+            /** @description 配置与当前版本相同，没有产生新版本 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            /** @description 已保存为新版本 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Profile"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getProfileVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: components["parameters"]["ProfileIdPath"];
+                version: components["parameters"]["VersionPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileVersion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listDatasets: {
+        parameters: {
+            query?: {
+                /** @description 可重复；默认 active */
+                status?: components["schemas"]["DatasetStatus"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    addDatasetMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeDatasetMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getDatasetFunnel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetFunnel"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Target"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Target"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    previewDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetPreview"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listBuilds: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BuildPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createBuild: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuildCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Build"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getBuild: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Build"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteBuild: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchBuild: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuildPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Build"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createCompileRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompileRunCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompileRun"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listOutputs: {
+        parameters: {
+            query?: {
+                /** @description 可重复 */
+                status?: components["schemas"]["OutputStatus"][];
+                /** @description 可重复 */
+                patch?: components["schemas"]["PatchState"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutputPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getOutput: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutputDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    compareBuilds: {
+        parameters: {
+            query?: {
+                against?: components["schemas"]["Ulid"];
+            };
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompareSummary"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listBuildMemberChanges: {
+        parameters: {
+            query?: {
+                against?: components["schemas"]["Ulid"];
+                /** @description 可重复 */
+                change?: components["schemas"]["MemberChangeKind"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                build_id: components["parameters"]["BuildIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberChangePage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listOutputChanges: {
+        parameters: {
+            query: {
+                against: components["schemas"]["Ulid"];
+                /** @description 可重复 */
+                change?: components["schemas"]["OutputChangeKind"][];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutputChangePage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listPatches: {
+        parameters: {
+            query?: {
+                stale?: boolean;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PatchPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putPatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchWrite"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Patch"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deletePatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    rebasePatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                target_id: components["parameters"]["TargetIdPath"];
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchRebase"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Patch"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listExportRoots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRoots"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createExport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建导出任务 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRecord"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    downloadExportZip: {
+        parameters: {
+            query?: {
+                exporter?: "builtin:folder" | "builtin:jsonl";
+                /** @description 只用于 builtin:folder，见 FolderExportParams.subdir */
+                subdir?: string;
+                /** @description 只用于 builtin:folder */
+                caption_extension?: ".txt" | ".caption";
+                include_images?: boolean;
+            };
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listExports: {
+        parameters: {
+            query?: {
+                dataset_id?: components["schemas"]["Ulid"];
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportPage"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getExport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                export_id: components["parameters"]["ExportIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRecord"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     subscribeEvents: {

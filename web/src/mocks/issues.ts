@@ -23,13 +23,20 @@ const KINDS: readonly IssueKind[] = [
   "unknown_terms",
   "batch_failed",
   "batch_defects",
+  "patch_stale",
 ];
 const STATUSES: readonly IssueStatus[] = ["open", "resolved", "dismissed"];
 /** 没有自动解决条件、只能手动解决的类型 */
 const MANUAL: ReadonlySet<IssueKind> = new Set(["batch_failed"]);
 
 function zero(): IssueKindCounts {
-  return { pending_proposals: 0, unknown_terms: 0, batch_failed: 0, batch_defects: 0 };
+  return {
+    pending_proposals: 0,
+    unknown_terms: 0,
+    batch_failed: 0,
+    batch_defects: 0,
+    patch_stale: 0,
+  };
 }
 
 export class IssueStore {

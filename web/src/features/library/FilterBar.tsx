@@ -3,6 +3,7 @@
 // 这里显示为可移除的标记。
 import { ArrowUpDown, Check, ChevronDown, ImageIcon, Trash2, X } from "lucide-react";
 import { type ReactNode, type Ref, useRef, useState } from "react";
+import { useDataset } from "../../api/datasets";
 import { useReviewBatch } from "../../api/review";
 import {
   ASSET_MIMES,
@@ -139,6 +140,16 @@ export function FilterBar({
     filter.hasIssues === true ? t.library.hasIssues : null,
   ].filter((x): x is string => x !== null);
   const batch = useReviewBatch(filter.reviewBatch?.batch_id ?? null);
+  const dataset = useDataset(filter.datasetId);
+  // 漏斗跳转带来的 has_* 条件（M3）：每项一个可以移除的 chip
+  const hasFlags = (
+    [
+      ["hasTags", f.has.tags],
+      ["hasNl", f.has.nl],
+      ["hasItems", f.has.items],
+      ["hasRating", f.has.rating],
+    ] as const
+  ).filter(([key]) => filter[key] !== null);
   const stateValue = summary(
     [...filter.reviewStates.map((v) => t.library.reviewState[v]), ...stateExtras],
     (v) => v,
@@ -402,6 +413,35 @@ export function FilterBar({
               </button>
             </span>
           ) : null}
+          {filter.datasetId ? (
+            <span className={cx(s.chip, s.chipActive, s.textChip)}>
+              <span className={s.chipValue}>
+                {f.datasetChip(dataset.data?.name ?? t.datasets.title)}
+              </span>
+              <button
+                type="button"
+                className={s.chipRemove}
+                aria-label={f.clear}
+                onClick={() => set({ datasetId: null })}
+              >
+                <X />
+              </button>
+            </span>
+          ) : null}
+          {hasFlags.map(([key, label]) => (
+            <span key={key} className={cx(s.chip, s.chipActive, s.textChip)}>
+              <span className={s.chipLabel}>{label}</span>
+              <span className={s.chipValue}>{filter[key] ? f.has.yes : f.has.no}</span>
+              <button
+                type="button"
+                className={s.chipRemove}
+                aria-label={f.clear}
+                onClick={() => set({ [key]: null })}
+              >
+                <X />
+              </button>
+            </span>
+          ))}
           {filter.text.trim() ? (
             <span className={cx(s.chip, s.chipActive, s.textChip)}>
               <span className={s.chipLabel}>{f.text}</span>

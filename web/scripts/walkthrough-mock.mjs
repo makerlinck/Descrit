@@ -1,12 +1,15 @@
-// 走查（M1 F6、M2a F9、M2b F7）：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列，
+// 走查（M1 F6、M2a F9、M2b F7、M3 F6）：在真实浏览器中对 mock 构建走完导入、浏览、集合、回收站、任务队列，
 // 以及运行标注、标注模式逐张审核、按词条与状态筛选、修订历史回退、设置中的模型与审核偏好；
 // M2b：发起抽检与审核抽中项、决定、问题队列、参考词库导入与映射、补全范围、等价与统一、弃用、实体、拖放。
+// M3：从当前筛选新建数据集、用预设新建目标并绑定、漏斗跳转、预览与编辑器中的未保存配置、构建与产物 diff、
+// 修补、对比与过期修补（问题队列 → 沿用修补）、导出到服务器目录与下载 zip。
 // 用真实的鼠标与键盘事件（Input.dispatch*），上传用 DOM.setFileInputFiles 选择真实文件，
 // 因此会经过浏览器的 XHR 与 MSW 的 Service Worker。每一步记录结果并截图。
 //
 // 用法（在 web/ 下）：
 //   npx vite build --mode mock && npx vite preview --mode mock --port 4173 &
 //   CHROME=/path/to/chromium OUT=/tmp/walkthrough node scripts/walkthrough-mock.mjs
+//   （BASE 指定预览地址；ONLY=M3 只跑名称以 M3 开头的步骤）
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -223,6 +226,8 @@ const KEYS = {
   Delete: { code: "Delete", vk: 46 },
   ArrowRight: { code: "ArrowRight", vk: 39 },
   ArrowLeft: { code: "ArrowLeft", vk: 37 },
+  ArrowDown: { code: "ArrowDown", vk: 40 },
+  ArrowUp: { code: "ArrowUp", vk: 38 },
 };
 const CTRL = 2;
 const SHIFT = 8;
@@ -263,7 +268,11 @@ async function selectAllText() {
 const toastWith = (text) =>
   waitFor(`__w.toasts().some((t) => t.includes(${J(text)}))`, `toast ${text}`, 15000);
 
+/** 只跑名称以此开头的步骤（调试用，例如 ONLY=M3；不设置时跑全部） */
+const only = process.env.ONLY ?? "";
+
 async function step(name, fn) {
+  if (only && !name.startsWith(only)) return;
   const t0 = Date.now();
   try {
     const note = await fn();
@@ -1426,6 +1435,452 @@ try {
     void ids;
     return `3 张 → 待清洗（${before} → ${added}）· 1 张 → 回收站 · 拖动数据 ${types.join(" / ")} | ${oneTypes.join(" / ")}`;
   });
+
+  // ----- M3：数据集与编译（plan M3 §4.6 F6） -----
+  // 从当前筛选新建数据集 → 用预设新建目标并绑定 → 概览漏斗与跳转 → 预览并在编辑器中调整规则 → 新建构建 →
+  // 查看产物与 diff → 修补 → 再建一次构建并对比（过期修补 → 问题队列 → 沿用修补）→ 导出到服务器目录与下载 zip。
+
+  /** 原生 select：聚焦后用方向键选到目标值（Linux / Windows 上关闭状态的 select 按方向键即改变选择并触发 change） */
+  const chooseOption = async (selectExpr, value, label) => {
+    const info = await waitFor(
+      `(() => { const s = ${selectExpr}; if (!s) return null;
+        const target = [...s.options].findIndex((o) => o.value === ${J(value)});
+        if (target < 0) return null; s.focus(); return { cur: s.selectedIndex, target }; })()`,
+      `select ${label}`,
+    );
+    const k = info.target > info.cur ? "ArrowDown" : "ArrowUp";
+    for (let i = 0; i < Math.abs(info.target - info.cur); i++) await key(k);
+    await waitFor(`(${selectExpr})?.value === ${J(value)}`, `selected ${label}`, 3000);
+  };
+  /** label 包住的输入框（行标签为 text）获得焦点并全选 */
+  const focusLabeled = (text) =>
+    waitFor(
+      `(() => { const lab = [...document.querySelectorAll("label")].find((l) => l.firstElementChild?.textContent === ${J(text)});
+        const el = lab?.querySelector("input,textarea"); if (!el) return null; el.focus(); el.select?.(); return true; })()`,
+      `field ${text}`,
+    );
+  const DS = "走查数据集";
+  const LORA = "走查 LoRA";
+  let dsId = "";
+  let targetId = "";
+  let build1 = "";
+  let build2 = "";
+  let patchedAsset = "";
+  const toDataset = async (tab) => {
+    await click("a", "~数据集");
+    await waitFor(`location.pathname === "/datasets"`, "datasets");
+    await click("button", DS);
+    await waitFor(`location.pathname === ${J(`/datasets/${dsId}`)}`, "dataset");
+    if (tab) {
+      await click("[role=tab]", tab);
+      await waitFor(
+        `[...document.querySelectorAll("[role=tab]")].some((b) => b.textContent === ${J(tab)} && b.getAttribute("aria-selected") === "true")`,
+        `tab ${tab}`,
+      );
+    }
+  };
+
+  await step(
+    "M3 新建数据集：资源库 verified 筛选 → 批量操作「新建数据集…」→ 当前筛选",
+    async () => {
+      await go("/library?mock-assets=3000&mock-idle");
+      await waitFor("__w.cards().length > 20", "cards");
+      await clickSidebar("verified");
+      await waitFor(`location.search.includes("state=verified")`, "verified filter");
+      const total = await waitFor(
+        `(() => { const n = __w.total(); const db = window.__descritMock;
+        return n !== null && n === db.queryAssets({ filter: { status: "active", review_states: ["verified"] }, limit: 1 }).total ? n : null; })()`,
+        "verified total",
+      );
+      await clickCard(0);
+      await click("button", "新建数据集…", { within: ["toolbar", "批量操作"] });
+      await locate("dialog", "新建数据集");
+      await click("button", "当前筛选", { within: ["dialog", "新建数据集"] });
+      await waitFor(
+        `Number(document.querySelector("[data-source-count]")?.textContent.replace(/[^\\d]/g, "")) === ${total}`,
+        "source count",
+      );
+      await focusModalInput(0);
+      await type(DS);
+      await shot("m3-create-dataset");
+      await click("button", "新建数据集", { within: ["dialog", "新建数据集"] });
+      await waitFor(`/^\\/datasets\\/[0-9A-Z]{26}$/.test(location.pathname)`, "dataset page");
+      dsId = await evaluate(`location.pathname.split("/").pop()`);
+      const members = await mock(`db.getDataset(${J(dsId)}).member_count`);
+      if (members !== total) throw new Error(`members ${members} ≠ total ${total}`);
+      await waitFor(`document.querySelector("h1")?.textContent === ${J(DS)}`, "title");
+      await shot("m3-dataset-overview-empty");
+      return `成员 ${members} = 资源库 verified ${total}`;
+    },
+  );
+
+  await step(
+    "M3 目标：从预设「角色 LoRA · booru」新建 profile，绑定实体与触发词，卡片没有配置问题",
+    async () => {
+      await click("[role=tab]", "目标");
+      await click("button", "新建目标");
+      await locate("dialog", "新建目标");
+      await focusModalInput(0);
+      await typeKeys("chara");
+      await click("button", "从预设新建…", { within: ["dialog", "新建目标"] });
+      const presetSel = `document.querySelector('[role=dialog] select[aria-label="预设"]')`;
+      await chooseOption(presetSel, "character_lora", "preset");
+      // 名称预填为预设名（种子中已有同名 profile），改为新名称
+      await click("textbox", "名称", { within: ["dialog", "新建目标"] });
+      await selectAllText();
+      await type(LORA);
+      await clickExact(`${presetSel}?.closest("span")?.querySelector("button")`, "preset create");
+      await toastWith(`已新建「${LORA}」`);
+      const profileId = await mock(
+        `db.listProfiles().items.find((p) => p.name === ${J(LORA)})?.profile_id ?? null`,
+      );
+      await waitFor(
+        `[...document.querySelectorAll("[role=dialog] select")].some((s) => s.value === ${J(profileId)})`,
+        "profile selected",
+      );
+      // 绑定表单按参数声明生成：entity（实体选择器）与 trigger
+      await click("textbox", "entity", { within: ["dialog", "新建目标"] });
+      await typeKeys("Chara 8");
+      await click("option", "~Chara 8");
+      await waitFor(
+        `__w.all("textbox", "entity", ["dialog", "新建目标"]).length === 0`,
+        "entity picked",
+      );
+      await click("textbox", "trigger", { within: ["dialog", "新建目标"] });
+      await typeKeys("walk_chara");
+      await shot("m3-target-dialog");
+      await click("button", "新建", { within: ["dialog", "新建目标"] });
+      await waitFor(`!!document.querySelector('section[aria-label="chara"]')`, "target card");
+      const target = await mock(
+        `db.getDataset(${J(dsId)}).targets.find((x) => x.name === "chara")`,
+      );
+      targetId = target.target_id;
+      if (target.problems.length > 0) throw new Error(`problems ${J(target.problems)}`);
+      if (target.bindings.trigger !== "walk_chara" || !target.bindings.entity) {
+        throw new Error(`bindings ${J(target.bindings)}`);
+      }
+      await waitFor(
+        `!document.querySelector('section[aria-label="chara"] ul[aria-label="配置问题"]') &&
+        [...document.querySelectorAll('section[aria-label="chara"] button')].some((b) => b.textContent === "预览" && !b.disabled)`,
+        "no problems",
+      );
+      await shot("m3-target-card");
+      return `profile ${LORA} v${target.resolved_version} · bindings entity + trigger`;
+    },
+  );
+
+  await step(
+    "M3 概览漏斗：加入 10 张 draft，审核状态一级的阻塞数跳到资源库，总数一致",
+    async () => {
+      await click("a", "~资源库");
+      await waitFor(`location.pathname.startsWith("/library")`, "library");
+      await clickSidebar("draft");
+      await waitFor(`location.search.includes("state=draft")`, "draft filter");
+      await sleep(400);
+      await clickCard(0);
+      await clickCard(9, { modifiers: SHIFT });
+      await waitFor(`__w.all("toolbar", "批量操作")[0]?.textContent.includes("已选 10 项")`, "10");
+      await click("button", "加入数据集…", { within: ["toolbar", "批量操作"] });
+      await click("menuitem", `~${DS}`);
+      await toastWith(`已加入「${DS}」10 项`);
+      await toDataset(null);
+      const jump = `document.querySelector('[data-funnel-level="state"] [data-jump="review_state"]')`;
+      const blocked = await waitFor(
+        `(() => { const b = ${jump}; return b ? Number(b.textContent.split("−")[1]?.replace(/[^\\d]/g, "")) : null; })()`,
+        "blocked",
+      );
+      const funnel = await mock(`db.datasetFunnel(${J(dsId)})`);
+      const tf = funnel.targets[0];
+      if (blocked !== funnel.members - tf.state_ok || blocked !== 10) {
+        throw new Error(`blocked ${blocked} vs ${funnel.members - tf.state_ok}`);
+      }
+      await shot("m3-funnel");
+      await clickExact(jump, "funnel jump");
+      await waitFor(
+        `location.pathname === "/library" && location.search.includes("dataset=${dsId}")`,
+        "jump",
+      );
+      const state = await evaluate(`new URLSearchParams(location.search).get("state")`);
+      await waitFor(`__w.total() === ${blocked}`, "library total = blocked");
+      await waitFor(`document.body.textContent.includes(${J(`数据集 · ${DS}`)})`, "dataset chip");
+      await shot("m3-funnel-jump");
+      return `成员 ${funnel.members} → 审核状态 ${tf.state_ok}（−${blocked}）→ 资源库 state=${state} 共 ${blocked} 项`;
+    },
+  );
+
+  await step(
+    "M3 预览目标；在 profile 编辑器中改渲染规则（预览随之变化，未保存），保存为 v2",
+    async () => {
+      await toDataset("目标");
+      await clickExact(
+        `[...document.querySelectorAll('section[aria-label="chara"] button')].find((b) => b.textContent === "预览")`,
+        "preview button",
+      );
+      await waitFor(`location.pathname.endsWith("/preview")`, "preview page");
+      await waitFor(
+        `document.querySelectorAll('ul[aria-label="样本"] li').length === 50`,
+        "50 samples",
+      );
+      const skipped = await waitFor(
+        `document.querySelector("[data-preview-skipped]")?.getAttribute("data-preview-skipped")`,
+        "skipped",
+      );
+      await waitFor(
+        `document.querySelectorAll('[data-segment]').length > 0 || !!document.querySelector("[data-output-text]")`,
+        "diff",
+      );
+      await shot("m3-preview-target");
+      await click("a", "目标");
+      await waitFor(`location.search.includes("tab=targets")`, "targets tab");
+      await clickExact(
+        `[...document.querySelectorAll('section[aria-label="chara"] button')].find((b) => b.textContent === "编辑 profile")`,
+        "edit profile",
+      );
+      // 编辑器按需加载：路由切换以 transition 渲染，加载完成之前仍显示目标页（卡片上也有「预览」），等编辑器出现再点
+      await waitFor(
+        `location.pathname.startsWith("/profiles/") && !!document.querySelector('nav[aria-label="编译配置"]')`,
+        "editor",
+      );
+      await click("button", "预览");
+      const panel = `document.querySelector('aside[aria-label="预览"]')`;
+      await chooseOption(`${panel}?.querySelector("select")`, dsId, "preview dataset");
+      // 绑定预填为该数据集中使用这个 profile 的目标（chara）的绑定：entity 显示实体名，trigger 为 walk_chara
+      await waitFor(
+        `__w.all("textbox", "entity", ["aside", "预览"]).length === 0 && ${panel}?.textContent.includes("Chara 8") &&
+        __w.all("textbox", "trigger", ["aside", "预览"])[0]?.value === "walk_chara"`,
+        "prefilled bindings",
+      );
+      await waitFor(
+        `${panel}?.querySelectorAll('ul[aria-label="样本"] li').length === 50`,
+        "panel samples",
+      );
+      // 选一个没有被跳过的样本
+      const SKIP = ["审核状态", "分级", "无词条", "无 NL", "无区域条目", "删除后为空"];
+      await clickExact(
+        `[...${panel}.querySelectorAll('ul[aria-label="样本"] li')].find((li) => !${J(SKIP)}.some((s) => li.textContent.includes(s)))?.querySelector("button")`,
+        "ok sample",
+      );
+      const before = await waitFor(
+        `${panel}?.querySelector("[data-output-text]")?.textContent`,
+        "output before",
+      );
+      await click("button", "渲染", { within: ["nav", "编译配置"] });
+      await chooseOption(
+        `document.querySelector('select[aria-label="下划线"]')`,
+        "keep",
+        "underscore",
+      );
+      const after = await waitFor(
+        `(() => { const t = ${panel}?.querySelector("[data-output-text]")?.textContent; return t && t !== ${J(before)} ? t : null; })()`,
+        "preview changed",
+        15000,
+      );
+      await waitFor(`document.body.textContent.includes("未保存")`, "dirty");
+      await shot("m3-editor-preview");
+      await click("button", "保存为新版本");
+      await toastWith("已保存 v2");
+      const v = await mock(
+        `db.listProfiles().items.find((p) => p.name === ${J(LORA)}).current_version`,
+      );
+      if (v !== 2) throw new Error(`version ${v}`);
+      return `预览跳过 ${skipped} · 「${before.slice(0, 40)}…」→「${after.slice(0, 40)}…」· v${v}`;
+    },
+  );
+
+  await step("M3 新建构建：运行完成；打开产物，diff 有片段", async () => {
+    await click("a", "~数据集");
+    await waitFor(`location.pathname === "/datasets"`, "datasets");
+    await click("button", DS);
+    await click("[role=tab]", "构建");
+    await click("button", "新建构建");
+    await locate("dialog", "新建构建");
+    await focusModalInput(0);
+    await typeKeys("walk1");
+    await click("button", "构建", { within: ["dialog", "新建构建"] });
+    await waitFor(`/\\/builds\\/[0-9A-Z]{26}$/.test(location.pathname)`, "build page");
+    build1 = await evaluate(`location.pathname.split("/").pop()`);
+    await waitFor(
+      `window.__descritMock.getBuild(${J(build1)}).runs.every((r) => r.status === "done")`,
+      "run done",
+      60000,
+    );
+    await waitFor(
+      `[...document.querySelectorAll("[data-run-card] span")].some((s) => s.textContent === "完成")`,
+      "done badge",
+    );
+    const run = await mock(`db.getBuild(${J(build1)}).runs[0]`);
+    await click("[role=tab]", `~正常`);
+    // 等筛选后的列表稳定（总数为正常的数量、可见的行都是「正常」）再点行：换筛选时列表会先清空再填上
+    await waitFor(
+      `(() => { const rows = [...document.querySelectorAll('ul[aria-label="产物"] li')];
+        return location.search.includes("filter=ok") && document.body.textContent.includes(${J(`${run.stats.ok.toLocaleString("en-US")} 项`)}) &&
+          rows.length > 0 && rows.every((li) => li.textContent.includes("正常")); })()`,
+      "ok list",
+    );
+    await sleep(300);
+    await clickExact(`document.querySelector('ul[aria-label="产物"] li button')`, "first output");
+    await waitFor(`location.search.includes("asset=")`, "output selected");
+    const kinds = await waitFor(
+      `(() => { const segs = [...document.querySelectorAll('aside[aria-label="产物详情"] [data-segment]')].map((e) => e.getAttribute("data-segment"));
+        return segs.length > 0 ? [...new Set(segs)].join(" / ") : null; })()`,
+      "segments",
+    );
+    patchedAsset = await evaluate(`new URLSearchParams(location.search).get("asset")`);
+    await shot("m3-output-detail");
+    const st = run.stats;
+    return `#1 正常 ${st.ok} · 跳过 ${Object.values(st.skipped).reduce((a, b) => a + b, 0)} · 片段 ${kinds}`;
+  });
+
+  await step("M3 修补：在修补编辑器中写入，产物改为已修补", async () => {
+    await waitFor(
+      `(() => { const ta = document.querySelector('textarea[aria-label="修补文本"]'); if (!ta) return null;
+        ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); return true; })()`,
+      "patch textarea",
+    );
+    await typeKeys(", walk_patch");
+    await click("button", "保存修补");
+    await toastWith("已保存修补");
+    const runId = await mock(`db.getBuild(${J(build1)}).runs[0].run_id`);
+    await waitFor(
+      `window.__descritMock.getOutput(${J(runId)}, ${J(patchedAsset)}).status === "patched"`,
+      "patched",
+    );
+    const text = await mock(`db.getOutput(${J(runId)}, ${J(patchedAsset)}).text`);
+    if (!text.endsWith(", walk_patch")) throw new Error(`text ${text}`);
+    await shot("m3-patch-saved");
+    return text.slice(-40);
+  });
+
+  await step(
+    "M3 改基准 → 再建构建 → 与上一次对比 → 修补过期进入问题队列 →「打开」→ 沿用修补",
+    async () => {
+      await mock(`(() => { const id = ${J(patchedAsset)}; const b = db.getBaseline(id);
+      const extra = ["rain", "night", "umbrella"].find((x) => !b.content.tags.includes(x));
+      db.commitBaseline(id, { action: "verify", expected_revision: b.revision, content: { ...b.content, tags: [...b.content.tags, extra] } });
+      return true; })()`);
+      await click("a", "~数据集");
+      await waitFor(`location.pathname === "/datasets"`, "datasets");
+      await click("button", DS);
+      await click("[role=tab]", "构建");
+      await click("button", "新建构建");
+      await locate("dialog", "新建构建");
+      await focusModalInput(0);
+      await typeKeys("walk2");
+      await click("button", "构建", { within: ["dialog", "新建构建"] });
+      await waitFor(
+        `/\\/builds\\/[0-9A-Z]{26}$/.test(location.pathname) && !location.pathname.endsWith(${J(build1)})`,
+        "build 2",
+      );
+      build2 = await evaluate(`location.pathname.split("/").pop()`);
+      await waitFor(
+        `window.__descritMock.getBuild(${J(build2)}).runs.every((r) => r.status === "done")`,
+        "run 2 done",
+        60000,
+      );
+      // 构建详情随 builds.changed 刷新（400 ms 合并）
+      await waitFor(
+        `[...document.querySelectorAll("[data-run-card] span")].some((s) => s.textContent === "完成")`,
+        "done badge 2",
+      );
+      await click("button", "与上一次对比");
+      await waitFor(`document.body.textContent.includes("对比 #1")`, "compare");
+      const counts = await waitFor(
+        `(() => { const read = (root) => Object.fromEntries([...root.querySelectorAll("button")].map((b) => [b.children[1]?.textContent, Number(b.children[0]?.textContent.replace(/[^\\d]/g, ""))]));
+        const sec = document.querySelector('section[aria-label="对比"]'); const t = document.querySelector("[data-compare-target]");
+        if (!sec || !t) return null; return { members: read(sec.querySelector("div")), target: read(t) }; })()`,
+        "compare counts",
+      );
+      const summary = await mock(`db.compareBuilds(${J(build2)}, null)`);
+      if (counts.members.修订变化 !== summary.members.revised || summary.members.revised < 1) {
+        throw new Error(`revised ${J(counts.members)} vs ${summary.members.revised}`);
+      }
+      if (counts.target.变化 !== summary.targets[0].changed || summary.targets[0].changed < 1) {
+        throw new Error(`changed ${J(counts.target)} vs ${summary.targets[0].changed}`);
+      }
+      await clickExact(
+        `[...document.querySelectorAll("[data-compare-target] button")].find((b) => b.children[1]?.textContent === "变化")`,
+        "changed outputs",
+      );
+      await waitFor(
+        `document.querySelectorAll('ul[aria-label="变化"] li').length === ${summary.targets[0].changed}`,
+        "changes list",
+      );
+      await shot("m3-compare");
+      // 问题队列 → 修补过期 → 打开
+      await click("a", "~问题");
+      await waitFor(`location.pathname === "/issues"`, "issues");
+      await click("button", "~修补过期", { within: ["nav", "问题"] });
+      await waitFor(`location.search.includes("kind=patch_stale")`, "patch_stale group");
+      const subject = `${DS} › chara · #2`;
+      await clickExact(
+        `[...document.querySelectorAll('ul[aria-label="问题列表"] li')].find((li) => li.textContent.includes(${J(subject)}))?.querySelector("button:not([aria-label])")`,
+        "open issue",
+      );
+      await waitFor(
+        `location.pathname.endsWith(${J(build2)}) && location.search.includes(${J(`asset=${patchedAsset}`)})`,
+        "output from issue",
+      );
+      await locate("button", "沿用修补");
+      await waitFor(`!!document.querySelector("[data-patch-stale]")`, "stale banner");
+      await shot("m3-stale-patch");
+      await click("button", "沿用修补");
+      await toastWith("已沿用修补");
+      await waitFor(
+        `window.__descritMock.listPatches(${J(targetId)}, true, 10, null).items.length === 0`,
+        "not stale",
+      );
+      const open = await mock(`db.issueStats().open_by_kind.patch_stale`);
+      return `成员修订变化 ${summary.members.revised} · 产物变化 ${summary.targets[0].changed} · 问题「${subject}」→ 沿用修补 · open patch_stale ${open}`;
+    },
+  );
+
+  await step(
+    "M3 导出：服务器目录（导出根目录 + 相对路径、子目录参数）完成；下载 zip 为 application/zip",
+    async () => {
+      await click("a", "~数据集");
+      await waitFor(`location.pathname === "/datasets"`, "datasets");
+      await click("button", DS);
+      await click("[role=tab]", "导出");
+      await focusLabeled("子目录");
+      await typeKeys("10_walk");
+      await focusLabeled("相对路径");
+      await typeKeys("walk/v1");
+      const path = "/srv/descrit/data/exports/walk/v1";
+      await waitFor(`document.body.textContent.includes(${J(path)})`, "path preview");
+      await click("button", "导出到服务器目录");
+      await toastWith(`导出 · ${path}`);
+      await waitFor(
+        `(() => { const li = [...document.querySelectorAll('ul[aria-label="导出记录"] li')].find((x) => x.textContent.includes(${J(path)}));
+        return li?.textContent.includes("完成") ?? false; })()`,
+        "export done",
+        30000,
+      );
+      const rec = await mock(`db.listExports(${J(dsId)}, 10, null).items[0]`);
+      await shot("m3-export");
+      const href = await evaluate(`document.querySelector("a[data-zip]").getAttribute("href")`);
+      if (!href.includes("subdir=10_walk")) throw new Error(`href ${href}`);
+      // 真实点击下载链接（浏览器开始下载），再用页面中的 fetch 核对响应
+      const downloads = [];
+      const off = page.on("Page.downloadWillBegin", (p) => downloads.push(p.url));
+      await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: out }).catch(
+        () => {},
+      );
+      await clickExact(`document.querySelector("a[data-zip]")`, "zip link");
+      await sleep(1500);
+      off();
+      const res = await evaluate(
+        `fetch(${J(href)}).then(async (r) => { const b = new Uint8Array(await r.arrayBuffer());
+        return { status: r.status, type: r.headers.get("content-type"), disposition: r.headers.get("content-disposition"), magic: String.fromCharCode(b[0], b[1]), bytes: b.length }; })`,
+      );
+      if (res.status !== 200 || res.type !== "application/zip" || res.magic !== "PK") {
+        throw new Error(`zip ${J(res)}`);
+      }
+      // 点击下载链接开始下载的就是这个地址；mock 中下载是导航请求，MSW 的 Service Worker 不处理导航，
+      // 浏览器保存的是单页应用的页面，所以 zip 的内容以页面中的 fetch 核对（真实后端直接返回 zip）
+      if (!downloads.some((u) => u.endsWith(href))) throw new Error(`downloads ${J(downloads)}`);
+      return `导出 ${rec.exported} · 跳过 ${rec.skipped} · ${rec.status} | 点击下载 ${href.split("?")[0]} · fetch ${res.status} ${res.type} ${res.bytes} B`;
+    },
+  );
 
   await step("设置 · 模型：测试推理、重新扫描；自动填充来源", async () => {
     await key("Escape");

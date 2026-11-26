@@ -44,6 +44,10 @@ export function jobResultText(job: Job): string | null {
       return t.jobs.revokeResult(r.changed, r.skipped);
     case "term_unify":
       return t.jobs.unifyResult(r.rewritten, r.skipped);
+    case "compile":
+      return t.jobs.compileResult(r.ok + r.patched, r.skipped, r.cache_hits, r.patched, r.failed);
+    case "export":
+      return t.jobs.exportResult(r.exported, r.skipped, r.failed);
   }
 }
 

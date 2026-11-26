@@ -23,11 +23,18 @@ import type {
   BaselineContent,
   BaselineReviewBatch,
   BatchVerdict,
+  BuildCreate,
+  BuildPatch,
   Collection,
   CollectionCreate,
   CollectionPatch,
   CollectionRef,
+  CompileRunCreate,
   CountResult,
+  DatasetCreate,
+  DatasetPatch,
+  DatasetPreviewRequest,
+  DatasetStatus,
   Entity,
   EntityCreate,
   EntityKind,
@@ -38,6 +45,7 @@ import type {
   EquivalenceRemove,
   EquivalenceRemoveResult,
   ErrorCode,
+  ExportCreate,
   ImportRoot,
   InferenceRuntime,
   Issue,
@@ -55,11 +63,20 @@ import type {
   JobPage,
   JobStatus,
   LibraryStats,
+  MemberChangeKind,
   Meta,
   Model,
   ModelList,
   ModelTestResult,
+  OutputChangeKind,
+  OutputStatus,
+  PatchRebase,
+  PatchState,
+  PatchWrite,
   PathImportRequest,
+  ProfileCreate,
+  ProfilePatch,
+  ProfileVersionCreate,
   Proposal,
   ProposalRejection,
   ProposalStatus,
@@ -87,6 +104,8 @@ import type {
   Settings,
   SettingsPatch,
   Source,
+  TargetCreate,
+  TargetPatch,
   TermCategory,
   TermUnifyPreview,
   TermUnifyRequest,
@@ -104,6 +123,7 @@ import {
   taggerOutput,
   topRating,
 } from "./annotation";
+import { DatasetStore, type HostAsset } from "./datasets";
 import { MockHttpError } from "./errors";
 import { sniffImage } from "./images";
 import { type IssueRow, IssueStore } from "./issues";
@@ -143,6 +163,8 @@ export interface MockDbOptions {
   seedBatches?: boolean;
   /** 另外合成的已解决的历史问题数（问题列表分页的性能测量用） */
   historicalIssues?: number;
+  /** 预置 M3 的 profile、数据集、目标与一个已完成的构建（dev-seed --datasets 的简化）；默认关闭 */
+  seedDatasets?: boolean;
 }
 
 /** 一个修订（完整内容随修订保存） */
@@ -307,7 +329,9 @@ type WorkItem =
   | { kind: "purge"; key: string; assetId: string }
   | { kind: "annotate"; key: string; assetId: string }
   | { kind: "unify"; key: string; assetId: string }
-  | { kind: "batch"; key: string; assetId: string };
+  | { kind: "batch"; key: string; assetId: string }
+  /** M3 的编译与导出任务：一项为一个快照条目，由 DatasetStore 处理 */
+  | { kind: "dataset"; key: string; assetId: string };
 
 /** 抽检批次的成员（plan §3.4.1） */
 interface BatchMember {
@@ -515,6 +539,8 @@ export class MockDb {
   readonly terms = new TermStore();
   private batches = new Map<string, BatchRow>();
   private issues = new IssueStore((t) => this.newUlid(t));
+  /** M3：profile、数据集、构建、产物、修补与导出 */
+  readonly datasets: DatasetStore;
   /** 有尚未推送的问题变化（同一写操作或同一批任务只推送一条 issues.changed） */
   private issuesDirty = false;
   private proposalsById = new Map<string, ProposalRow>();
@@ -552,6 +578,25 @@ export class MockDb {
     this.models = this.initialModels();
     this.terms.now = () => Date.now();
     this.terms.countAssets = (names) => this.countAssetsWithAny(names);
+    this.datasets = new DatasetStore({
+      mode: this.meta.mode,
+      terms: this.terms,
+      issues: this.issues,
+      now: () => Date.now(),
+      newUlid: (time) => this.newUlid(time),
+      emit: (e) => this.emit(e),
+      markIssues: () => {
+        this.issuesDirty = true;
+      },
+      flushIssues: () => this.flushIssues(),
+      asset: (id) => {
+        const row = this.byId.get(id);
+        return row && !row.deleted ? this.hostAsset(row) : null;
+      },
+      expand: (sel) => this.expand(sel).map((r) => this.hostAsset(r)),
+      createJob: (kind, subject, items, _ref) => this.createDatasetJob(kind, subject, items),
+      job: (id) => this.jobs.get(id)?.job ?? null,
+    });
     this.registerModelVocabularies(now);
     this.seedReferenceVocabularies(now, opts.referenceTermCount ?? 3000);
     if (opts.extraTermCount) this.seedExtraTerms(opts.extraTermCount);
@@ -572,7 +617,65 @@ export class MockDb {
     this.issuesDirty = false;
     if (opts.seedCollections ?? true) this.seedCollections(now);
     if (opts.seedJobs ?? true) this.seedJobs(now);
+    if (opts.seedDatasets) this.seedDatasets();
+    this.issuesDirty = false;
     if (opts.seedRunningJob) this.seedRunningJob();
+  }
+
+  private hostAsset(row: AssetRow): HostAsset {
+    return {
+      id: row.id,
+      title: row.title,
+      mime: row.mime,
+      status: row.status,
+      revision: row.baseline.revision,
+      state: row.baseline.state,
+      content: row.baseline.content,
+      contentKey: row.baseline.key,
+    };
+  }
+
+  /** M3 的预置数据：1 000 个 verified / sampled 资源的数据集（含一个已完成的构建）与一个角色 LoRA 数据集 */
+  private seedDatasets() {
+    const active = this.rows.filter((r) => !r.deleted && r.status === "active");
+    const verified = active
+      .filter((r) => r.baseline.state === "verified" || r.baseline.state === "sampled")
+      .slice(0, 1000)
+      .map((r) => r.id);
+    const chara = active.filter((r) => r.baseline.content.tags.includes("chara_8_(vale)"));
+    const lora = [
+      ...chara,
+      ...active.filter((r) => r.baseline.state === "verified" && !chara.includes(r)).slice(0, 150),
+    ].map((r) => r.id);
+    this.datasets.seed({
+      verifiedIds: verified,
+      loraIds: lora,
+      entityId: this.terms.entityIdByName("Chara 8"),
+    });
+  }
+
+  private createDatasetJob(
+    kind: "compile" | "export",
+    subject: string,
+    list: readonly { label: string; assetId: string }[],
+  ): Job {
+    const job = this.baseJob(kind, subject, Date.now());
+    const items: JobItem[] = list.map((it, i) => ({
+      item_key: String(i),
+      label: it.label,
+      status: "pending",
+      error: null,
+      asset_id: it.assetId,
+    }));
+    const work: WorkItem[] = list.map((it, i) => ({
+      kind: "dataset",
+      key: String(i),
+      assetId: it.assetId,
+    }));
+    job.progress.total = items.length;
+    const row = this.putJob(job, items, work, null);
+    this.enqueue(row);
+    return row.job;
   }
 
   dispose() {
@@ -1028,6 +1131,18 @@ export class MockDb {
         return true;
       });
     }
+    if (filter.dataset_id !== undefined) {
+      const members = this.datasets.membersOf(filter.dataset_id);
+      if (!members) return () => false;
+      checks.push((row) => members.has(row.id));
+    }
+    const has = (want: boolean | undefined, f: (c: BaselineContent) => boolean) => {
+      if (want !== undefined) checks.push((row) => f(row.baseline.content) === want);
+    };
+    has(filter.has_tags, (c) => c.tags.length > 0);
+    has(filter.has_nl, (c) => c.nl !== null);
+    has(filter.has_items, (c) => c.items.length > 0);
+    has(filter.has_rating, (c) => c.rating !== null);
     for (const name of filter.tags_include ?? []) {
       const names = this.terms.expand(name);
       if (!names) return () => false;
@@ -1086,7 +1201,8 @@ export class MockDb {
   }
 
   private matching(filter: AssetFilter, sort: AssetSort): AssetRow[] {
-    const key = JSON.stringify([filter, sort]);
+    // 数据集成员的变化不经过 version：按成员的版本区分（AssetFilter.dataset_id）
+    const key = JSON.stringify([filter, sort, this.datasets.version]);
     const cached = this.queryCache.get(key);
     if (cached && cached.version === this.version) return cached.rows;
     const pred = this.predicate(filter, "active", new Set());
@@ -1204,6 +1320,7 @@ export class MockDb {
       this.emitMemberStatusChanged(changed);
       this.syncAssetIssues(changed.map((id) => this.byId.get(id) as AssetRow));
       this.flushIssues();
+      this.datasets.onStatusChanged(changed);
     }
     return changed.length;
   }
@@ -1222,6 +1339,7 @@ export class MockDb {
       this.emitMemberStatusChanged(changed);
       this.syncAssetIssues(changed.map((id) => this.byId.get(id) as AssetRow));
       this.flushIssues();
+      this.datasets.onStatusChanged(changed);
     }
     return changed.length;
   }
@@ -1399,6 +1517,10 @@ export class MockDb {
   /** 是否可以重试（契约 Job.retryable）：整体失败，或已结束且有可重试的失败项 */
   private retryable(j: JobRow): boolean {
     if (j.job.status === "failed") return true;
+    // 被取消的 compile 与 export 任务可以重试：继续处理剩余的项（契约 Job.retryable）
+    if (j.job.status === "cancelled" && (j.job.kind === "compile" || j.job.kind === "export")) {
+      return true;
+    }
     if (j.job.status !== "done" && j.job.status !== "cancelled") return false;
     return j.items.some((it) => it.status === "failed" && isRetryableItem(it));
   }
@@ -1508,7 +1630,10 @@ export class MockDb {
       // 清空回收站减少了词条的 usage：unknown_terms 随之解决，推 issues.changed
       this.syncTermIssues();
       this.flushIssues();
+      this.datasets.flush();
       j.job.result = { kind: "trash_purge", purged: j.job.progress.done };
+    } else if (j.job.kind === "compile" || j.job.kind === "export") {
+      j.job.result = this.datasets.finishJob(j.job, status);
     } else {
       this.finishBatchJob(j);
     }
@@ -1547,6 +1672,13 @@ export class MockDb {
   retryJob(id: string): Job {
     const j = this.requireJob(id);
     if (!this.retryable(j)) throw new MockHttpError(409, "conflict", "nothing to retry");
+    // 编译运行或导出记录已被删除（删除了构建、目标或数据集）：409（0e865cf）
+    if (
+      (j.job.kind === "compile" || j.job.kind === "export") &&
+      !this.datasets.jobSubjectExists(j.job.job_id)
+    ) {
+      throw new MockHttpError(409, "conflict", "run or export record deleted");
+    }
     if (j.job.status === "failed") {
       for (const it of j.items) it.status = "pending";
       j.job.progress = { done: 0, failed: 0, skipped: 0, total: j.items.length || null };
@@ -1556,6 +1688,19 @@ export class MockDb {
       j.job.first_item_error = null;
       j.job.result = null;
       j.added = 0;
+    } else if (
+      j.job.status === "cancelled" &&
+      (j.job.kind === "compile" || j.job.kind === "export")
+    ) {
+      // 被取消的编译与导出：跳过的项重新置为 pending，运行或导出记录回到 queued
+      for (const it of j.items) {
+        if (it.status === "skipped") {
+          it.status = "pending";
+          j.job.progress.skipped -= 1;
+        }
+      }
+      j.job.result = null;
+      this.datasets.requeued(j.job);
     } else {
       // 只把可重试的失败项重新置为 pending；只因内容失败的项保持 failed
       for (const it of j.items) {
@@ -1644,12 +1789,20 @@ export class MockDb {
       }
       const changedIds: string[] = [];
       let lastFlush = Date.now();
+      // M3 的编译与导出：每 50 项才等待一次（浏览器中 10 万项的任务也能在几十秒内完成）
+      const batched = j.job.kind === "compile" || j.job.kind === "export";
+      let handledHere = 0;
       for (const item of j.items) {
         if (this.disposed) return;
         if (item.status !== "pending") continue;
         if (j.cancelRequested) break;
-        await this.sleep(this.itemDelayMs);
+        if (!batched || handledHere % 50 === 0) await this.sleep(this.itemDelayMs);
+        handledHere += 1;
         await this.processItem(j, item, changedIds);
+        if (batched && Date.now() - lastFlush > 1000) {
+          this.datasets.flush();
+          lastFlush = Date.now();
+        }
         const handled = p.done + p.failed + p.skipped;
         const elapsed = (Date.now() - (j.runStartedAt ?? Date.now())) / 1000;
         const rate = (handled - j.handledAtRunStart) / Math.max(elapsed, 0.001);
@@ -1726,6 +1879,13 @@ export class MockDb {
       this.batchItem(j, item, work.assetId, changed);
       return;
     }
+    if (work.kind === "dataset") {
+      const st = this.datasets.processItem(j.job, work.assetId);
+      item.status = st;
+      if (st === "done") j.job.progress.done += 1;
+      else j.job.progress.skipped += 1;
+      return;
+    }
     if (work.kind === "purge") {
       const row = this.byId.get(work.assetId);
       if (row && row.status === "trashed") {
@@ -1746,6 +1906,8 @@ export class MockDb {
         row.deleted = true;
         this.byId.delete(row.id);
         for (const c of this.collections.values()) c.members.delete(row.id);
+        // 从数据集成员中移除；被快照引用的条目标为已清除（plan §3.4.9）
+        this.datasets.onPurged(row.id);
         // 清空回收站同时删除基准、修订与提议，并减少词条的 usage
         this.terms.adjustUsage(row.baseline.content.tags, []);
         for (const p of row.proposals ?? []) this.proposalsById.delete(p.id);
@@ -3408,6 +3570,8 @@ export class MockDb {
           defect_threshold: b.defectThreshold,
         };
       }
+      case "patch_stale":
+        return this.datasets.staleIssue(common, r.subject);
     }
   }
 
@@ -3462,6 +3626,144 @@ export class MockDb {
 
   reopenIssues(body: IssueActionRequest): CountResult {
     return this.issueAction(body, "reopen");
+  }
+
+  // ---------- M3 · 编译配置、数据集、构建、修补与导出（DatasetStore） ----------
+
+  listProfiles() {
+    return this.datasets.listProfiles();
+  }
+  profilePresets() {
+    return this.datasets.profilePresets();
+  }
+  createProfile(body: ProfileCreate) {
+    return this.datasets.createProfile(body);
+  }
+  getProfile(id: string) {
+    return this.datasets.getProfile(id);
+  }
+  patchProfile(id: string, body: ProfilePatch) {
+    return this.datasets.patchProfile(id, body);
+  }
+  deleteProfile(id: string) {
+    this.datasets.deleteProfile(id);
+  }
+  listProfileVersions(id: string, limit: number, cursor: string | null) {
+    return this.datasets.listProfileVersions(id, limit, cursor);
+  }
+  saveProfileVersion(id: string, body: ProfileVersionCreate) {
+    return this.datasets.saveProfileVersion(id, body);
+  }
+  getProfileVersion(id: string, version: number) {
+    return this.datasets.getProfileVersion(id, version);
+  }
+  listDatasets(statuses: DatasetStatus[] | null, limit: number, cursor: string | null) {
+    return this.datasets.listDatasets(statuses, limit, cursor);
+  }
+  createDataset(body: DatasetCreate) {
+    return this.datasets.createDataset(body);
+  }
+  getDataset(id: string) {
+    return this.datasets.getDataset(id);
+  }
+  patchDataset(id: string, body: DatasetPatch) {
+    return this.datasets.patchDataset(id, body);
+  }
+  deleteDataset(id: string) {
+    this.datasets.deleteDataset(id);
+  }
+  datasetMembers(id: string, selection: Selection, op: "add" | "remove"): CountResult {
+    return this.datasets.datasetMembers(id, selection, op);
+  }
+  datasetFunnel(id: string) {
+    return this.datasets.datasetFunnel(id);
+  }
+  createTarget(datasetId: string, body: TargetCreate) {
+    return this.datasets.createTarget(datasetId, body);
+  }
+  patchTarget(id: string, body: TargetPatch) {
+    return this.datasets.patchTarget(id, body);
+  }
+  deleteTarget(id: string) {
+    this.datasets.deleteTarget(id);
+  }
+  previewDataset(datasetId: string, body: DatasetPreviewRequest) {
+    return this.datasets.previewDataset(datasetId, body);
+  }
+  listBuilds(datasetId: string, limit: number, cursor: string | null) {
+    return this.datasets.listBuilds(datasetId, limit, cursor);
+  }
+  createBuild(datasetId: string, body: BuildCreate) {
+    return this.datasets.createBuild(datasetId, body);
+  }
+  getBuild(id: string) {
+    return this.datasets.getBuild(id);
+  }
+  patchBuild(id: string, body: BuildPatch) {
+    return this.datasets.patchBuild(id, body);
+  }
+  deleteBuild(id: string) {
+    this.datasets.deleteBuild(id);
+  }
+  createCompileRun(buildId: string, body: CompileRunCreate) {
+    return this.datasets.createCompileRun(buildId, body);
+  }
+  listOutputs(
+    runId: string,
+    statuses: OutputStatus[] | null,
+    patches: PatchState[] | null,
+    limit: number,
+    cursor: string | null,
+  ) {
+    return this.datasets.listOutputs(runId, statuses, patches, limit, cursor);
+  }
+  getOutput(runId: string, assetId: string) {
+    return this.datasets.getOutput(runId, assetId);
+  }
+  compareBuilds(buildId: string, against: string | null) {
+    return this.datasets.compareBuilds(buildId, against);
+  }
+  buildMemberChanges(
+    buildId: string,
+    against: string | null,
+    changes: MemberChangeKind[] | null,
+    limit: number,
+    cursor: string | null,
+  ) {
+    return this.datasets.buildMemberChanges(buildId, against, changes, limit, cursor);
+  }
+  outputChanges(
+    runId: string,
+    against: string,
+    changes: OutputChangeKind[] | null,
+    limit: number,
+    cursor: string | null,
+  ) {
+    return this.datasets.outputChanges(runId, against, changes, limit, cursor);
+  }
+  listPatches(targetId: string, stale: boolean | null, limit: number, cursor: string | null) {
+    return this.datasets.listPatches(targetId, stale, limit, cursor);
+  }
+  putPatch(targetId: string, assetId: string, body: PatchWrite) {
+    return this.datasets.putPatch(targetId, assetId, body);
+  }
+  deletePatch(targetId: string, assetId: string) {
+    this.datasets.deletePatch(targetId, assetId);
+  }
+  rebasePatch(targetId: string, assetId: string, body: PatchRebase) {
+    return this.datasets.rebasePatch(targetId, assetId, body);
+  }
+  exportRoots() {
+    return this.datasets.exportRoots();
+  }
+  createExport(runId: string, body: ExportCreate) {
+    return this.datasets.createExport(runId, body);
+  }
+  listExports(datasetId: string | null, limit: number, cursor: string | null) {
+    return this.datasets.listExports(datasetId, limit, cursor);
+  }
+  getExport(id: string) {
+    return this.datasets.getExport(id);
   }
 
   // ---------- M2b · 抽检批次 ----------

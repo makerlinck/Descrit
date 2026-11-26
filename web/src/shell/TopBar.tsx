@@ -2,6 +2,7 @@
 import { ChevronRight, Search, TriangleAlert } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { useBuild, useDataset, useProfile } from "../api/datasets";
 import { useAsset, useCollections } from "../api/hooks";
 import { useIssueStats, useReviewBatch } from "../api/review";
 import type { Collection } from "../api/types";
@@ -40,8 +41,40 @@ function useBreadcrumbs(): Crumb[] {
   const asset = useAsset(pathname.startsWith("/library") ? assetId : null);
   const batchId = /^\/review\/([^/]+)/.exec(pathname)?.[1] ?? null;
   const batch = useReviewBatch(batchId);
+  // M3：数据集 › 名称 › #构建 / 预览；数据集 › 编译配置 › profile
+  const dsMatch = /^\/datasets\/([^/]+)(?:\/(builds|preview)(?:\/([^/]+))?)?/.exec(pathname);
+  const datasetId = dsMatch?.[1] ?? null;
+  const dataset = useDataset(datasetId);
+  const buildId = dsMatch?.[2] === "builds" ? (dsMatch[3] ?? null) : null;
+  const build = useBuild(buildId);
+  const profileId = /^\/profiles\/([^/]+)/.exec(pathname)?.[1] ?? null;
+  const profile = useProfile(profileId);
   return useMemo(() => {
     if (pathname.startsWith("/jobs")) return [{ label: t.jobs.centerTitle, to: null }];
+    if (pathname.startsWith("/datasets")) {
+      const crumbs: Crumb[] = [{ label: t.shell.nav.datasets, to: datasetId ? "/datasets" : null }];
+      if (datasetId && dataset.data) {
+        const sub = dsMatch?.[2];
+        crumbs.push({ label: dataset.data.name, to: sub ? `/datasets/${datasetId}` : null });
+        if (sub === "builds" && build.data) {
+          crumbs.push({
+            label: t.datasets.builds.title(build.data.seq, build.data.label),
+            to: null,
+          });
+        } else if (sub === "preview") {
+          crumbs.push({ label: t.datasetPreview.title, to: null });
+        }
+      }
+      return crumbs;
+    }
+    if (pathname.startsWith("/profiles")) {
+      const crumbs: Crumb[] = [
+        { label: t.shell.nav.datasets, to: "/datasets" },
+        { label: t.profiles.title, to: profileId ? "/profiles" : null },
+      ];
+      if (profileId && profile.data) crumbs.push({ label: profile.data.name, to: null });
+      return crumbs;
+    }
     if (pathname.startsWith("/review")) {
       const crumbs: Crumb[] = [{ label: t.shell.nav.review, to: batchId ? "/review" : null }];
       if (batchId && batch.data) crumbs.push({ label: batch.data.title, to: null });
@@ -60,7 +93,20 @@ function useBreadcrumbs(): Crumb[] {
     }
     if (assetId && asset.data) crumbs.push({ label: asset.data.title, to: null });
     return crumbs;
-  }, [pathname, collections.data, assetId, asset.data, batchId, batch.data]);
+  }, [
+    pathname,
+    collections.data,
+    assetId,
+    asset.data,
+    batchId,
+    batch.data,
+    datasetId,
+    dataset.data,
+    dsMatch?.[2],
+    build.data,
+    profileId,
+    profile.data,
+  ]);
 }
 
 function Breadcrumbs() {

@@ -3,6 +3,7 @@
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
+import { useDatasetMembers } from "../../api/datasets";
 import { errorText } from "../../api/errorText";
 import {
   registerListViewport,
@@ -39,6 +40,7 @@ import {
   selectedCount,
   toSelection,
 } from "../../lib/selection";
+import type { CreateDatasetSources } from "../datasets/CreateDatasetDialog";
 import { AnnotateDialog } from "./AnnotateDialog";
 import { AssetGrid, type GridHandle } from "./AssetGrid";
 import { BatchBar } from "./BatchBar";
@@ -59,6 +61,10 @@ const CreateBatchDialog = lazy(() =>
 );
 
 const Viewer = lazy(() => loadViewer().then((m) => ({ default: m.Viewer })));
+// 新建数据集的对话框按需加载（与数据集页共用，M3）
+const CreateDatasetDialog = lazy(() =>
+  import("../datasets/CreateDatasetDialog").then((m) => ({ default: m.CreateDatasetDialog })),
+);
 
 function useIdlePreload(load: () => Promise<unknown>) {
   useEffect(() => {
@@ -145,8 +151,13 @@ export function LibraryPage() {
   const addMut = useCollectionMembers("add");
   const removeMut = useCollectionMembers("remove");
   const emptyTrash = useEmptyTrash();
+  const datasetAdd = useDatasetMembers("add");
   const busy =
-    trashMut.isPending || restoreMut.isPending || addMut.isPending || removeMut.isPending;
+    trashMut.isPending ||
+    restoreMut.isPending ||
+    addMut.isPending ||
+    removeMut.isPending ||
+    datasetAdd.isPending;
 
   const currentCollection =
     scope.kind === "collection"
@@ -224,6 +235,24 @@ export function LibraryPage() {
     const sel = toSelection(selection, assetFilter);
     if (sel) setBatchSel({ selection: sel, count });
   };
+
+  // ---------- 数据集（M3）：从当前选择或当前筛选新建、加入数据集；侧栏集合的菜单中从集合新建 ----------
+
+  const [datasetSources, setDatasetSources] = useState<CreateDatasetSources | null>(null);
+  const doCreateDataset = () => {
+    const sel = toSelection(selection, assetFilter);
+    if (!sel) return;
+    setDatasetSources({
+      selection: { selection: sel, count },
+      filter: { filter: assetFilter, total },
+      initial: "selection",
+    });
+  };
+  const doAddToDataset = (datasetId: string, name: string) =>
+    runBatch(
+      (sel) => datasetAdd.mutateAsync({ id: datasetId, selection: sel }),
+      (n) => t.datasets.added(name, n),
+    );
 
   const doAnnotate = () => {
     const sel = toSelection(selection, assetFilter);
@@ -396,6 +425,9 @@ export function LibraryPage() {
         onScope={goScope}
         inert={!!openAssetId}
         onDropAssets={dropAssets}
+        onCreateDataset={(collectionId) =>
+          setDatasetSources({ collection: true, collectionId, initial: "collection" })
+        }
       />
       <div className={s.center} inert={!!openAssetId}>
         <FilterBar
@@ -460,6 +492,8 @@ export function LibraryPage() {
             onClear={() => setSelection(clearSelection())}
             onAnnotate={doAnnotate}
             onReviewBatch={doReviewBatch}
+            onCreateDataset={doCreateDataset}
+            onAddToDataset={doAddToDataset}
           />
         </div>
       </div>
@@ -506,6 +540,15 @@ export function LibraryPage() {
             selection={batchSel.selection}
             count={batchSel.count}
             onClose={() => setBatchSel(null)}
+          />
+        </Suspense>
+      ) : null}
+      {datasetSources ? (
+        <Suspense fallback={null}>
+          <CreateDatasetDialog
+            open
+            sources={datasetSources}
+            onClose={() => setDatasetSources(null)}
           />
         </Suspense>
       ) : null}

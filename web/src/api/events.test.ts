@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authStore } from "../auth/authStore";
 import { installMockDb } from "../mocks/node";
 import { annotationKeys } from "./annotation";
+import { datasetKeys } from "./datasets";
+import { markDeleted } from "./deleted";
 import { BACKOFF_MS, connectEvents, parseEvent } from "./events";
-import { queryKeys } from "./hooks";
+import { queryKeys, refreshAll } from "./hooks";
 import { reviewKeys } from "./review";
 import type { Job, JobStatus } from "./types";
 import { vocabKeys } from "./vocab";
@@ -233,6 +235,240 @@ describe("M2b 的事件", () => {
     vi.advanceTimersByTime(400);
     expect(invalidated(vocabKeys.entity("e1"))).toBe(true);
     expect(invalidated(vocabKeys.referenceList)).toBe(true);
+    stop();
+  });
+});
+
+describe("M3 的事件", () => {
+  const DS = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
+  const OTHER = "01ARZ3NDEKTSV4RRFFQ69G5FA2";
+  const BUILD = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+  const BUILD2 = "01ARZ3NDEKTSV4RRFFQ69G5FB2";
+  const RUN = "01ARZ3NDEKTSV4RRFFQ69G5FC1";
+  const PROFILE = "01ARZ3NDEKTSV4RRFFQ69G5FD1";
+  const send = (e: unknown) => last().onmessage?.({ data: JSON.stringify(e) });
+  const invalidated = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+
+  it("datasets.changed、builds.changed、profiles.changed 被识别", () => {
+    for (const e of [
+      { type: "datasets.changed", dataset_ids: [DS] },
+      { type: "builds.changed", dataset_id: DS, build_ids: [BUILD] },
+      { type: "profiles.changed", profile_ids: [PROFILE] },
+    ]) {
+      expect(parseEvent(JSON.stringify(e))).toEqual(e);
+    }
+  });
+
+  it("datasets.changed：列表与这个数据集的详情、漏斗、构建历史、导出记录失效，其它数据集不受影响", () => {
+    vi.useFakeTimers();
+    const keys = {
+      list: datasetKeys.datasetList(["active"]),
+      one: datasetKeys.dataset(DS),
+      funnel: datasetKeys.funnel(DS),
+      builds: datasetKeys.builds(DS),
+      exports: datasetKeys.exportList(DS),
+    };
+    for (const k of Object.values(keys)) qc.setQueryData(k, {});
+    qc.setQueryData(datasetKeys.dataset(OTHER), {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "datasets.changed", dataset_ids: [DS] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(keys)) expect(invalidated(k), name).toBe(true);
+    expect(invalidated(datasetKeys.dataset(OTHER))).toBe(false);
+    stop();
+  });
+
+  it("datasets.changed 的 dataset_ids 为空数组（超过 100 个数据集，9bb203d）：全部数据集查询失效", () => {
+    vi.useFakeTimers();
+    qc.setQueryData(datasetKeys.dataset(DS), {});
+    qc.setQueryData(datasetKeys.funnel(OTHER), {});
+    qc.setQueryData(datasetKeys.exportList(OTHER), {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "datasets.changed", dataset_ids: [] });
+    vi.advanceTimersByTime(400);
+    expect(invalidated(datasetKeys.dataset(DS))).toBe(true);
+    expect(invalidated(datasetKeys.funnel(OTHER))).toBe(true);
+    expect(invalidated(datasetKeys.exportList(OTHER))).toBe(true);
+    stop();
+  });
+
+  it("builds.changed：构建详情、产物详情与对比在合并窗口后失效，产物页按节流间隔失效", () => {
+    vi.useFakeTimers();
+    qc.setQueryData(datasetKeys.build(BUILD), {});
+    qc.setQueryData(datasetKeys.output(BUILD, RUN, "a1"), {});
+    qc.setQueryData(datasetKeys.compare(BUILD, null), {});
+    qc.setQueryData(datasetKeys.outputs(BUILD, RUN, "all"), {});
+    qc.setQueryData(datasetKeys.outputs(BUILD2, RUN, "all"), {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x", outputThrottleMs: 2000 });
+    send({ type: "builds.changed", dataset_id: DS, build_ids: [BUILD] });
+    vi.advanceTimersByTime(400);
+    expect(invalidated(datasetKeys.build(BUILD))).toBe(true);
+    expect(invalidated(datasetKeys.output(BUILD, RUN, "a1"))).toBe(true);
+    expect(invalidated(datasetKeys.compare(BUILD, null))).toBe(true);
+    // 第一次在合并窗口之后（上一次刷新足够早）；其它构建的产物页不受影响
+    expect(invalidated(datasetKeys.outputs(BUILD, RUN, "all"))).toBe(true);
+    expect(invalidated(datasetKeys.outputs(BUILD2, RUN, "all"))).toBe(false);
+    // 之后的事件：产物页至多每 2 秒一次
+    qc.setQueryData(datasetKeys.outputs(BUILD, RUN, "all"), {});
+    send({ type: "builds.changed", dataset_id: DS, build_ids: [BUILD] });
+    vi.advanceTimersByTime(400);
+    expect(invalidated(datasetKeys.outputs(BUILD, RUN, "all"))).toBe(false);
+    vi.advanceTimersByTime(1600);
+    expect(invalidated(datasetKeys.outputs(BUILD, RUN, "all"))).toBe(true);
+    stop();
+  });
+
+  it("builds.changed 不刷新漏斗、分段计数、导出记录、成员网格与成员变化；只刷新涉及这些构建的对比（评审 #6、N2）", () => {
+    vi.useFakeTimers();
+    const OTHER_BUILD = "01ARZ3NDEKTSV4RRFFQ69G5FB3";
+    const BUILD3 = "01ARZ3NDEKTSV4RRFFQ69G5FB4";
+    qc.setQueryData(datasetKeys.build(BUILD2), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(BUILD3), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(OTHER_BUILD), { dataset_id: OTHER });
+    const keep = {
+      funnel: datasetKeys.funnel(DS),
+      exports: datasetKeys.exportList(DS),
+      segment: ["asset-total", { dataset_id: DS, has_tags: false }],
+      otherCompare: datasetKeys.compare(OTHER_BUILD, null),
+      otherOutput: datasetKeys.output(OTHER_BUILD, RUN, "a1"),
+      // 成员变化只取决于快照
+      memberChanges: datasetKeys.memberChanges(BUILD, null, "added"),
+      // 两边都不是 BUILD 的对比
+      unrelatedCompare: datasetKeys.compare(BUILD3, BUILD2),
+      unrelatedChanges: datasetKeys.outputChanges(BUILD3, RUN, RUN, "changed"),
+    };
+    const refresh = {
+      list: datasetKeys.datasetList(["active"]),
+      one: datasetKeys.dataset(DS),
+      builds: datasetKeys.builds(DS),
+      // 产物详情带 latest_run：同一数据集中别的构建的产物详情也刷新
+      siblingOutput: datasetKeys.output(BUILD2, RUN, "a1"),
+      thisCompare: datasetKeys.compare(BUILD, null),
+      thisChanges: datasetKeys.outputChanges(BUILD, RUN, RUN, "changed"),
+      // 另一边是 BUILD 的对比（按缓存的 against）与它的产物变化
+      againstCompare: datasetKeys.compare(BUILD2, null),
+      againstChanges: datasetKeys.outputChanges(BUILD2, RUN, RUN, "changed"),
+    };
+    for (const k of [...Object.values(keep), ...Object.values(refresh)]) qc.setQueryData(k, {});
+    qc.setQueryData(datasetKeys.compare(BUILD2, null), { against: { build_id: BUILD } });
+    qc.setQueryData(datasetKeys.compare(BUILD3, BUILD2), { against: { build_id: BUILD2 } });
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "builds.changed", dataset_id: DS, build_ids: [BUILD] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(keep)) expect(invalidated(k), name).toBe(false);
+    for (const [name, k] of Object.entries(refresh)) expect(invalidated(k), name).toBe(true);
+    stop();
+  });
+
+  it("本客户端删除了的数据集、构建与 profile：之后的事件不让它们的查询失效（评审 N1）", async () => {
+    vi.useFakeTimers();
+    qc.setQueryData(datasetKeys.build(BUILD), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(BUILD2), { dataset_id: DS });
+    const gone = {
+      build: datasetKeys.build(BUILD),
+      output: datasetKeys.output(BUILD, RUN, "a1"),
+      compare: datasetKeys.compare(BUILD, null),
+      profile: datasetKeys.profile(PROFILE),
+    };
+    const live = {
+      sibling: datasetKeys.build(BUILD2),
+      builds: datasetKeys.builds(DS),
+      one: datasetKeys.dataset(DS),
+      profiles: datasetKeys.profileList,
+    };
+    for (const k of [...Object.values(gone), ...Object.values(live)]) qc.setQueryData(k, {});
+    qc.setQueryData(datasetKeys.build(BUILD), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(BUILD2), { dataset_id: DS });
+    markDeleted(BUILD);
+    markDeleted(PROFILE);
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "datasets.changed", dataset_ids: [DS] });
+    send({ type: "builds.changed", dataset_id: DS, build_ids: [BUILD] });
+    send({ type: "profiles.changed", profile_ids: [PROFILE] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(gone)) expect(invalidated(k), name).toBe(false);
+    for (const [name, k] of Object.entries(live)) expect(invalidated(k), name).toBe(true);
+    // 数据集被删除：它的查询与它的构建的查询都不再失效（空数组也一样）
+    for (const k of Object.values(live)) qc.setQueryData(k, {});
+    qc.setQueryData(datasetKeys.build(BUILD2), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.dataset(OTHER), {});
+    markDeleted(DS);
+    send({ type: "datasets.changed", dataset_ids: [] });
+    vi.advanceTimersByTime(400);
+    expect(invalidated(datasetKeys.dataset(DS))).toBe(false);
+    expect(invalidated(datasetKeys.build(BUILD2))).toBe(false);
+    expect(invalidated(datasetKeys.dataset(OTHER))).toBe(true);
+    stop();
+  });
+
+  it("datasets.changed 刷新这个数据集下的全部数据：构建范围的查询、预览、分段计数（5b6bcc6、评审 #3 / #5）", () => {
+    vi.useFakeTimers();
+    const OTHER_BUILD = "01ARZ3NDEKTSV4RRFFQ69G5FB3";
+    qc.setQueryData(datasetKeys.build(BUILD), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(OTHER_BUILD), { dataset_id: OTHER });
+    const refresh = {
+      outputs: datasetKeys.outputs(BUILD, RUN, "all"),
+      output: datasetKeys.output(BUILD, RUN, "a1"),
+      compare: datasetKeys.compare(BUILD, null),
+      preview: datasetKeys.preview(DS, { sample_size: 50, target_id: "t" }),
+      segment: ["asset-total", { dataset_id: DS, has_rating: false }],
+    };
+    const keep = {
+      otherOutputs: datasetKeys.outputs(OTHER_BUILD, RUN, "all"),
+      otherPreview: datasetKeys.preview(OTHER, { sample_size: 50, target_id: "t" }),
+      otherSegment: ["asset-total", { dataset_id: OTHER }],
+    };
+    for (const k of [...Object.values(keep), ...Object.values(refresh)]) qc.setQueryData(k, {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "datasets.changed", dataset_ids: [DS] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(refresh)) expect(invalidated(k), name).toBe(true);
+    for (const [name, k] of Object.entries(keep)) expect(invalidated(k), name).toBe(false);
+    expect(invalidated(datasetKeys.build(BUILD))).toBe(true);
+    expect(invalidated(datasetKeys.build(OTHER_BUILD))).toBe(false);
+    // 空数组：全部
+    send({ type: "datasets.changed", dataset_ids: [] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(keep)) expect(invalidated(k), name).toBe(true);
+    stop();
+  });
+
+  it("重连后的全部刷新（refreshAll）同样跳过本客户端删除了的对象", async () => {
+    qc.setQueryData(datasetKeys.build(BUILD), { dataset_id: DS });
+    qc.setQueryData(datasetKeys.build(BUILD2), { dataset_id: OTHER });
+    qc.setQueryData(datasetKeys.output(BUILD, RUN, "a1"), {});
+    qc.setQueryData(datasetKeys.dataset(DS), {});
+    qc.setQueryData(datasetKeys.exportList(DS), {});
+    qc.setQueryData(datasetKeys.dataset(OTHER), {});
+    qc.setQueryData(datasetKeys.profile(PROFILE), {});
+    markDeleted(DS, "pending");
+    markDeleted(PROFILE);
+    await refreshAll(qc);
+    for (const k of [
+      datasetKeys.build(BUILD),
+      datasetKeys.output(BUILD, RUN, "a1"),
+      datasetKeys.dataset(DS),
+      datasetKeys.exportList(DS),
+      datasetKeys.profile(PROFILE),
+    ]) {
+      expect(invalidated(k), JSON.stringify(k)).toBe(false);
+    }
+    expect(invalidated(datasetKeys.build(BUILD2))).toBe(true);
+    expect(invalidated(datasetKeys.dataset(OTHER))).toBe(true);
+  });
+
+  it("profiles.changed：profile 列表、详情与版本历史失效", () => {
+    vi.useFakeTimers();
+    const keys = {
+      list: datasetKeys.profileList,
+      one: datasetKeys.profile(PROFILE),
+      versions: datasetKeys.profileVersions(PROFILE),
+    };
+    for (const k of Object.values(keys)) qc.setQueryData(k, {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "profiles.changed", profile_ids: [PROFILE] });
+    vi.advanceTimersByTime(400);
+    for (const [name, k] of Object.entries(keys)) expect(invalidated(k), name).toBe(true);
     stop();
   });
 });

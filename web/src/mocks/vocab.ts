@@ -1240,6 +1240,81 @@ export class TermStore {
     return names;
   }
 
+  // ---------- 编译读到的词条事实（M3，mock 编译器用） ----------
+
+  isVerbatim(name: string): boolean {
+    return this.resolveRow(name)?.traits.includes("verbatim") ?? false;
+  }
+
+  /** 与名称同一等价类的资源库词条名（含自身）；无法解析时为 null */
+  classNames(name: string): Set<string> | null {
+    const row = this.resolveRow(name.trim());
+    if (!row) return null;
+    const g = this.groupOfTerm.get(row.id);
+    if (!g) return new Set([row.name]);
+    return new Set(this.libraryMembers(g).map((r) => r.name));
+  }
+
+  /** 弃用替代链的终点（遇到环时停在环前）；没有替代时为 null */
+  replacementOf(name: string): string | null {
+    let row = this.resolveRow(name);
+    if (!row) return null;
+    const seen = new Set<number>([row.id]);
+    let last: TermRow | null = null;
+    while (row.deprecated && row.replacedBy !== null) {
+      const next = this.rows.get(row.replacedBy);
+      if (!next || seen.has(next.id)) break;
+      seen.add(next.id);
+      last = next;
+      row = next;
+    }
+    return last ? last.name : null;
+  }
+
+  /** 命名基准：词条所在等价组中该参考词库的成员名 */
+  vocabularyName(name: string, vocabularyId: string): string | null {
+    const row = this.resolveRow(name);
+    if (!row) return null;
+    const g = this.groupOfTerm.get(row.id);
+    const group = g ? this.groups.get(g) : undefined;
+    for (const m of group?.members ?? []) {
+      if (m.kind !== "reference") continue;
+      const ref = this.refs.refs.get(m.refId);
+      if (ref && ref.vocabId === vocabularyId) return ref.name;
+    }
+    return null;
+  }
+
+  hasVocabulary(id: string): boolean {
+    return this.refs.vocabs.has(id);
+  }
+
+  hasEntity(id: string): boolean {
+    return this.entities.has(id);
+  }
+
+  /** 实体的身份词条与固有属性词条名 */
+  entityFacts(id: string): { identity: string[]; intrinsics: string[] } | null {
+    const e = this.entities.get(id);
+    if (!e) return null;
+    const names = (ids: number[]) =>
+      ids.map((i) => this.rows.get(i)?.name).filter((x): x is string => !!x);
+    return { identity: names(e.terms), intrinsics: names(e.intrinsics) };
+  }
+
+  entityIdentities(): { id: string; identity: string[] }[] {
+    return [...this.entities.values()].map((e) => ({
+      id: e.id,
+      identity: this.entityNames(e),
+    }));
+  }
+
+  /** 实体的 ID（按名称查找；seed 用） */
+  entityIdByName(name: string): string | null {
+    for (const e of this.entities.values()) if (e.name === name) return e.id;
+    return null;
+  }
+
   // ---------- 实体（plan §3.4.3） ----------
 
   private entityRow(id: string): EntityRow {

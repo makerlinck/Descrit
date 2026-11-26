@@ -1,7 +1,10 @@
-// 批量操作条：加入集合、运行标注、移出当前集合（位于手动集合时）、移入回收站；回收站中为恢复（plan §4.3）。
+// 批量操作条：加入集合、运行标注、发起抽检、新建数据集与加入数据集（M3）、移出当前集合（位于手动集合时）、
+// 移入回收站；回收站中为恢复（plan §4.3）。
 import {
   CircleCheck,
   ClipboardCheck,
+  Database,
+  DatabaseZap,
   Folder,
   FolderMinus,
   FolderPlus,
@@ -10,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import { useDatasets } from "../../api/datasets";
 import { useCollections } from "../../api/hooks";
 import type { Collection } from "../../api/types";
 import { Popover } from "../../components/Popover";
@@ -36,6 +40,45 @@ function manualOptions(list: readonly Collection[]): { c: Collection; depth: num
   return out;
 }
 
+/** 加入数据集：进行中的数据集（只在打开时请求） */
+function DatasetMenu({ onPick }: { onPick: (datasetId: string, name: string) => void }) {
+  const list = useDatasets(["active"]);
+  const items = list.data?.pages.flatMap((p) => p.items) ?? [];
+  return (
+    <div className={s.menu} role="menu">
+      {items.map((d) => (
+        <button
+          key={d.dataset_id}
+          type="button"
+          role="menuitem"
+          className={u.menuItem}
+          onClick={() => onPick(d.dataset_id, d.name)}
+        >
+          <Database />
+          <span className={s.menuName}>{d.name}</span>
+          <span className={u.menuItemMeta}>{formatCount(d.member_count)}</span>
+        </button>
+      ))}
+      {list.hasNextPage ? (
+        <button
+          type="button"
+          role="menuitem"
+          className={u.menuItem}
+          disabled={list.isFetchingNextPage}
+          onClick={() => void list.fetchNextPage()}
+        >
+          {t.common.loadMore}
+        </button>
+      ) : null}
+      {list.isSuccess && items.length === 0 ? (
+        <span className={u.menuItem} aria-disabled="true">
+          {t.datasets.noDatasets}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export function BatchBar({
   count,
   total,
@@ -49,6 +92,8 @@ export function BatchBar({
   onClear,
   onAnnotate,
   onReviewBatch,
+  onCreateDataset,
+  onAddToDataset,
 }: {
   count: number;
   total: number;
@@ -63,11 +108,16 @@ export function BatchBar({
   onAnnotate: () => void;
   /** 发起抽检（M2b） */
   onReviewBatch: () => void;
+  /** 新建数据集与加入数据集（M3） */
+  onCreateDataset: () => void;
+  onAddToDataset: (datasetId: string, name: string) => void;
 }) {
   const collections = useCollections();
   const options = useMemo(() => manualOptions(collections.data ?? []), [collections.data]);
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
+  const [dsOpen, setDsOpen] = useState(false);
+  const dsAnchor = useRef<HTMLButtonElement>(null);
   if (count === 0) return null;
   return (
     <div className={s.bar} role="toolbar" aria-label={t.selection.batchLabel}>
@@ -139,6 +189,42 @@ export function BatchBar({
           >
             {t.batch.create}
           </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<DatabaseZap />}
+            onClick={onCreateDataset}
+            disabled={busy}
+          >
+            {t.selection.createDataset}
+          </Button>
+          <Button
+            ref={dsAnchor}
+            size="sm"
+            variant="ghost"
+            icon={<Database />}
+            onClick={() => setDsOpen((v) => !v)}
+            disabled={busy}
+            aria-expanded={dsOpen}
+          >
+            {t.selection.addToDataset}
+          </Button>
+          <Popover
+            anchor={dsAnchor}
+            open={dsOpen}
+            onClose={() => setDsOpen(false)}
+            placement="top-start"
+            label={t.datasets.addTitle}
+          >
+            {dsOpen ? (
+              <DatasetMenu
+                onPick={(id, name) => {
+                  setDsOpen(false);
+                  onAddToDataset(id, name);
+                }}
+              />
+            ) : null}
+          </Popover>
           {inManualCollection ? (
             <Button
               size="sm"

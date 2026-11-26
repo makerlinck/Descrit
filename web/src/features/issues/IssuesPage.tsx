@@ -118,7 +118,9 @@ export function IssuesPage() {
         ? issue.asset.title
         : issue.kind === "unknown_terms"
           ? issue.term.name
-          : issue.batch.title;
+          : issue.kind === "patch_stale"
+            ? issue.asset.title
+            : issue.batch.title;
     return (
       <>
         <input
@@ -162,6 +164,39 @@ export function IssuesPage() {
             >
               {t.issues.viewInLibrary}
             </Button>
+          </>
+        ) : issue.kind === "patch_stale" ? (
+          <>
+            {issue.asset.purged ? (
+              <span className={s.thumb} />
+            ) : (
+              <img className={s.thumb} src={thumbUrl(issue.asset.asset_id)} alt="" loading="lazy" />
+            )}
+            <span className={s.grow}>
+              {issue.asset.purged ? t.datasets.outputs.purged : issue.asset.title}
+            </span>
+            <span className={s.mono}>
+              {t.issues.patchStaleSubject(
+                issue.dataset.name,
+                issue.target.name,
+                issue.run.build_seq,
+              )}
+            </span>
+            {/* 已解决的问题可能指向已删除的目标或构建（3ba7598），只对 open / 已忽略的提供「打开」 */}
+            {issue.status !== "resolved" ? (
+              <Button
+                size="sm"
+                onClick={() =>
+                  navigate(
+                    `/datasets/${issue.dataset.dataset_id}/builds/${issue.run.build_id}?${new URLSearchParams(
+                      { target: issue.target.target_id, asset: issue.asset.asset_id },
+                    ).toString()}`,
+                  )
+                }
+              >
+                {t.issues.open}
+              </Button>
+            ) : null}
           </>
         ) : (
           <>

@@ -10,6 +10,8 @@ import { installMockDb, server } from "../mocks/node";
 export interface RecordedRequest {
   method: string;
   path: string;
+  /** 查询参数（M3：产物表的筛选等） */
+  search: string;
   body: unknown;
 }
 
@@ -33,7 +35,12 @@ export function recordRequests(): { requests: RecordedRequest[]; stop: () => voi
   const listener = ({ request }: { request: Request }) => {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/")) return;
-    const entry: RecordedRequest = { method: request.method, path: url.pathname, body: null };
+    const entry: RecordedRequest = {
+      method: request.method,
+      path: url.pathname,
+      search: url.search,
+      body: null,
+    };
     requests.push(entry);
     if ((request.headers.get("content-type") ?? "").includes("application/json")) {
       void request

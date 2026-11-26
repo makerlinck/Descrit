@@ -15,10 +15,25 @@ import type {
   BaselineCommit,
   BaselineCommitResult,
   BatchVerdict,
+  Build,
+  BuildCreate,
+  BuildPage,
+  BuildPatch,
   CollectionCreate,
   CollectionList,
   CollectionPatch,
+  CompareSummary,
+  CompileRun,
+  CompileRunCreate,
   CountResult,
+  Dataset,
+  DatasetCreate,
+  DatasetFunnel,
+  DatasetPage,
+  DatasetPatch,
+  DatasetPreview,
+  DatasetPreviewRequest,
+  DatasetStatus,
   Entity,
   EntityCreate,
   EntityKind,
@@ -29,6 +44,10 @@ import type {
   EquivalenceRemove,
   EquivalenceRemoveResult,
   ErrorCode,
+  ExportCreate,
+  ExportPage,
+  ExportRecord,
+  ExportRoots,
   Health,
   ImportRoots,
   IssueActionRequest,
@@ -42,13 +61,33 @@ import type {
   JobPage,
   JobStatus,
   LibraryStats,
+  MemberChangeKind,
+  MemberChangePage,
   Meta,
   ModelList,
   ModelTestRequest,
   ModelTestResult,
   NlLanguageRequest,
   NlLanguageResult,
+  OutputChangeKind,
+  OutputChangePage,
+  OutputDetail,
+  OutputPage,
+  OutputStatus,
+  Patch,
+  PatchPage,
+  PatchRebase,
+  PatchState,
+  PatchWrite,
   PathImportRequest,
+  Profile,
+  ProfileCreate,
+  ProfileList,
+  ProfilePatch,
+  ProfilePresetList,
+  ProfileVersion,
+  ProfileVersionCreate,
+  ProfileVersionPage,
   Proposal,
   ProposalList,
   ProposalRejectRequest,
@@ -71,6 +110,9 @@ import type {
   SessionCreate,
   Settings,
   SettingsPatch,
+  Target,
+  TargetCreate,
+  TargetPatch,
   Term,
   TermCategory,
   TermCreate,
@@ -86,11 +128,16 @@ import type {
 } from "../api/types";
 import {
   BATCH_VERDICTS,
+  DATASET_STATUSES,
   ENTITY_KINDS,
   ISSUE_KINDS,
   ISSUE_STATUSES,
   JOB_ITEM_STATUSES,
   JOB_STATUSES,
+  MEMBER_CHANGE_KINDS,
+  OUTPUT_CHANGE_KINDS,
+  OUTPUT_STATUSES,
+  PATCH_STATES,
   PROPOSAL_STATUSES,
   REVIEW_BATCH_STATUSES,
   TERM_CATEGORIES,
@@ -218,6 +265,15 @@ function selectionBody(body: SelectionRequest) {
     throw new MockHttpError(400, "invalid_request", "invalid ids");
   }
   return sel;
+}
+
+/** 下载的 Content-Disposition：ASCII 回退名与 RFC 5987 的 filename* */
+function contentDisposition(name: string): string {
+  const star = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallbackName(name)}"; filename*=UTF-8''${star}`;
 }
 
 /** 缩略图缓存（按 asset_id 与 size） */
@@ -852,6 +908,386 @@ export function createHandlers(db: MockDb) {
       "*/api/issues/reopen",
       guarded(db, async ({ request }) =>
         HttpResponse.json<CountResult>(db.reopenIssues(await json<IssueActionRequest>(request))),
+      ),
+    ),
+
+    // ---------- M3 · 编译配置 ----------
+    http.get(
+      "*/api/profiles",
+      guarded(db, () => HttpResponse.json<ProfileList>(db.listProfiles())),
+    ),
+    http.post(
+      "*/api/profiles",
+      guarded(db, async ({ request }) =>
+        HttpResponse.json<Profile>(db.createProfile(await json<ProfileCreate>(request)), {
+          status: 201,
+        }),
+      ),
+    ),
+    http.get(
+      "*/api/profiles/presets",
+      guarded(db, () => HttpResponse.json<ProfilePresetList>(db.profilePresets())),
+    ),
+    http.get(
+      "*/api/profiles/:profile_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Profile>(db.getProfile(ulidParam(params, "profile_id"))),
+      ),
+    ),
+    http.patch(
+      "*/api/profiles/:profile_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "profile_id");
+        return HttpResponse.json<Profile>(db.patchProfile(id, await json<ProfilePatch>(request)));
+      }),
+    ),
+    http.delete(
+      "*/api/profiles/:profile_id",
+      guarded(db, ({ params }) => {
+        db.deleteProfile(ulidParam(params, "profile_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.get(
+      "*/api/profiles/:profile_id/versions",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "profile_id");
+        const url = new URL(request.url);
+        return HttpResponse.json<ProfileVersionPage>(
+          db.listProfileVersions(id, intParam(url, "limit", 100), url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/profiles/:profile_id/versions",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "profile_id");
+        const r = db.saveProfileVersion(id, await json<ProfileVersionCreate>(request));
+        return HttpResponse.json<Profile>(r.profile, { status: r.created ? 201 : 200 });
+      }),
+    ),
+    http.get(
+      "*/api/profiles/:profile_id/versions/:version",
+      guarded(db, ({ params }) => {
+        const id = ulidParam(params, "profile_id");
+        const raw = param(params, "version");
+        if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new MockHttpError(404, "not_found", "version");
+        return HttpResponse.json<ProfileVersion>(db.getProfileVersion(id, Number(raw)));
+      }),
+    ),
+
+    // ---------- M3 · 数据集 ----------
+    http.get(
+      "*/api/datasets",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        return HttpResponse.json<DatasetPage>(
+          db.listDatasets(
+            enumList<DatasetStatus>(url, "status", DATASET_STATUSES),
+            intParam(url, "limit", 100),
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/datasets",
+      guarded(db, async ({ request }) => {
+        const body = await json<DatasetCreate>(request);
+        if (body.selection !== undefined) selectionBody(body as unknown as SelectionRequest);
+        return HttpResponse.json<Dataset>(db.createDataset(body), { status: 201 });
+      }),
+    ),
+    http.get(
+      "*/api/datasets/:dataset_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Dataset>(db.getDataset(ulidParam(params, "dataset_id"))),
+      ),
+    ),
+    http.patch(
+      "*/api/datasets/:dataset_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        return HttpResponse.json<Dataset>(db.patchDataset(id, await json<DatasetPatch>(request)));
+      }),
+    ),
+    http.delete(
+      "*/api/datasets/:dataset_id",
+      guarded(db, ({ params }) => {
+        db.deleteDataset(ulidParam(params, "dataset_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/datasets/:dataset_id/members/add",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>(db.datasetMembers(id, sel, "add"));
+      }),
+    ),
+    http.post(
+      "*/api/datasets/:dataset_id/members/remove",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        const sel = selectionBody(await json<SelectionRequest>(request));
+        return HttpResponse.json<CountResult>(db.datasetMembers(id, sel, "remove"));
+      }),
+    ),
+    http.get(
+      "*/api/datasets/:dataset_id/funnel",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<DatasetFunnel>(db.datasetFunnel(ulidParam(params, "dataset_id"))),
+      ),
+    ),
+    http.post(
+      "*/api/datasets/:dataset_id/targets",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        return HttpResponse.json<Target>(db.createTarget(id, await json<TargetCreate>(request)), {
+          status: 201,
+        });
+      }),
+    ),
+    http.patch(
+      "*/api/targets/:target_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "target_id");
+        return HttpResponse.json<Target>(db.patchTarget(id, await json<TargetPatch>(request)));
+      }),
+    ),
+    http.delete(
+      "*/api/targets/:target_id",
+      guarded(db, ({ params }) => {
+        db.deleteTarget(ulidParam(params, "target_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/datasets/:dataset_id/preview",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        return HttpResponse.json<DatasetPreview>(
+          db.previewDataset(id, await json<DatasetPreviewRequest>(request)),
+        );
+      }),
+    ),
+
+    // ---------- M3 · 构建与产物 ----------
+    http.get(
+      "*/api/datasets/:dataset_id/builds",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        const url = new URL(request.url);
+        return HttpResponse.json<BuildPage>(
+          db.listBuilds(id, intParam(url, "limit", 50), url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.post(
+      "*/api/datasets/:dataset_id/builds",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "dataset_id");
+        const text = await request.text();
+        const body = (text ? JSON.parse(text) : {}) as BuildCreate;
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          throw new MockHttpError(400, "invalid_request", "body must be an object");
+        }
+        return HttpResponse.json<Build>(db.createBuild(id, body), { status: 201 });
+      }),
+    ),
+    http.get(
+      "*/api/builds/:build_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<Build>(db.getBuild(ulidParam(params, "build_id"))),
+      ),
+    ),
+    http.patch(
+      "*/api/builds/:build_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "build_id");
+        return HttpResponse.json<Build>(db.patchBuild(id, await json<BuildPatch>(request)));
+      }),
+    ),
+    http.delete(
+      "*/api/builds/:build_id",
+      guarded(db, ({ params }) => {
+        db.deleteBuild(ulidParam(params, "build_id"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/builds/:build_id/runs",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "build_id");
+        return HttpResponse.json<CompileRun>(
+          db.createCompileRun(id, await json<CompileRunCreate>(request)),
+          { status: 201 },
+        );
+      }),
+    ),
+    http.get(
+      "*/api/runs/:run_id/outputs",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "run_id");
+        const url = new URL(request.url);
+        return HttpResponse.json<OutputPage>(
+          db.listOutputs(
+            id,
+            enumList<OutputStatus>(url, "status", OUTPUT_STATUSES),
+            enumList<PatchState>(url, "patch", PATCH_STATES),
+            intParam(url, "limit", 200),
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/runs/:run_id/outputs/:asset_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<OutputDetail>(db.getOutput(ulidParam(params, "run_id"), assetId(params))),
+      ),
+    ),
+    http.get(
+      "*/api/builds/:build_id/compare",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "build_id");
+        const url = new URL(request.url);
+        return HttpResponse.json<CompareSummary>(
+          db.compareBuilds(id, url.searchParams.get("against")),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/builds/:build_id/compare/members",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "build_id");
+        const url = new URL(request.url);
+        return HttpResponse.json<MemberChangePage>(
+          db.buildMemberChanges(
+            id,
+            url.searchParams.get("against"),
+            enumList<MemberChangeKind>(url, "change", MEMBER_CHANGE_KINDS),
+            intParam(url, "limit", 200),
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/runs/:run_id/compare",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "run_id");
+        const url = new URL(request.url);
+        const against = url.searchParams.get("against");
+        if (against === null) throw new MockHttpError(400, "invalid_request", "against required");
+        return HttpResponse.json<OutputChangePage>(
+          db.outputChanges(
+            id,
+            against,
+            enumList<OutputChangeKind>(url, "change", OUTPUT_CHANGE_KINDS),
+            intParam(url, "limit", 200),
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/targets/:target_id/patches",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "target_id");
+        const url = new URL(request.url);
+        const raw = url.searchParams.get("stale");
+        return HttpResponse.json<PatchPage>(
+          db.listPatches(
+            id,
+            raw === null ? null : boolParam(url, "stale", false),
+            intParam(url, "limit", 200),
+            url.searchParams.get("cursor"),
+          ),
+        );
+      }),
+    ),
+    http.put(
+      "*/api/targets/:target_id/patches/:asset_id",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "target_id");
+        return HttpResponse.json<Patch>(
+          db.putPatch(id, assetId(params), await json<PatchWrite>(request)),
+        );
+      }),
+    ),
+    http.delete(
+      "*/api/targets/:target_id/patches/:asset_id",
+      guarded(db, ({ params }) => {
+        db.deletePatch(ulidParam(params, "target_id"), assetId(params));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/targets/:target_id/patches/:asset_id/rebase",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "target_id");
+        return HttpResponse.json<Patch>(
+          db.rebasePatch(id, assetId(params), await json<PatchRebase>(request)),
+        );
+      }),
+    ),
+
+    // ---------- M3 · 导出 ----------
+    http.get(
+      "*/api/exports/roots",
+      guarded(db, () => HttpResponse.json<ExportRoots>(db.exportRoots())),
+    ),
+    http.post(
+      "*/api/runs/:run_id/exports",
+      guarded(db, async ({ request, params }) => {
+        const id = ulidParam(params, "run_id");
+        return HttpResponse.json<ExportRecord>(
+          db.createExport(id, await json<ExportCreate>(request)),
+          { status: 202 },
+        );
+      }),
+    ),
+    http.get(
+      "*/api/runs/:run_id/export.zip",
+      guarded(db, ({ request, params }) => {
+        const id = ulidParam(params, "run_id");
+        const url = new URL(request.url);
+        const q = (k: string) => url.searchParams.get(k) ?? undefined;
+        const zip = db.datasets.exportZip(id, {
+          exporter: q("exporter"),
+          subdir: q("subdir"),
+          caption_extension: q("caption_extension"),
+          include_images: q("include_images"),
+        });
+        // 直接用字节（jsdom 的 Blob 不能交给 Node 的 Response）
+        return new HttpResponse(zip.bytes as Uint8Array<ArrayBuffer>, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/zip",
+            "Content-Disposition": contentDisposition(zip.filename),
+          },
+        });
+      }),
+    ),
+    http.get(
+      "*/api/exports",
+      guarded(db, ({ request }) => {
+        const url = new URL(request.url);
+        const ds = url.searchParams.get("dataset_id");
+        if (ds !== null && !ULID.test(ds)) {
+          throw new MockHttpError(400, "invalid_request", "dataset_id");
+        }
+        return HttpResponse.json<ExportPage>(
+          db.listExports(ds, intParam(url, "limit", 50), url.searchParams.get("cursor")),
+        );
+      }),
+    ),
+    http.get(
+      "*/api/exports/:export_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<ExportRecord>(db.getExport(ulidParam(params, "export_id"))),
       ),
     ),
 

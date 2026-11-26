@@ -193,6 +193,104 @@ export type IssueKindCounts = S["IssueKindCounts"];
 export type IssueStats = S["IssueStats"];
 export type IssueSelection = S["IssueSelection"];
 export type IssueActionRequest = S["IssueActionRequest"];
+export type PatchStaleIssue = S["PatchStaleIssue"];
+
+// ---------- 编译配置、数据集、构建与导出（M3） ----------
+export type ParamName = S["ParamName"];
+export type ParamRef = S["ParamRef"];
+export type ParamDecl = S["ParamDecl"];
+export type Bindings = S["Bindings"];
+export type ProfileConfig = S["ProfileConfig"];
+export type ProfileAdmission = S["ProfileAdmission"];
+export type DeleteRule = S["DeleteRule"];
+export type CategoryDeleteRule = S["CategoryDeleteRule"];
+export type EntityIntrinsicsDeleteRule = S["EntityIntrinsicsDeleteRule"];
+export type TermsDeleteRule = S["TermsDeleteRule"];
+export type ItemLabelsDeleteRule = S["ItemLabelsDeleteRule"];
+export type InsertRule = S["InsertRule"];
+export type InsertPosition = S["InsertPosition"];
+export type ConstantInsertRule = S["ConstantInsertRule"];
+export type MapInsertRule = S["MapInsertRule"];
+export type ProfileRender = S["ProfileRender"];
+export type ProfileRef = S["ProfileRef"];
+export type ProfileListItem = S["ProfileListItem"];
+export type ProfileList = S["ProfileList"];
+export type Profile = S["Profile"];
+export type ProfileCreate = S["ProfileCreate"];
+export type ProfilePatch = S["ProfilePatch"];
+export type ProfileVersionCreate = S["ProfileVersionCreate"];
+export type ProfileVersion = S["ProfileVersion"];
+export type ProfileVersionSummary = S["ProfileVersionSummary"];
+export type ProfileVersionPage = S["ProfileVersionPage"];
+export type ProfilePreset = S["ProfilePreset"];
+export type ProfilePresetList = S["ProfilePresetList"];
+export type DatasetStatus = S["DatasetStatus"];
+export type DatasetRef = S["DatasetRef"];
+export type DatasetListItem = S["DatasetListItem"];
+export type DatasetPage = S["DatasetPage"];
+export type Dataset = S["Dataset"];
+export type DatasetCreate = S["DatasetCreate"];
+export type DatasetPatch = S["DatasetPatch"];
+export type TargetRef = S["TargetRef"];
+export type TargetProblem = S["TargetProblem"];
+export type Target = S["Target"];
+export type TargetCreate = S["TargetCreate"];
+export type TargetPatch = S["TargetPatch"];
+export type TargetFunnel = S["TargetFunnel"];
+export type DatasetFunnel = S["DatasetFunnel"];
+export type SkipReason = S["SkipReason"];
+export type OutputWarning = S["OutputWarning"];
+export type SkipCounts = S["SkipCounts"];
+export type WarningCounts = S["WarningCounts"];
+export type TraceRename = S["TraceRename"];
+export type TraceTag = S["TraceTag"];
+export type TraceItem = S["TraceItem"];
+export type TraceInsert = S["TraceInsert"];
+export type CompileTrace = S["CompileTrace"];
+export type DatasetPreviewRequest = S["DatasetPreviewRequest"];
+export type PreviewSample = S["PreviewSample"];
+export type DatasetPreview = S["DatasetPreview"];
+export type BuildRef = S["BuildRef"];
+export type CompileRunStatus = S["CompileRunStatus"];
+export type RunStats = S["RunStats"];
+export type CompileRun = S["CompileRun"];
+export type CompileRunCreate = S["CompileRunCreate"];
+export type Build = S["Build"];
+export type BuildPage = S["BuildPage"];
+export type BuildCreate = S["BuildCreate"];
+export type BuildPatch = S["BuildPatch"];
+export type OutputStatus = S["OutputStatus"];
+export type PatchState = S["PatchState"];
+export type OutputSummary = S["OutputSummary"];
+export type OutputPage = S["OutputPage"];
+export type OutputDetail = S["OutputDetail"];
+export type MemberChangeKind = S["MemberChangeKind"];
+export type MemberChange = S["MemberChange"];
+export type MemberChangePage = S["MemberChangePage"];
+export type TargetCompare = S["TargetCompare"];
+export type CompareSummary = S["CompareSummary"];
+export type OutputChangeKind = S["OutputChangeKind"];
+export type OutputChange = S["OutputChange"];
+export type OutputChangePage = S["OutputChangePage"];
+export type Patch = S["Patch"];
+export type PatchPage = S["PatchPage"];
+export type PatchWrite = S["PatchWrite"];
+export type PatchRebase = S["PatchRebase"];
+export type CompileResult = S["CompileResult"];
+export type ExportSpec = S["ExportSpec"];
+export type ExporterId = ExportSpec["exporter"];
+export type FolderExportParams = S["FolderExportParams"];
+export type JsonlExportParams = S["JsonlExportParams"];
+export type ExportRoots = S["ExportRoots"];
+export type ExportRoot = ExportRoots["roots"][number];
+export type ExportCreate = S["ExportCreate"];
+export type ExportStatus = S["ExportStatus"];
+export type ExportRecord = S["ExportRecord"];
+export type ExportPage = S["ExportPage"];
+export type ExportResult = S["ExportResult"];
+export type DatasetsChangedEvent = S["DatasetsChangedEvent"];
+export type BuildsChangedEvent = S["BuildsChangedEvent"];
+export type ProfilesChangedEvent = S["ProfilesChangedEvent"];
 
 export const REVIEW_STATES: readonly ReviewState[] = [
   "empty",
@@ -227,6 +325,8 @@ export const JOB_KINDS: readonly JobKind[] = [
   "review_promote",
   "review_revoke",
   "term_unify",
+  "compile",
+  "export",
 ];
 export const RATINGS: readonly Rating[] = ["general", "sensitive", "questionable", "explicit"];
 export const ITEM_LABELS: readonly ItemLabel[] = [
@@ -284,6 +384,61 @@ export const ISSUE_KINDS: readonly IssueKind[] = [
   "unknown_terms",
   "batch_failed",
   "batch_defects",
+  "patch_stale",
 ];
 export const ISSUE_STATUSES: readonly IssueStatus[] = ["open", "dismissed", "resolved"];
 export const BATCH_VERDICTS: readonly BatchVerdict[] = ["pending", "pass", "fixed"];
+
+// ---------- M3 ----------
+export const DATASET_STATUSES: readonly DatasetStatus[] = ["active", "archived"];
+export const SKIP_REASONS: readonly SkipReason[] = [
+  "review_state",
+  "rating",
+  "missing_tags",
+  "missing_nl",
+  "missing_items",
+  "empty_output",
+];
+export const OUTPUT_WARNINGS: readonly OutputWarning[] = [
+  "unannotated",
+  "unreviewed",
+  "empty_content",
+];
+export const OUTPUT_STATUSES: readonly OutputStatus[] = ["ok", "skipped", "patched"];
+export const PATCH_STATES: readonly PatchState[] = ["none", "applied", "stale"];
+export const COMPILE_RUN_STATUSES: readonly CompileRunStatus[] = [
+  "queued",
+  "running",
+  "done",
+  "failed",
+  "cancelled",
+];
+export const MEMBER_CHANGE_KINDS: readonly MemberChangeKind[] = ["added", "removed", "revised"];
+export const OUTPUT_CHANGE_KINDS: readonly OutputChangeKind[] = ["added", "removed", "changed"];
+export const EXPORTERS: readonly ExporterId[] = ["builtin:folder", "builtin:jsonl"];
+export const DELETE_RULE_TYPES: readonly DeleteRule["type"][] = [
+  "category",
+  "entity_intrinsics",
+  "terms",
+  "item_labels",
+];
+export const INSERT_RULE_TYPES: readonly InsertRule["type"][] = ["constant", "map"];
+export const REQUIRE_FIELDS: readonly NonNullable<ProfileAdmission["require"]>[number][] = [
+  "tags",
+  "nl",
+  "items",
+];
+export const TAG_ORDERS: readonly NonNullable<ProfileRender["tag_order"]>[] = [
+  "baseline",
+  "category",
+  "shuffle",
+];
+/** 渲染的 category 排序（契约 ProfileRender.tag_order） */
+export const CATEGORY_RENDER_ORDER: readonly TermCategory[] = [
+  "character",
+  "copyright",
+  "artist",
+  "general",
+  "meta",
+  "unknown",
+];
