@@ -1195,6 +1195,7 @@ paths:
       description: |
         multipart/form-data：`file` 为文件（不超过 64 MiB、500 000 个名称），`options` 为 JSON（ReferenceVocabularyImport）。
         - 名称按提供方的清理规则处理（TermName）：删除逗号、合并空白，清理后为空的跳过；清理后重复的保留第一个；
+        - 使用次数必须是 0 到 9 223 372 036 854 775 807 之间的整数，否则 400（details.line）；模型标签表中超出范围的次数记为 null；
         - 文件中的分类去掉首尾空白后保存为来源分类（没有分类列时为空串），初始映射按 options.category_preset：默认 `booru`
           （0 → general、1 → artist、3 → copyright、4 → character、5 → meta、9 → exclude，其余 → unknown），`none` 为全部 unknown；
           之后可以用 PATCH 修改 category_map；
@@ -1302,6 +1303,7 @@ paths:
       operationId: listReferenceTerms
       summary: 参考词条的补全建议与浏览
       description: |
+        - `q` 中的控制字符按空格处理；
         - 提供 `q` 时为补全建议：在 vocabulary_id 指定的参考词库（省略时为全部已启用的）中，先匹配前缀、再匹配包含（近似键），
           组内按 count 降序、名称升序；只返回前 limit 项，next_cursor 恒为 null。同名的参考词条只返回一条。处理顺序：先去掉映射为 exclude 的词条，
           再按名称去重（取所查参考词库中 priority 最前、分类不是 unknown 的那条；都是 unknown 时取 priority 最前的那条；按它的 count 排序），
@@ -2244,7 +2246,7 @@ components:
           description: true 只包含有 open 问题的资源（M2b 中即 pending_proposals 问题）；false 只包含没有的
         review_batch:
           $ref: "#/components/schemas/AssetBatchFilter"
-          description: 只包含该抽检批次的成员（批次不存在时不命中任何资源）
+          description: 只包含该抽检批次的成员（批次不存在时不命中任何资源；已清除的成员不算，清除后再导入的同一文件也不算）
         imported_after: { $ref: "#/components/schemas/Timestamp" }
         imported_before: { $ref: "#/components/schemas/Timestamp" }
         min_width: { type: integer, minimum: 1 }
@@ -2975,7 +2977,8 @@ components:
             - { type: "null" }
         review_batch:
           description: |
-            与该资源当前相关的抽检批次：资源是某个 open 批次的成员时为该批次；否则状态为 sampled 时为使它升级的批次；其余为 null
+            与该资源当前相关的抽检批次：资源是某个 open 批次的成员时为该批次；否则状态为 sampled 时为使它升级的批次；其余为 null。
+            清除后再导入的同一文件不继承原来的成员关系
           oneOf:
             - { $ref: "#/components/schemas/BaselineReviewBatch" }
             - { type: "null" }
@@ -3674,7 +3677,7 @@ components:
         vocabulary_name: { type: string }
         name: { type: string }
         category: { $ref: "#/components/schemas/TermCategory", description: 映射后的分类（映射为 exclude 的词条不会出现在这里） }
-        count: { type: [integer, "null"], minimum: 0, description: 来源中的使用次数（文件提供时） }
+        count: { type: [integer, "null"], minimum: 0, maximum: 9223372036854775807, description: 来源中的使用次数（文件提供时） }
         library_term:
           description: 同名、以它为别名、或与它等价的资源库词条
           oneOf:
@@ -4050,11 +4053,16 @@ components:
         sample_count: { type: integer, minimum: 0, description: 将被抽中的数量；eligible 为 0 时为 0 }
     ReviewBatchMember:
       type: object
-      required: [asset_id, title, sampled, entry_revision, entry_protected, verdict, verdict_revision, promotion]
+      required: [asset_id, title, purged, sampled, entry_revision, entry_protected, verdict, verdict_revision, promotion]
       additionalProperties: false
       properties:
         asset_id: { $ref: "#/components/schemas/AssetId" }
-        title: { type: string }
+        title: { type: string, description: 资源已被清除时为空串 }
+        purged:
+          type: boolean
+          description: |
+            资源已从回收站清除。清除后的成员行只保留历史：不再算成员关系、不记结论与缺陷、不会被升级；
+            同一文件之后再导入得到的资源不是本批次的成员。批次的计数按清除时的状态计（抽中且 pending 的计入 excluded）
         sampled: { type: boolean }
         entry_revision: { type: integer, minimum: 0 }
         entry_protected: { type: boolean, description: 入批时是否为 protected 的 draft；撤销时恢复 }
