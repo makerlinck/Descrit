@@ -20,6 +20,41 @@ use descrit_app::{DirState, ExportSink, ExportSinks};
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, StreamWriter, ZipWriter};
 
+/// 从根开始逐个分量向下，找最深的已存在前缀的分量数。每次查询的路径都是「已确认存在的前缀 + 一个新分量」，
+/// 不会出现「不存在的分量后面跟 `..`」：Windows 在文件系统之前按词法折叠 `missing\..`，从整条路径往回找会把
+/// `missing\..` 当成已存在（Unix 上则是 NotFound），两个平台对「不存在的部分含 `..`」的判断就不同了。
+fn existing_prefix_len(
+    comps: &[Component<'_>],
+    exists: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<usize> {
+    let mut k = 0;
+    while k < comps.len() {
+        let prefix: PathBuf = comps[..=k].iter().collect();
+        if !exists(&prefix)? {
+            break;
+        }
+        k += 1;
+    }
+    Ok(k)
+}
+
+/// 路径本身（不跟随符号链接）是否存在。上级是文件时 Unix 报 ENOTDIR、Windows 报找不到路径，都按不存在处理，
+/// 由 `inspect` 统一判为无法创建的路径（InvalidInput）。
+fn lstat_exists(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 写到服务器目录与 zip 流的导出端口。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FsExports;
@@ -28,15 +63,7 @@ impl ExportSinks for FsExports {
     fn inspect(&self, path: &Path) -> io::Result<(PathBuf, DirState)> {
         let comps: Vec<Component<'_>> = path.components().collect();
         // 最深的已存在的上级目录（含自身）
-        let mut k = comps.len();
-        while k > 0 {
-            let prefix: PathBuf = comps[..k].iter().collect();
-            match fs::symlink_metadata(&prefix) {
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => k -= 1,
-                Err(e) => return Err(e),
-            }
-        }
+        let k = existing_prefix_len(&comps, lstat_exists)?;
         if k == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -61,6 +88,13 @@ impl ExportSinks for FsExports {
             )
         })?;
         if !rest.is_empty() {
+            // 已存在的最深一级不是目录（如 `<根>/file.txt/sub`）：这个路径无法创建，两个平台都是 InvalidInput
+            if !fs::metadata(&real)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", real.display()),
+                ));
+            }
             real.extend(rest);
             return Ok((real, DirState::Missing));
         }

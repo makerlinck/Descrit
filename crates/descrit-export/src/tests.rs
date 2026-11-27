@@ -65,6 +65,44 @@ fn inspect_states_and_paths() {
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     s.create_dir(&root.join("a/b/c")).unwrap();
     assert_eq!(s.inspect(&root.join("a/b/c")).unwrap().1, DirState::Empty);
+    // 上级是文件：Unix 报 ENOTDIR、Windows 报找不到路径，两个平台都是无法创建的路径（InvalidInput）
+    let e = s.inspect(&root.join("empty/x/sub")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// 找已存在前缀时，查询的路径里不会出现「不存在的分量后面跟 ..」：用一个像 Windows 那样先按词法折叠 `..`
+/// 再查找的「文件系统」模拟，`missing/../x` 仍然停在 `missing`（不存在的部分含 `..`，由 inspect 拒绝），
+/// 已存在的部分含 `..` 时照常向下（Windows 实测：从整条路径往回找时 `missing\..` 被当成已存在）。
+#[test]
+fn existing_prefix_never_queries_dotdot_after_a_missing_component() {
+    let existing: BTreeSet<PathBuf> = ["/r", "/r/x", "/r/empty"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let lexical = |p: &Path| -> io::Result<bool> {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        Ok(out == Path::new("/") || existing.contains(&out))
+    };
+    let comps = |s: &'static str| Path::new(s).components().collect::<Vec<_>>();
+    // /r/missing 不存在 → 停在 /r（2 个分量：/ 与 r），其后的 missing、..、x 是不存在的部分
+    assert_eq!(
+        existing_prefix_len(&comps("/r/missing/../x"), lexical).unwrap(),
+        2
+    );
+    // 已存在的 empty 之后的 .. 照常向下：/r/empty/.. 折叠为 /r（存在），/r/empty/../new 折叠为 /r/new（不存在）
+    assert_eq!(
+        existing_prefix_len(&comps("/r/empty/../new"), lexical).unwrap(),
+        4
+    );
+    assert_eq!(existing_prefix_len(&comps("/r/x"), lexical).unwrap(), 3);
 }
 
 /// 符号链接解析后判断（调用方据此检查是否在导出根目录之内）。
