@@ -1872,7 +1872,12 @@ async fn concurrent_exports_and_path_errors() {
         s.outside.join("missing/deeper"),
         s.outside.clone(),
         root.join("../outside-sibling"),
-        std::path::PathBuf::from("/proc/1/root/etc"),
+        // 平台上真实存在、明显在导出根目录之外的绝对路径（Windows 上没有盘符的路径不是绝对路径，会是 400）
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Windows\System32"
+        } else {
+            "/proc/1/root/etc"
+        }),
     ] {
         let (st, e) = create(outside.to_string_lossy().into_owned()).await;
         assert_eq!(
