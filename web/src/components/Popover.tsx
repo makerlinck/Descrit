@@ -79,7 +79,14 @@ export function Popover({
     };
     place();
     window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
+    // 内容在打开之后才到达（例如菜单的数据加载完成）时尺寸会变：重新定位。只在打开时定位一次的话，
+    // top-start 的浮层按打开时的高度放在锚点上方，内容变高后向下长出视口，下面的项点不到（联调）
+    const ro = new ResizeObserver(place);
+    if (ref.current) ro.observe(ref.current);
+    return () => {
+      window.removeEventListener("resize", place);
+      ro.disconnect();
+    };
   }, [open, anchor, placement, offset, width]);
 
   // 定位完成（可见）后把焦点移到第一项；关闭时如果焦点还在浮层里（或随浮层移除），还给锚点
