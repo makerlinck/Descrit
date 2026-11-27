@@ -307,7 +307,7 @@ fn python_reads_back(zip: &SparseInner, big: u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.zip");
     {
-        let mut file = File::create(&path).unwrap();
+        let mut file = fs::File::create(&path).unwrap();
         file.set_len(zip.len).unwrap();
         for (at, bytes) in &zip.data {
             file.seek(SeekFrom::Start(*at)).unwrap();
