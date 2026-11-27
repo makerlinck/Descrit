@@ -1162,3 +1162,45 @@ fn cancelling_a_recovered_export_removes_its_temps() {
     assert_eq!(h.state().jobs[&job].status, JobStatus::Cancelled);
     assert!(!h.exports.0.lock().unwrap().contains_key(&temp));
 }
+
+/// 准入未通过的产物的指纹不含词条事实（联调后的修复，§10）：词条的分类改变后，被跳过的草稿的指纹不变、命中缓存；
+/// 通过准入的资源的指纹随之改变。
+#[test]
+fn admission_skipped_fingerprints_ignore_term_facts() {
+    let h = Harness::new();
+    let assets = seed_verified(&h, 2, &["x"]);
+    h.edit(|s| s.baselines.get_mut(&assets[1]).unwrap().review_state = ReviewState::Draft);
+    // 配置有分类规则（删除 meta）：分类在指纹的事实中
+    let (ds, _) = dataset_with_target(&h, &assets);
+    let fingerprints = |build| {
+        let run = run_of(&h, build);
+        let s = h.state();
+        let entries = &s.m3.snapshots[&run.snapshot].1;
+        let fp = |a: &AssetId| {
+            let seq = entries.iter().find(|e| &e.asset_id == a).unwrap().seq;
+            let o = &s.m3.outputs[&(run.id, seq)];
+            (o.fingerprint.clone(), o.status, o.cache_hit)
+        };
+        (fp(&assets[0]), fp(&assets[1]))
+    };
+    let b1 = h.app.create_build(ds, BuildCreate::default()).unwrap();
+    h.run_all();
+    let (ok1, skipped1) = fingerprints(b1);
+    assert_eq!(skipped1.1, OutputStatus::Skipped);
+    let x = h.term_id("x").unwrap();
+    h.app
+        .patch_term(
+            x,
+            TermPatch {
+                category: Some(TermCategory::Meta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b2 = h.app.create_build(ds, BuildCreate::default()).unwrap();
+    h.run_all();
+    let (ok2, skipped2) = fingerprints(b2);
+    assert_ne!(ok2.0, ok1.0, "通过准入的资源读分类");
+    assert_eq!(skipped2.0, skipped1.0, "被跳过的资源不读词条事实");
+    assert!(skipped2.2, "命中缓存");
+}

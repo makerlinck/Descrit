@@ -69,8 +69,15 @@ impl RunState {
         }
         let seed = (config.render.tag_order == TagOrder::Shuffle).then(|| seed.unwrap_or_default());
         let bindings = compile::effective_bindings(&config, bindings);
-        let profile = sha256_hex(canonical_json(&config.semantic_projection()).as_bytes());
-        let prefix = FingerprintPrefix::new(&profile, &bindings, &rule_classes, seed.as_deref());
+        let projection = config.semantic_projection();
+        let profile = sha256_hex(canonical_json(&projection).as_bytes());
+        let prefix = FingerprintPrefix::new(
+            &profile,
+            &bindings,
+            &rule_classes,
+            seed.as_deref(),
+            &projection["admission"],
+        );
         Ok(Self {
             bindings,
             fields: FactFields::of(&config),
@@ -98,6 +105,14 @@ impl RunState {
     /// 与 [`fingerprint`] 得到同样的规范 JSON（测试核对），但运行级的部分与每个名称的事实只序列化一次：逐项按
     /// `serde_json::Value` 构造再规范化时，25 个名称的文档要约 130 µs，是编译任务每项开销的大头。
     pub(crate) fn fingerprint(&self, item: &CompileInput<'_>) -> String {
+        // 准入未通过：管线只读准入的配置、审核状态与文档（分级、必需字段），不读词条事实、规则、绑定与种子；指纹也
+        // 只含这些（联调发现：实体的固有属性变化时，被跳过的草稿的指纹也变了，§10）
+        if compile::admit(&self.config.admission, item.review_state, item.content).is_err() {
+            return self.prefix.admission_fingerprint(
+                item.content_hash,
+                compile::review_input(&self.config.admission, item.review_state),
+            );
+        }
         let names = compile::content_names(item.content);
         let mut cache = self.fact_json.lock().unwrap_or_else(|p| p.into_inner());
         let facts: Vec<(&str, Arc<str>)> = names
@@ -178,6 +193,8 @@ struct FingerprintPrefix {
     profile: String,
     run_facts: String,
     seed: String,
+    /// 准入的配置（规范 JSON）：准入未通过的资源的指纹只含它
+    admission: String,
 }
 
 impl FingerprintPrefix {
@@ -186,6 +203,7 @@ impl FingerprintPrefix {
         bindings: &Bindings,
         rule_classes: &BTreeMap<String, Option<String>>,
         seed: Option<&str>,
+        admission: &Value,
     ) -> Self {
         Self {
             bindings: canonical_json(&json!(bindings)),
@@ -193,7 +211,21 @@ impl FingerprintPrefix {
             profile: json_string(config_hash),
             run_facts: canonical_json(&json!({"terms": rule_classes})),
             seed: seed.map_or_else(|| "null".to_string(), json_string),
+            admission: canonical_json(admission),
         }
+    }
+
+    /// 准入未通过的资源的指纹：`sha256(canonical_json({admission, compiler, content, review, skipped: "admission"}))`。
+    /// 键集合与一般的指纹不同，两种指纹不会相同；准入的配置相同的 profile 之间共享（结果只是跳过原因）。
+    fn admission_fingerprint(&self, content_hash: &str, review: &str) -> String {
+        let body = format!(
+            "{{\"admission\":{},\"compiler\":{},\"content\":{},\"review\":{},\"skipped\":\"admission\"}}",
+            self.admission,
+            self.compiler,
+            json_string(content_hash),
+            json_string(review)
+        );
+        sha256_hex(body.as_bytes())
     }
 
     /// `facts` 按名称升序（`content_names` 的顺序，即规范 JSON 的键序），值为规范 JSON。
@@ -962,7 +994,7 @@ mod tests {
                 .iter()
                 .map(|n| fact_json(&fields, lookup(n)))
                 .collect();
-            let fast = FingerprintPrefix::new(&c, &bindings, &rules, seed).fingerprint(
+            let fast = FingerprintPrefix::new(&c, &bindings, &rules, seed, &json!({})).fingerprint(
                 asset,
                 &d,
                 review,
@@ -982,6 +1014,7 @@ mod tests {
                 ("nope".to_string(), None),
             ]),
             None,
+            &json!({}),
         );
         let plain = TermFacts {
             category: TermCategory::General,
@@ -1005,6 +1038,45 @@ mod tests {
             ),
             FINGERPRINT_VECTOR
         );
+    }
+
+    /// 准入未通过的资源的指纹（联调后的修复，§10）：只含准入的配置、审核状态的类别与文档；与 profile 的其它部分、
+    /// 绑定、规则中的词条、种子无关（测试向量由 Python 计算）。
+    #[test]
+    fn admission_skip_fingerprint_vector() {
+        let admission =
+            json!({"review_states": ["sampled", "verified"], "ratings": null, "require": ["tags"]});
+        let d = "d".repeat(64);
+        let p = FingerprintPrefix::new(
+            &"c".repeat(64),
+            &Bindings::new(),
+            &BTreeMap::new(),
+            None,
+            &admission,
+        );
+        let fp = p.admission_fingerprint(&d, "excluded");
+        assert_eq!(
+            fp,
+            "97d1155ec41aa33354f29664c97f12f940c0c183ce98c49833c4ddc59f68459c"
+        );
+        let other = FingerprintPrefix::new(
+            &"e".repeat(64),
+            &Bindings::from([("t".to_string(), "x".to_string())]),
+            &BTreeMap::from([("a".to_string(), Some("t:1".to_string()))]),
+            Some("s"),
+            &admission,
+        );
+        assert_eq!(other.admission_fingerprint(&d, "excluded"), fp);
+        assert_ne!(p.admission_fingerprint(&"f".repeat(64), "excluded"), fp);
+        assert_ne!(p.admission_fingerprint(&d, "unreviewed"), fp);
+        let wider = FingerprintPrefix::new(
+            &"c".repeat(64),
+            &Bindings::new(),
+            &BTreeMap::new(),
+            None,
+            &json!({"review_states": ["draft", "sampled", "verified"], "ratings": null, "require": ["tags"]}),
+        );
+        assert_ne!(wider.admission_fingerprint(&d, "excluded"), fp);
     }
 
     /// 全部字段（verbatim 之外，管线不读它）进入指纹的配置

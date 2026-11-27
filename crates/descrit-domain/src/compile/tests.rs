@@ -1851,3 +1851,46 @@ fn semantic_projection_ignores_names_and_disabled_rules() {
         p.config.semantic_projection()
     );
 }
+
+/// 准入未通过的资源：管线不读任何词条事实（指纹因此不含它们，联调后的修复）。
+#[test]
+fn admission_skips_read_no_facts() {
+    let case = Case::new(json!({
+        "delete": [{"type": "category", "categories": ["meta"]}, {"type": "terms", "terms": ["long_hair"]}],
+        "render": {"format": "tags", "tag_order": "category", "underscore": "space"},
+    }));
+    let ctx = RunContext {
+        config: &case.config,
+        bindings: &case.bindings,
+        rule_classes: &case.rule_classes,
+        seed: None,
+    };
+    let mut no_tags = content(&[]);
+    no_tags.rating = Some(Rating::General);
+    let tagged = content(&["1girl", "long_hair", "signature"]);
+    for (state, c, reason) in [
+        (ReviewState::Draft, &tagged, SkipReason::ReviewState),
+        (ReviewState::Verified, &no_tags, SkipReason::MissingTags),
+    ] {
+        let rec = Recording {
+            inner: &case.facts,
+            asked: Default::default(),
+        };
+        let a = asset();
+        let out = compile(
+            &ctx,
+            &Subject {
+                asset_id: &a,
+                review_state: state,
+                content: c,
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(out.trace.skip, Some(reason));
+        assert!(
+            rec.asked.into_inner().is_empty(),
+            "{reason:?}: 不读词条事实"
+        );
+    }
+}

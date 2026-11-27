@@ -586,6 +586,29 @@ async fn m3_latency_100k() {
     std::fs::remove_dir_all(&cp_sync_dir).unwrap();
     std::fs::remove_dir_all(&export_dir).unwrap();
 
+    // ② 强制重编译、缓存中已有这些指纹（联调发现：替换被引用的缓存行时外键检查扫描整张产物表，§10）：要求同冷缓存
+    let (_, forced, bf) = timed_build(s, &ds, json!({"label": "forced", "force": true})).await;
+    println!(
+        "\n② 强制重编译（缓存已有）{:.1} s（stats {}）",
+        forced.as_secs_f64(),
+        bf["runs"][0]["stats"]
+    );
+    assert_eq!(bf["runs"][0]["stats"]["cache_hits"], 0, "强制时不读缓存");
+    // 删除这次构建：保留的库与之前一样（两次 10 万成员的构建），启动检查的测量可比
+    let (st, _) = s
+        .req(
+            Method::DELETE,
+            &format!("/api/builds/{}", bf["build_id"].as_str().unwrap()),
+        )
+        .send()
+        .await
+        .map(|r| (r.status(), ()))
+        .unwrap();
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    if !cfg!(debug_assertions) {
+        assert!(forced < Duration::from_secs(60), "② 强制重编译 {forced:?}");
+    }
+
     server.stop().await;
     assert_counts_consistent(&data);
     if let Some(k) = &keep {

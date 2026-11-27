@@ -1041,12 +1041,23 @@ impl DatasetTx for SqliteTx<'_> {
             }))
     }
 
+    /// 不用 `INSERT OR REPLACE`：REPLACE 先删除旧行，`outputs.input_fingerprint` 引用这张表，删除时外键检查要扫描整张
+    /// 产物表（没有、也不需要这一列的索引）；缓存已有的强制重编译因此每项要扫描 20 万行（联调发现，§10）。同一指纹的
+    /// 结果相同，内容不变时什么也不写。
     fn put_cache_entry(&mut self, e: &CacheEntry) -> StoreResult<()> {
         exec(
             &self.conn,
-            "INSERT OR REPLACE INTO output_cache
+            "INSERT INTO output_cache
                (input_fingerprint, status, skip_reason, text, warnings, trace_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (input_fingerprint) DO UPDATE SET
+               status = excluded.status, skip_reason = excluded.skip_reason, text = excluded.text,
+               warnings = excluded.warnings, trace_json = excluded.trace_json, created_at = excluded.created_at
+             WHERE output_cache.status IS NOT excluded.status
+                OR output_cache.skip_reason IS NOT excluded.skip_reason
+                OR output_cache.text IS NOT excluded.text
+                OR output_cache.warnings IS NOT excluded.warnings
+                OR output_cache.trace_json IS NOT excluded.trace_json",
             params![
                 e.fingerprint,
                 if e.skip_reason.is_some() {
@@ -1083,11 +1094,16 @@ impl DatasetTx for SqliteTx<'_> {
     fn put_output(&mut self, o: &OutputRecord) -> StoreResult<()> {
         let rid = run_key(&self.conn, o.run)?
             .ok_or_else(|| StoreError(format!("run {} not found", o.run)))?;
+        // 更新已有的行而不是删除再插入（REPLACE）：只改变的索引项才变动
         exec(
             &self.conn,
-            "INSERT OR REPLACE INTO outputs
+            "INSERT INTO outputs
                (run, seq, input_fingerprint, status, skip_reason, warnings, patch, patch_hash, cache_hit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (run, seq) DO UPDATE SET
+               input_fingerprint = excluded.input_fingerprint, status = excluded.status,
+               skip_reason = excluded.skip_reason, warnings = excluded.warnings, patch = excluded.patch,
+               patch_hash = excluded.patch_hash, cache_hit = excluded.cache_hit",
             params![
                 rid,
                 o.seq as i64,
@@ -1208,7 +1224,11 @@ impl DatasetTx for SqliteTx<'_> {
         exec(
             &self.conn,
             &format!(
-                "INSERT OR REPLACE INTO patches ({PATCH}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                "INSERT INTO patches ({PATCH}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (target_id, asset_id) DO UPDATE SET
+                   run_id = excluded.run_id, base_build_seq = excluded.base_build_seq,
+                   base_fingerprint = excluded.base_fingerprint, content_hash = excluded.content_hash,
+                   note = excluded.note, stale = excluded.stale, updated_at = excluded.updated_at"
             ),
             params![
                 p.target.to_string(),
