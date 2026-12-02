@@ -4545,7 +4545,7 @@ components:
         installed：已经安装且与清单一致。运行库：托管目录中的动态库 SHA-256 与清单一致；模型：模型目录的 manifest.json 中
           model 文件的 sha256 等于清单中的值（文件内容在首次加载会话时校验，见 Model.problem）；
         present：安装位置已被占用，但不是按清单安装的（例如手动放置的同名模型目录，或同名的符号链接）。不覆盖，不能获取；
-        damaged：按清单安装过，但现在不完整或校验不符（运行库：托管的动态库 SHA-256 不符或缺失；模型：manifest 指向清单中的
+        damaged：按清单安装过，但现在不完整或校验不符（运行库：托管目录存在，但其中的动态库 SHA-256 不符或缺失；托管目录不存在为 not_installed；模型：manifest 指向清单中的
           sha256，而模型为 files_missing、file_rejected、manifest_invalid、tags_invalid 或 checksum_mismatch）。可以重新获取，替换原有内容；
         fetching：有排队中或进行中的 fetch 任务（job_id）。
     CatalogItem:
@@ -6739,6 +6739,7 @@ components:
 
     FetchResult:
       type: object
+      description: 只在 fetch 任务 done 时给出；failed 与 cancelled 时 Job.result 为 null
       required: [kind, item_id, version, source, downloaded, path]
       additionalProperties: false
       properties:
@@ -6746,7 +6747,7 @@ components:
         item_id: { $ref: "#/components/schemas/CatalogItemId" }
         version: { type: string }
         source: { type: string, description: 最后一个文件实际使用的来源根地址 }
-        downloaded: { type: integer, minimum: 0, description: 本任务实际经网络下载的字节数（不含续传前已有的部分） }
+        downloaded: { type: integer, minimum: 0, description: 最后一次执行（重试或重启续跑后重新计数）实际经网络下载的字节数，不含续传前已有的部分 }
         path: { type: string, description: 安装位置的绝对路径（同 CatalogItem.destination） }
 
     # ---------- 事件 ----------
