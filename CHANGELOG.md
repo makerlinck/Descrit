@@ -6,6 +6,18 @@ Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[wo
 
 ## [Unreleased]
 
+### 新增（M4b · 提示词预设与调用记录）
+
+- **提示词预设**：画面描述的系统提示词可以修改。system 消息为「预设正文 + 固定的输出约定」，正文全部可改，输出约定（JSON 格式与字段含义）由 Descrit 附加、只读；内置预设「默认」与原来的提示词逐字相同。用户预设有不可变的版本，运行标注时选择预设与版本（跟随最新或固定某一版），每次开始执行时解析。设置中新增「LLM 提示词」分区；NL 提议卡片显示所用的提示词。接口 `/api/prompts` 一组，事件 `prompts.changed`。
+- **调用记录**：标注任务中每个资源的区域与画面描述步骤，保存最近一次的每个 HTTP 尝试（含传输重试与修复轮）：与发出的字节对应的请求体（图像换成占位，不含请求头与凭据）、原样的回复体、提取出的正文与思考链（`reasoning_content`、thinking 块；内联的 `<think>` 原样保留并高亮）、结束原因与用量；当时发送的图像按记录的参数重新生成并核对哈希。任务页的任务项与审核面板的提议卡片可以打开「调用记录」抽屉。上游回显的凭据与图像数据先替换、后截断。接口 `/api/jobs/{job_id}/items/{item_key}/calls`、`/api/assets/{asset_id}/calls`、`/api/calls/{call_id}` 与 `/api/calls/{call_id}/images/{index}`。
+
+### 变更（M4b）
+
+- 数据库 schema 8（新增 `prompt_presets`、`prompt_versions`、`annotation_calls`、`annotation_call_replacements`）；正式发布前不写迁移，需要重建数据目录。
+- 画面描述提示词的固定部分版本改为 `desc.v2`，params_hash 改为按正文的 SHA-256（预设改名不影响）；修复轮的追问不再写死字数。
+- 契约：`DescriptionRun` 新增可选的 `prompt`，`NlProposal` 新增 `prompt`，错误码新增 `prompt_not_found`（预设在执行前被删除，不可重试）。
+- 运行标注弹窗的本机记忆升为 v2（自动迁移 v1），按 LLM 提供方记住所选的提示词。
+
 ### 新增（联调反馈）
 
 - 标注模式中选中一个区域条目（或高亮一个区域提议）时，暗化框外的画面；暗化程度按主题分别设置（`--overlay-dim`）。
