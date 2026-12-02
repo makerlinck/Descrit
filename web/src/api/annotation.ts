@@ -298,12 +298,14 @@ export function useAnnotators() {
   });
 }
 
+/** 模型列表（含运行库与可获取的清单） */
+export const modelsQuery = {
+  queryKey: annotationKeys.models,
+  queryFn: () => unwrap(api.GET("/api/models")),
+};
+
 export function useModels(enabled = true) {
-  return useQuery({
-    queryKey: annotationKeys.models,
-    queryFn: () => unwrap(api.GET("/api/models")),
-    enabled,
-  });
+  return useQuery({ ...modelsQuery, enabled });
 }
 
 export function useRescanModels() {

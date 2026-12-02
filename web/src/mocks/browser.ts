@@ -2,7 +2,10 @@
 // 默认 10 万条资源；地址栏加 ?mock-assets=N 可以改变数量。
 // M2b 的性能测量：?mock-terms=N 另外合成资源库词条，?mock-refterms=N 设置图站参考词库的词条数，
 // ?mock-issues=N 另外合成已解决的历史问题。M3：?mock-no-datasets 不预置数据集。
+// 自动获取：?mock-fresh 为空的数据目录（没有运行库与模型）；?mock-damaged=<item_id>,… 为校验不符的模型；
+// ?mock-fetch-fail=<item_id>:<network_error|checksum_mismatch|internal>,… 让获取在下载到一半时失败。
 import { setupWorker } from "msw/browser";
+import type { FetchFailure } from "./catalog";
 import { MockDb } from "./db";
 import { createHandlers } from "./handlers";
 
@@ -22,6 +25,15 @@ export async function startMockWorker(): Promise<MockDb> {
     extraTermCount: count0(params.get("mock-terms")),
     referenceTermCount: count0(params.get("mock-refterms")) || undefined,
     historicalIssues: count0(params.get("mock-issues")),
+    modelRuntime: params.get("mock-fresh") === null ? "available" : "runtime_missing",
+    seedModels: params.get("mock-fresh") === null,
+    damagedModels: list(params.get("mock-damaged")),
+    fetchFailures: Object.fromEntries(
+      list(params.get("mock-fetch-fail")).map((v) => {
+        const [id, code] = v.split(":");
+        return [id ?? "", (code ?? "network_error") as FetchFailure];
+      }),
+    ),
   });
   const worker = setupWorker(...createHandlers(db));
   await worker.start({
@@ -31,6 +43,13 @@ export async function startMockWorker(): Promise<MockDb> {
   });
   (window as unknown as { __descritMock?: MockDb }).__descritMock = db;
   return db;
+}
+
+function list(raw: string | null): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
 }
 
 function count0(raw: string | null): number {

@@ -1,10 +1,11 @@
 // 设置弹窗的 M2a 分区：
 // - 审核：「确认后跳到下一张」开关（advance_after_confirm，只保存在浏览器本地）；
-// - 模型：推理运行库、模型表格（状态、sha256、输入尺寸、标签数、默认阈值、词表、是否已加载）、
+// - 模型：推理运行库（来源与是否已校验）、模型表格（状态、sha256、输入尺寸、标签数、默认阈值、词表、是否已加载）、
 //   每行「测试」、重新扫描与模型目录（带复制）；状态用中性 ✓ / 红色 ✕，成功不用绿色（design/ui-v1）；
+//   自动获取：运行库的清单项、可获取的模型与确认对话框（Catalog.tsx）；
 // - 自动填充来源：tags、rating 两行，选项为 /api/annotators 中支持该类型的提供方加「无」。
 import { Check, RefreshCw, X } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   useAnnotators,
   useModels,
@@ -14,6 +15,7 @@ import {
   useTestModel,
 } from "../../api/annotation";
 import { errorText } from "../../api/errorText";
+import { useQueueJobs } from "../../api/hooks";
 import type { Model, ModelTestResult } from "../../api/types";
 import { TermChip } from "../../components/TermChip";
 import { showToast } from "../../components/toast";
@@ -30,6 +32,14 @@ import {
   useUnderscoreAsSpace,
 } from "../../lib/reviewPrefs";
 import { annotateErrorText } from "../library/AnnotateDialog";
+import {
+  CatalogTable,
+  catalogView,
+  FetchConfirmDialog,
+  RuntimeCatalogItem,
+  RuntimeOrigin,
+  runtimeItemVisible,
+} from "./Catalog";
 import { CopyButton } from "./CopyButton";
 import s from "./SettingsDialog.module.css";
 
@@ -134,8 +144,19 @@ export function ModelsSection() {
   const test = useTestModel();
   const [results, setResults] = useState<Record<string, ModelTestResult>>({});
   const [testing, setTesting] = useState<string | null>(null);
+  // 确认对话框中的清单项（只能从已加载的清单项打开）
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const jobs = useQueueJobs();
   const data = models.data;
   const rt = data?.runtime;
+  const views = useMemo(
+    () => (data?.catalog ?? []).map((item) => catalogView(item, jobs.items)),
+    [data, jobs.items],
+  );
+  const runtimeView = views.find((v) => v.item.kind === "runtime") ?? null;
+  const runtimeAvailable = rt?.status === "available";
+  const modelViews = views.filter((v) => v.item.kind === "model");
+  const confirmView = confirmId ? (views.find((v) => v.item.item_id === confirmId) ?? null) : null;
 
   const runTest = (m: Model) => {
     setTesting(m.model_id);
@@ -169,6 +190,7 @@ export function ModelsSection() {
                     {t.executionProvider[ep]}
                   </span>
                 ))}
+                <RuntimeOrigin runtime={rt} />
               </span>
             ) : null}
           </dd>
@@ -178,6 +200,18 @@ export function ModelsSection() {
             <dt className={s.label} />
             <dd className={s.valueMono} title={rt.library_path}>
               {rt.library_path}
+            </dd>
+          </div>
+        ) : null}
+        {rt && runtimeView && runtimeItemVisible(runtimeView, runtimeAvailable) ? (
+          <div className={cx(s.row, s.rowAbout)}>
+            <dt className={s.label} />
+            <dd className={s.value}>
+              <RuntimeCatalogItem
+                view={runtimeView}
+                runtimeAvailable={runtimeAvailable}
+                onFetch={() => setConfirmId(runtimeView.item.item_id)}
+              />
             </dd>
           </div>
         ) : null}
@@ -200,7 +234,7 @@ export function ModelsSection() {
           {t.settings.rescan}
         </Button>
       </div>
-      <table className={s.table}>
+      <table className={s.table} aria-label={t.settings.modelsCount}>
         <thead>
           <tr>
             <th>{t.settings.modelColumns.name}</th>
@@ -267,6 +301,27 @@ export function ModelsSection() {
           ))}
         </tbody>
       </table>
+      {modelViews.length > 0 ? (
+        <>
+          <div className={s.tableHead}>
+            <span className={s.tableTitle}>{t.catalog.title}</span>
+          </div>
+          <CatalogTable views={modelViews} onFetch={setConfirmId} />
+        </>
+      ) : null}
+      {confirmId ? (
+        <FetchConfirmDialog
+          key={confirmId}
+          view={confirmView}
+          // 对话框打开期间运行库变为可用：不再获取运行库
+          blocked={
+            confirmView?.item.kind === "runtime" && runtimeAvailable
+              ? t.catalog.runtimeAvailable
+              : null
+          }
+          onClose={() => setConfirmId(null)}
+        />
+      ) : null}
       {data ? (
         <div className={cx(s.row, s.rowAbout)}>
           <span className={s.label}>{t.settings.modelsDir}</span>

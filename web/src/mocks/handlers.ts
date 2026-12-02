@@ -48,6 +48,7 @@ import type {
   ExportPage,
   ExportRecord,
   ExportRoots,
+  FetchRequest,
   Health,
   ImportRoots,
   IssueActionRequest,
@@ -1373,6 +1374,17 @@ export function createHandlers(db: MockDb) {
     http.post(
       "*/api/models/rescan",
       guarded(db, () => HttpResponse.json<ModelList>(db.rescanModels())),
+    ),
+    http.post(
+      "*/api/models/catalog/:item_id/fetch",
+      guarded(db, async ({ request, params }) => {
+        const id = param(params, "item_id");
+        if (!MODEL_ID.test(id)) throw new MockHttpError(404, "not_found", "invalid item id");
+        const body = await json<FetchRequest>(request);
+        return HttpResponse.json<Job>(db.fetchCatalogItem(id, body as Record<string, unknown>), {
+          status: 202,
+        });
+      }),
     ),
     http.post(
       "*/api/models/:model_id/test",

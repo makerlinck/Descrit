@@ -1,8 +1,11 @@
 // 顶栏任务队列：常驻指示 + 浮层（docs/07 §3.1）。
+
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   ChevronDown,
   CircleAlert,
+  CloudDownload,
   Download,
   Eraser,
   ListChecks,
@@ -14,6 +17,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
+import { useCatalogName, useFetchRetryHidden } from "../api/catalog";
 import { errorText } from "../api/errorText";
 import { useClearFinishedJobs, useJobAction, useQueueJobs, useRemoveJob } from "../api/hooks";
 import type { Job } from "../api/types";
@@ -24,9 +28,11 @@ import {
   errorLabel,
   formatEta,
   jobKindLabel,
+  jobProgressText,
   jobResultText,
   jobSubject,
 } from "../features/jobs/jobText";
+import { showFetchRetryError } from "../features/settings/catalogFeedback";
 import { t } from "../i18n/zh";
 import { formatCount, formatPercent, formatTime } from "../lib/format";
 import {
@@ -42,12 +48,15 @@ import {
 import s from "./TaskQueue.module.css";
 
 export function JobIcon({ job }: { job: Job }) {
-  const Icon = job.kind === "trash_purge" ? Trash2 : Download;
+  const Icon =
+    job.kind === "trash_purge" ? Trash2 : job.kind === "fetch" ? CloudDownload : Download;
   return <Icon className={s.jobIcon} aria-hidden="true" />;
 }
 
 export function JobTitle({ job }: { job: Job }) {
-  const subject = jobSubject(job);
+  // fetch 的对象是清单项 ID：显示清单中的名称，拿不到时显示 ID
+  const catalogName = useCatalogName(job.kind === "fetch" ? job.subject : null);
+  const subject = jobSubject(job, catalogName);
   return (
     <span className={s.jobTitle}>
       <JobIcon job={job} />
@@ -64,10 +73,6 @@ export function JobTitle({ job }: { job: Job }) {
   );
 }
 
-function handled(job: Job): number {
-  return job.progress.done + job.progress.failed + job.progress.skipped;
-}
-
 function JobRow({
   job,
   group,
@@ -77,10 +82,14 @@ function JobRow({
   group: JobGroupKey;
   onNavigate: (to: string) => void;
 }) {
+  const qc = useQueryClient();
   const cancel = useJobAction("cancel");
   const retry = useJobAction("retry");
   const remove = useRemoveJob();
+  const retryHidden = useFetchRetryHidden(job);
   const onError = (e: unknown) => showToast({ kind: "error", title: errorText(e) });
+  // fetch 任务的重试：409 按原因提示，并重新拉取清单
+  const onRetryError = job.kind === "fetch" ? (e: unknown) => showFetchRetryError(qc, e) : onError;
   const removeButton = (
     <Button
       size="sm"
@@ -103,7 +112,7 @@ function JobRow({
         <ProgressBar value={progress} width="100%" label={jobKindLabel(job)} />
         <span className={s.meta}>
           {[
-            t.jobs.progress(handled(job), job.progress.total),
+            jobProgressText(job),
             progress !== null ? formatPercent(progress) : null,
             job.eta_seconds !== null ? t.taskQueue.eta(formatEta(job.eta_seconds)) : null,
           ]
@@ -127,7 +136,9 @@ function JobRow({
       <span className={s.meta}>
         {job.queue_position !== null
           ? t.taskQueue.queuePosition(job.queue_position)
-          : t.taskQueue.awaitingUpload}
+          : job.kind === "import"
+            ? t.taskQueue.awaitingUpload
+            : t.jobs.status.queued}
       </span>
     );
     actions = canCancel(job) ? (
@@ -152,18 +163,18 @@ function JobRow({
         {err ? (
           <span className={s.errorBox} title={err.message}>
             <CircleAlert aria-hidden="true" />
-            <span>{errorLabel(err)}</span>
+            <span>{errorLabel(err, job.kind)}</span>
             {job.status !== "failed" && job.progress.failed > 1 ? (
               <span className={s.errorMore}>{t.taskQueue.moreItems(job.progress.failed)}</span>
             ) : null}
           </span>
         ) : null}
         <div className={s.inlineActions}>
-          {canRetry(job) ? (
+          {canRetry(job) && !retryHidden ? (
             <Button
               size="sm"
               icon={<RotateCcw />}
-              onClick={() => retry.mutate(job.job_id, { onError })}
+              onClick={() => retry.mutate(job.job_id, { onError: onRetryError })}
               disabled={retry.isPending}
             >
               {job.status === "failed" ? t.taskQueue.retryJob : t.taskQueue.retryFailed}

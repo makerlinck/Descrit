@@ -131,6 +131,13 @@ export type ModelProblem = S["ModelProblem"];
 export type InferenceRuntime = S["InferenceRuntime"];
 export type Model = S["Model"];
 export type ModelList = S["ModelList"];
+/** 运行库来源（InferenceRuntime.origin，不含 null） */
+export type RuntimeOrigin = NonNullable<InferenceRuntime["origin"]>;
+export type CatalogItemId = S["CatalogItemId"];
+export type CatalogItemState = S["CatalogItemState"];
+export type CatalogItem = S["CatalogItem"];
+export type FetchRequest = S["FetchRequest"];
+export type FetchResult = S["FetchResult"];
 export type ModelTestRequest = S["ModelTestRequest"];
 export type ModelTestResult = S["ModelTestResult"];
 export type AutofillSettings = S["AutofillSettings"];
@@ -327,6 +334,7 @@ export const JOB_KINDS: readonly JobKind[] = [
   "term_unify",
   "compile",
   "export",
+  "fetch",
 ];
 export const RATINGS: readonly Rating[] = ["general", "sensitive", "questionable", "explicit"];
 export const ITEM_LABELS: readonly ItemLabel[] = [

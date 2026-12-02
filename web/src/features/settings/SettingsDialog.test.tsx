@@ -53,7 +53,8 @@ describe("设置 · M2a 分区", () => {
     expect(
       await within(dialog).findByText(t.settings.runtimeVersion("1.22.0")),
     ).toBeInTheDocument();
-    const rows = await within(dialog).findAllByRole("row");
+    const table = await within(dialog).findByRole("table", { name: t.settings.modelsCount });
+    const rows = await within(table).findAllByRole("row");
     // 表头 + 3 个模型
     expect(rows).toHaveLength(4);
     const vit = rows.find((r) => r.textContent?.includes("wd-vit-tagger-v3")) as HTMLElement;
@@ -69,7 +70,7 @@ describe("设置 · M2a 分区", () => {
     // 测试加载了模型：sha256 与已加载随之更新
     await waitFor(() =>
       expect(
-        within(dialog)
+        within(table)
           .getAllByRole("row")
           .find((r) => r.textContent?.includes("wd-vit-tagger-v3")),
       ).toHaveTextContent("35f23693620b"),
@@ -111,7 +112,7 @@ describe("设置 · M2a 分区", () => {
     act(() => ui.openSettings("models"));
     const dialog = await screen.findByRole("dialog", { name: t.settings.sections.models });
     const eva = await waitFor(() => {
-      const row = within(dialog)
+      const row = within(within(dialog).getByRole("table", { name: t.settings.modelsCount }))
         .getAllByRole("row")
         .find((r) => r.textContent?.includes("eva02"));
       expect(row).toBeDefined();

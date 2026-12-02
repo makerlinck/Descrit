@@ -239,6 +239,45 @@ describe("M2b 的事件", () => {
   });
 });
 
+describe("自动获取的事件", () => {
+  const invalidated = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+  const fetchJob = (status: JobStatus, done: number): Job => ({
+    ...job(status, "01JOB0000000000000000FETCH"),
+    kind: "fetch",
+    subject: "wd-vit-tagger-v3",
+    resource_class: "net",
+    progress: { done, failed: 0, skipped: 0, total: 1000 },
+    result: null,
+  });
+
+  it("fetch 任务的状态变化让模型列表（清单状态）失效，进度事件不失效；其它任务不影响", () => {
+    vi.useFakeTimers();
+    qc.setQueryData(annotationKeys.models, {});
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    last().push(fetchJob("queued", 0));
+    last().push(fetchJob("running", 10));
+    vi.advanceTimersByTime(400);
+    expect(invalidated(annotationKeys.models)).toBe(true);
+    // 重新拉取之后：大量进度事件不再让它失效，进度写入任务缓存
+    qc.setQueryData(annotationKeys.models, {});
+    for (let i = 0; i < 50; i++) last().push(fetchJob("running", 20 + i));
+    vi.advanceTimersByTime(2000);
+    expect(invalidated(annotationKeys.models)).toBe(false);
+    expect(qc.getQueryData<Job>(queryKeys.job(fetchJob("running", 0).job_id))?.progress.done).toBe(
+      69,
+    );
+    last().push(fetchJob("failed", 500));
+    vi.advanceTimersByTime(400);
+    expect(invalidated(annotationKeys.models)).toBe(true);
+    qc.setQueryData(annotationKeys.models, {});
+    last().push(job("running"));
+    last().push(job("done"));
+    vi.advanceTimersByTime(400);
+    expect(invalidated(annotationKeys.models)).toBe(false);
+    stop();
+  });
+});
+
 describe("M3 的事件", () => {
   const DS = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
   const OTHER = "01ARZ3NDEKTSV4RRFFQ69G5FA2";

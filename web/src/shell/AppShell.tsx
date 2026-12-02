@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Outlet, useNavigate } from "react-router";
+import { cachedCatalogName } from "../api/catalog";
 import { connectEvents } from "../api/events";
 import type { Job } from "../api/types";
 import { UnlockDialog } from "../auth/UnlockDialog";
@@ -84,7 +85,7 @@ function useLiveEvents() {
   const navigate = useNavigate();
   useEffect(() => {
     const onJobFinished = (job: Job) => {
-      const label = jobLabel(job);
+      const label = jobLabel(job, job.kind === "fetch" ? cachedCatalogName(qc, job.subject) : null);
       const title =
         job.status === "failed"
           ? t.jobs.toastFailed(label)

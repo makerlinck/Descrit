@@ -25,6 +25,8 @@ import type {
   BatchVerdict,
   BuildCreate,
   BuildPatch,
+  CatalogItem,
+  CatalogItemState,
   Collection,
   CollectionCreate,
   CollectionPatch,
@@ -67,6 +69,7 @@ import type {
   Meta,
   Model,
   ModelList,
+  ModelProblem,
   ModelTestResult,
   OutputChangeKind,
   OutputStatus,
@@ -88,6 +91,7 @@ import type {
   ReferenceVocabularyList,
   ReferenceVocabularyOrder,
   ReferenceVocabularyPatch,
+  ResourceClass,
   ReviewBatch,
   ReviewBatchCreate,
   ReviewBatchMemberPage,
@@ -123,6 +127,13 @@ import {
   taggerOutput,
   topRating,
 } from "./annotation";
+import {
+  CATALOG,
+  type CatalogEntry,
+  catalogEntry,
+  type FetchFailure,
+  RUNTIME_VERSION,
+} from "./catalog";
 import { DatasetStore, type HostAsset } from "./datasets";
 import { MockHttpError } from "./errors";
 import { sniffImage } from "./images";
@@ -153,8 +164,19 @@ export interface MockDbOptions {
   seedCollections?: boolean;
   /** 合成基准与提议（比例同 `dev-seed --baselines`）；默认开启 */
   seedBaselines?: boolean;
-  /** 推理运行库的状态 */
-  modelRuntime?: "available" | "runtime_missing";
+  /**
+   * 推理运行库的状态：available 为用户放在数据目录中的运行库（未校验）；
+   * managed 为自动获取安装的运行库（已校验）；runtime_missing 为没有运行库
+   */
+  modelRuntime?: "available" | "runtime_missing" | "managed";
+  /** 是否预置模型目录中的三个模型；false 为空的模型目录（新用户） */
+  seedModels?: boolean;
+  /** 按清单安装过、但现在校验不符的清单项（运行库或模型；清单状态 damaged） */
+  damagedModels?: string[];
+  /** fetch 任务每下载 1/20 的模拟时间；默认 itemDelayMs × 10 */
+  fetchStepMs?: number;
+  /** 模拟的下载失败：清单项 → 所有来源都失败时的错误码（下载到一半时失败） */
+  fetchFailures?: Record<string, FetchFailure>;
   /** 导入的 booru 参考词库（图站导出的 CSV）的词条数；性能测量时调大 */
   referenceTermCount?: number;
   /** 另外合成的资源库词条数（词表浏览的性能测量用） */
@@ -417,6 +439,8 @@ interface JobRow {
   batch?: BatchJobState;
   /** 抽检与统一任务中待推送的事件：按批合并，同一任务至多每秒一条（同标注任务） */
   pending?: { baseline: Map<string, number>; batches: Set<string> };
+  /** fetch 任务：清单项、来源的尝试顺序，以及唤醒等待中的下载（取消时立即中止） */
+  fetch?: { entry: CatalogEntry; sources: string[]; wake: (() => void) | null };
 }
 
 interface UploadSessionRow {
@@ -532,7 +556,8 @@ export class MockDb {
   private countCache = new Map<string, { version: number; count: number }>();
   private listeners = new Set<(e: ApiEvent) => void>();
   private random: () => number;
-  private runnerActive = false;
+  /** 正在运行任务的资源类（fetch 以外的任务每类一次一个） */
+  private runners = new Set<ResourceClass>();
   private disposed = false;
   private timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -547,7 +572,16 @@ export class MockDb {
   private autofill: AutofillSettings = { tags: WD14, rating: WD14, nl: null, items: null };
   private runtime: InferenceRuntime;
   private models: Model[];
+  /** 模型文件本身的问题（与运行库无关）；运行库变为可用后据此恢复模型状态 */
+  private fileProblems = new Map<string, ModelProblem>();
+  /** 托管目录中的运行库（自动获取安装的） */
+  private managedRuntime: "none" | "installed" | "damaged" = "none";
+  private fetchStepMs: number;
+  private fetchFailures = new Map<string, FetchFailure>();
+  private runningFetches = 0;
   readonly modelsDir = "/srv/descrit/data/models";
+  readonly managedRuntimePath =
+    "/srv/descrit/data/runtime/managed/onnxruntime-1.32.0-cpu/libonnxruntime.so";
   /** 测试用：带 remove 条目的提议所在的资源 */
   removeFixtureAssetId: string | null = null;
 
@@ -575,7 +609,13 @@ export class MockDb {
         : [];
     const now = opts.now ?? Date.now();
     this.runtime = this.initialRuntime(opts.modelRuntime ?? "available");
-    this.models = this.initialModels();
+    if (opts.modelRuntime === "managed") this.managedRuntime = "installed";
+    this.models = (opts.seedModels ?? true) ? this.initialModels() : [];
+    for (const id of opts.damagedModels ?? []) this.markDamaged(id);
+    this.fetchStepMs = opts.fetchStepMs ?? this.itemDelayMs * 10;
+    for (const [id, code] of Object.entries(opts.fetchFailures ?? {})) {
+      this.fetchFailures.set(id, code);
+    }
     this.terms.now = () => Date.now();
     this.terms.countAssets = (names) => this.countAssetsWithAny(names);
     this.datasets = new DatasetStore({
@@ -923,9 +963,9 @@ export class MockDb {
           seed: Number(x.item_key) * 7919,
           path: `/mnt/nas/pictures/${x.label}`,
         }));
+      // 与新建的导入任务相同为 cpu 类（排队位置按资源类分别计算，重试时排在同类的运行中任务之后）
       Object.assign(job, {
         status: "done",
-        resource_class: "net",
         progress: { done: 120 - failedCount, failed: failedCount, skipped: 0, total: 120 },
         first_item_error: items.find((x) => x.status === "failed")?.error ?? null,
         result: { kind: "import", added: 120 - failedCount, duplicates: 0, failed: failedCount },
@@ -1562,31 +1602,44 @@ export class MockDb {
     };
   }
 
-  private renumberQueue() {
-    const queued = [...this.jobs.values()]
-      .filter((j) => j.job.status === "queued" && j.job.queue_position !== null)
+  /**
+   * 某个资源类中参与排队的任务（按排队位置）。各资源类有各自的并发槽位，分别排队；
+   * 未 finish 的上传会话为 queued 但不参与排队（queue_position 为 null）
+   */
+  private queuedIn(cls: ResourceClass): JobRow[] {
+    return [...this.jobs.values()]
+      .filter(
+        (j) =>
+          j.job.resource_class === cls &&
+          j.job.status === "queued" &&
+          j.job.queue_position !== null,
+      )
       .sort((a, b) => (a.job.queue_position ?? 0) - (b.job.queue_position ?? 0));
-    queued.forEach((j, i) => {
-      if (j.job.queue_position !== i + 1) {
-        j.job.queue_position = i + 1;
-        this.emitJob(j, true);
-      }
-    });
   }
 
+  /** 重新编号排队位置；不给资源类时每一类都重新编号 */
+  private renumberQueue(cls?: ResourceClass) {
+    const classes = cls ? [cls] : new Set([...this.jobs.values()].map((j) => j.job.resource_class));
+    for (const c of classes) {
+      this.queuedIn(c).forEach((j, i) => {
+        if (j.job.queue_position !== i + 1) {
+          j.job.queue_position = i + 1;
+          this.emitJob(j, true);
+        }
+      });
+    }
+  }
+
+  /** 排到所属资源类的队尾 */
   private enqueue(j: JobRow) {
-    const max = Math.max(
-      0,
-      ...[...this.jobs.values()]
-        .filter((x) => x.job.status === "queued" && x.job.queue_position !== null)
-        .map((x) => x.job.queue_position ?? 0),
-    );
+    const queued = this.queuedIn(j.job.resource_class);
     j.job.status = "queued";
-    j.job.queue_position = max + 1;
+    j.job.queue_position = Math.max(0, ...queued.map((x) => x.job.queue_position ?? 0)) + 1;
     j.job.finished_at = null;
     j.job.eta_seconds = null;
     this.emitJob(j, true);
-    this.kick();
+    if (j.job.kind === "fetch") this.kickFetch();
+    else this.kick();
   }
 
   private emitJob(j: JobRow, force: boolean) {
@@ -1634,11 +1687,13 @@ export class MockDb {
       j.job.result = { kind: "trash_purge", purged: j.job.progress.done };
     } else if (j.job.kind === "compile" || j.job.kind === "export") {
       j.job.result = this.datasets.finishJob(j.job, status);
+    } else if (j.job.kind === "fetch") {
+      // 结果在安装之后写入（runFetch）；失败与取消没有结果
     } else {
       this.finishBatchJob(j);
     }
     this.emitJob(j, true);
-    this.renumberQueue();
+    this.renumberQueue(j.job.resource_class);
   }
 
   cancelJob(id: string): Job {
@@ -1658,6 +1713,17 @@ export class MockDb {
         }
       }
     };
+    if (j.job.kind === "fetch") {
+      // fetch 任务按字节计数，failed 与 skipped 恒为 0；取消时删除已下载的部分（不可重试）
+      if (j.job.status === "queued") {
+        for (const it of j.items) if (it.status === "pending") it.status = "skipped";
+        this.finishJob(j, "cancelled");
+      } else {
+        j.cancelRequested = true;
+        j.fetch?.wake?.();
+      }
+      return this.snap(j);
+    }
     if (j.job.status === "queued") {
       skipPending();
       this.finishJob(j, "cancelled");
@@ -1672,6 +1738,32 @@ export class MockDb {
   retryJob(id: string): Job {
     const j = this.requireJob(id);
     if (!this.retryable(j)) throw new MockHttpError(409, "conflict", "nothing to retry");
+    if (j.job.kind === "fetch" && j.fetch) {
+      // 清单项已是 installed 或 present，或已有另一个 fetch 任务：409；否则从已下载的部分续传
+      const state = this.scannedState(j.fetch.entry);
+      const other = this.activeFetch(j.fetch.entry.item.item_id);
+      if (other) {
+        throw new MockHttpError(409, "conflict", "another fetch job is running", {
+          job_id: other.job.job_id,
+        });
+      }
+      if (state === "installed" || state === "present") {
+        throw new MockHttpError(409, "conflict", `item is ${state}`, { state });
+      }
+      for (const it of j.items) {
+        if (it.status === "failed") {
+          it.status = "pending";
+          it.error = null;
+        }
+      }
+      j.job.error = null;
+      j.job.first_item_error = null;
+      j.job.result = null;
+      j.job.started_at = null;
+      j.cancelRequested = false;
+      this.enqueue(j);
+      return this.snap(j);
+    }
     // 编译运行或导出记录已被删除（删除了构建、目标或数据集）：409（0e865cf）
     if (
       (j.job.kind === "compile" || j.job.kind === "export") &&
@@ -1733,17 +1825,23 @@ export class MockDb {
     return count;
   }
 
-  /** 推进任务队列：一次只运行一个任务 */
+  /** 推进任务队列（fetch 以外）：每个资源类一次运行一个任务 */
   private kick() {
-    if (this.runnerActive || this.disposed) return;
-    const next = [...this.jobs.values()]
-      .filter((j) => j.job.status === "queued" && j.job.queue_position !== null)
-      .sort((a, b) => (a.job.queue_position ?? 0) - (b.job.queue_position ?? 0))[0];
-    if (!next) return;
-    this.runnerActive = true;
-    // 与后端一致：空闲时立即开始执行（run 在第一个 await 之前就把任务置为 running），
-    // 因此创建、重试任务的响应可能已经是 running；任务很小时实时事件甚至可能先于响应报告结束
-    void this.run(next);
+    if (this.disposed) return;
+    const classes = new Set(
+      [...this.jobs.values()]
+        .filter((j) => j.job.kind !== "fetch" && j.job.status === "queued")
+        .map((j) => j.job.resource_class),
+    );
+    for (const cls of classes) {
+      if (this.runners.has(cls)) continue;
+      const next = this.queuedIn(cls).find((j) => j.job.kind !== "fetch");
+      if (!next) continue;
+      this.runners.add(cls);
+      // 与后端一致：空闲时立即开始执行（run 在第一个 await 之前就把任务置为 running），
+      // 因此创建、重试任务的响应可能已经是 running；任务很小时实时事件甚至可能先于响应报告结束
+      void this.run(next);
+    }
   }
 
   private later(fn: () => void, ms: number) {
@@ -1772,7 +1870,7 @@ export class MockDb {
       if (j.job.progress.total === null && j.items.length > 0)
         j.job.progress.total = j.items.length;
       this.emitJob(j, true);
-      this.renumberQueue();
+      this.renumberQueue(j.job.resource_class);
       if (j.failWith) {
         await this.sleep(this.itemDelayMs * 5);
         j.job.error = j.failWith;
@@ -1838,7 +1936,7 @@ export class MockDb {
         this.finishJob(j, "done");
       }
     } finally {
-      this.runnerActive = false;
+      this.runners.delete(j.job.resource_class);
       this.kick();
     }
   }
@@ -2181,13 +2279,16 @@ export class MockDb {
 
   // ---------- M2a · 合成数据 ----------
 
-  private initialRuntime(state: "available" | "runtime_missing"): InferenceRuntime {
+  private initialRuntime(state: "available" | "runtime_missing" | "managed"): InferenceRuntime {
+    if (state === "managed") return this.managedRuntimeInfo();
     return state === "available"
       ? {
           status: "available",
           problem: null,
           version: "1.22.0",
           library_path: "/srv/descrit/data/runtime/libonnxruntime.so",
+          origin: "data_dir",
+          verified: false,
           execution_providers: ["cpu"],
           active: "cpu",
         }
@@ -2196,15 +2297,29 @@ export class MockDb {
           problem: "runtime_missing",
           version: null,
           library_path: null,
+          origin: null,
+          verified: false,
           execution_providers: [],
           active: null,
         };
   }
 
-  private initialModels(): Model[] {
+  private managedRuntimeInfo(): InferenceRuntime {
+    return {
+      status: "available",
+      problem: null,
+      version: RUNTIME_VERSION,
+      library_path: this.managedRuntimePath,
+      origin: "managed",
+      verified: true,
+      execution_providers: ["cpu"],
+      active: "cpu",
+    };
+  }
+
+  private makeModel(id: string, name: string, manifest: Model["manifest"]): Model {
     const ok = this.runtime.status === "available";
-    const tagCount = TAG_TABLE.length;
-    const base = (id: string, name: string, manifest: Model["manifest"]): Model => ({
+    return {
       model_id: id,
       name,
       task: "tagger",
@@ -2215,26 +2330,56 @@ export class MockDb {
       path: `${this.modelsDir}/${id}`,
       sha256: null,
       input_size: null,
-      tag_count: tagCount,
+      tag_count: TAG_TABLE.length,
       thresholds: { general: 0.35, character: 0.85 },
       reference_vocabulary_id: null,
       loaded: false,
       license: manifest === "file" ? "apache-2.0" : null,
-      source_url:
-        manifest === "file"
-          ? `https://huggingface.co/SmilingWolf/${id.replace(/^wd-/, "wd-")}`
-          : null,
-    });
-    return [
+      source_url: manifest === "file" ? `https://huggingface.co/SmilingWolf/${id}` : null,
+    };
+  }
+
+  private initialModels(): Model[] {
+    this.fileProblems.set("wd-eva02-large-tagger-v3", "files_missing");
+    const models = [
       {
-        ...base("wd-eva02-large-tagger-v3", "wd-eva02-large-tagger-v3", "inferred"),
-        status: "unavailable",
-        problem: ok ? "files_missing" : "runtime_missing",
+        ...this.makeModel("wd-eva02-large-tagger-v3", "wd-eva02-large-tagger-v3", "inferred"),
         tag_count: null,
       },
-      base("wd-swinv2-tagger-v3", "WD SwinV2 Tagger v3", "file"),
-      base("wd-vit-tagger-v3", "wd-vit-tagger-v3", "inferred"),
+      this.makeModel("wd-swinv2-tagger-v3", "WD SwinV2 Tagger v3", "file"),
+      this.makeModel("wd-vit-tagger-v3", "wd-vit-tagger-v3", "inferred"),
     ];
+    for (const m of models) this.applyModelStatus(m);
+    return models;
+  }
+
+  /** 模型状态：运行库不可用时 runtime_missing，否则为文件本身的问题 */
+  private applyModelStatus(m: Model) {
+    const fileProblem = this.fileProblems.get(m.model_id) ?? null;
+    const runtimeOk = this.runtime.status === "available";
+    m.problem = runtimeOk ? fileProblem : "runtime_missing";
+    m.status = m.problem === null ? "available" : "unavailable";
+  }
+
+  /** 按清单安装过、但模型文件的 sha256 与 manifest 不符（清单状态 damaged） */
+  private markDamaged(id: string) {
+    const entry = catalogEntry(id);
+    // 托管目录中的运行库校验不符；用户放置的运行库（若有）照常可用
+    if (entry?.item.kind === "runtime") {
+      this.managedRuntime = "damaged";
+      return;
+    }
+    if (entry?.item.kind !== "model") return;
+    let m = this.models.find((x) => x.model_id === id);
+    if (!m) {
+      m = this.makeModel(id, entry.item.name, "file");
+      this.models.push(m);
+    }
+    m.manifest = "file";
+    m.license = entry.item.license;
+    m.source_url = entry.item.homepage;
+    this.fileProblems.set(id, "checksum_mismatch");
+    this.applyModelStatus(m);
   }
 
   /** 合成基准（比例同 `dev-seed --baselines`）：70% 有基准，draft 40%（八分之一 protected）、verified 30%；10% 有待审提议 */
@@ -4712,7 +4857,240 @@ export class MockDb {
       items: [...this.models]
         .sort((a, b) => cmpStr(a.model_id, b.model_id))
         .map((m) => structuredClone(m)),
+      catalog: CATALOG.map((e) => this.catalogItem(e)),
     };
+  }
+
+  // ---------- 自动获取 ----------
+
+  /** 清单项当前的 fetch 任务（排队或执行中） */
+  private activeFetch(id: string): JobRow | null {
+    for (const j of this.jobs.values()) {
+      if (j.job.kind !== "fetch" || j.job.subject !== id) continue;
+      if (j.job.status === "queued" || j.job.status === "running") return j;
+    }
+    return null;
+  }
+
+  /** 扫描时的状态（不含 fetching） */
+  private scannedState(e: CatalogEntry): Exclude<CatalogItemState, "fetching"> {
+    if (e.item.kind === "runtime") {
+      return this.managedRuntime === "none"
+        ? "not_installed"
+        : this.managedRuntime === "installed"
+          ? "installed"
+          : "damaged";
+    }
+    const m = this.models.find((x) => x.model_id === e.item.item_id);
+    if (!m) return "not_installed";
+    if (m.manifest !== "file") return "present";
+    const p = this.fileProblems.get(m.model_id);
+    return p === undefined || p === "load_failed" ? "installed" : "damaged";
+  }
+
+  private catalogItem(e: CatalogEntry): CatalogItem {
+    const active = this.activeFetch(e.item.item_id);
+    return {
+      ...structuredClone(e.item),
+      destination:
+        e.item.kind === "runtime" ? this.managedRuntimePath : `${this.modelsDir}/${e.item.item_id}`,
+      state: active ? "fetching" : this.scannedState(e),
+      job_id: active ? active.job.job_id : null,
+    };
+  }
+
+  /** 测试用：运行库变为可用（例如在配置中指定了运行库），推送 settings.changed */
+  setRuntimeAvailable() {
+    this.runtime = this.initialRuntime("available");
+    for (const m of this.models) this.applyModelStatus(m);
+    this.emit({ type: "settings.changed" });
+  }
+
+  /** 测试用：改变（或清除）某个清单项的模拟下载失败 */
+  setFetchFailure(id: string, code: FetchFailure | null) {
+    if (code === null) this.fetchFailures.delete(id);
+    else this.fetchFailures.set(id, code);
+  }
+
+  fetchCatalogItem(id: string, body: Record<string, unknown>): Job {
+    const entry = catalogEntry(id);
+    if (!entry) throw new MockHttpError(404, "not_found", "catalog item not found");
+    for (const key of Object.keys(body)) {
+      if (key !== "source") throw new MockHttpError(400, "invalid_request", `unknown field ${key}`);
+    }
+    const sources = entry.item.sources;
+    const source = body.source;
+    if (source !== undefined && (typeof source !== "string" || !sources.includes(source))) {
+      throw new MockHttpError(400, "invalid_request", "source is not one of the item's sources", {
+        pointer: "/source",
+      });
+    }
+    const active = this.activeFetch(id);
+    if (active) {
+      throw new MockHttpError(409, "conflict", "a fetch job is already running", {
+        job_id: active.job.job_id,
+      });
+    }
+    const state = this.scannedState(entry);
+    if (state === "installed" || state === "present") {
+      throw new MockHttpError(409, "conflict", `item is ${state}`, { state });
+    }
+    const job = this.baseJob("fetch", id, Date.now());
+    job.resource_class = "net";
+    job.progress.total = entry.item.size;
+    const items: JobItem[] = entry.files.map((f, i) => ({
+      item_key: String(i),
+      label: f.name,
+      status: "pending",
+      error: null,
+      asset_id: null,
+    }));
+    const row = this.putJob(job, items);
+    row.fetch = {
+      entry,
+      sources:
+        typeof source === "string"
+          ? [source, ...sources.filter((s) => s !== source)]
+          : [...sources],
+      wake: null,
+    };
+    this.enqueue(row);
+    return this.snap(row);
+  }
+
+  /** fetch 任务属于网络类（至多 2 个并发），与其它资源类的任务分别排队 */
+  private kickFetch() {
+    if (this.disposed) return;
+    while (this.runningFetches < 2) {
+      const next = this.queuedIn("net").find((j) => j.job.kind === "fetch");
+      if (!next) break;
+      // 与后端一致：有空闲时立即开始（创建任务的响应可能已经是 running）
+      next.job.status = "running";
+      next.job.queue_position = null;
+      this.runningFetches += 1;
+      void this.runFetch(next).finally(() => {
+        this.runningFetches -= 1;
+        this.kickFetch();
+      });
+    }
+    this.renumberQueue("net");
+  }
+
+  private async runFetch(j: JobRow) {
+    const f = j.fetch;
+    const p = j.job.progress;
+    if (!f) {
+      j.job.error = { code: "internal", message: "fetch state missing" };
+      this.finishJob(j, "failed");
+      return;
+    }
+    const total = f.entry.item.size;
+    j.job.started_at = isoSeconds(Date.now());
+    j.runStartedAt = Date.now();
+    j.handledAtRunStart = p.done;
+    this.emitJob(j, true);
+    const failure = this.fetchFailures.get(f.entry.item.item_id) ?? null;
+    const failAt = failure ? Math.floor(total / 2) : null;
+    const step = Math.ceil(total / 20);
+    // 步长较长（浏览器演示、测试中停在某个进度）时每一步都推送；否则按 250 ms 节流
+    const force = this.fetchStepMs >= 250;
+    const fileAt = (done: number) => {
+      let end = 0;
+      for (const [i, file] of f.entry.files.entries()) {
+        end += file.size;
+        if (done < end) return i;
+      }
+      return f.entry.files.length - 1;
+    };
+    while (p.done < total) {
+      if (this.disposed) return;
+      if (j.cancelRequested) {
+        for (const it of j.items) if (it.status === "pending") it.status = "skipped";
+        this.finishJob(j, "cancelled");
+        return;
+      }
+      if (failAt !== null && failure && p.done >= failAt) {
+        const item = j.items[fileAt(p.done)];
+        const error = { code: failure, message: `all sources failed (${failure})` };
+        if (item) {
+          item.status = "failed";
+          item.error = error;
+        }
+        j.job.error = error;
+        this.finishJob(j, "failed");
+        return;
+      }
+      p.done = Math.min(total, p.done + step, failAt !== null && p.done < failAt ? failAt : total);
+      let end = 0;
+      for (const [i, file] of f.entry.files.entries()) {
+        end += file.size;
+        const it = j.items[i];
+        if (it && p.done >= end && it.status === "pending") it.status = "done";
+      }
+      const elapsed = (Date.now() - (j.runStartedAt ?? Date.now())) / 1000;
+      const rate = (p.done - j.handledAtRunStart) / Math.max(elapsed, 0.001);
+      j.job.eta_seconds = rate > 0 ? Math.max(0, (total - p.done) / rate) : null;
+      this.emitJob(j, force);
+      if (this.fetchStepMs > 0) {
+        await new Promise<void>((resolve) => {
+          f.wake = resolve;
+          this.later(resolve, this.fetchStepMs);
+        });
+        f.wake = null;
+      } else {
+        await Promise.resolve();
+      }
+    }
+    if (this.disposed) return;
+    if (j.cancelRequested) {
+      this.finishJob(j, "cancelled");
+      return;
+    }
+    this.installCatalogItem(f.entry);
+    j.job.result = {
+      kind: "fetch",
+      item_id: f.entry.item.item_id,
+      version: f.entry.item.version,
+      source: f.sources[0] ?? "",
+      downloaded: p.done - j.handledAtRunStart,
+      path:
+        f.entry.item.kind === "runtime"
+          ? this.managedRuntimePath
+          : `${this.modelsDir}/${f.entry.item.item_id}`,
+    };
+    this.finishJob(j, "done");
+    // 安装后重新扫描（与 rescanModels 相同）
+    this.emit({ type: "settings.changed" });
+  }
+
+  /** 安装：运行库放到托管目录（运行库不可用时立即生效）；模型写成带 manifest 的模型目录（damaged 时替换） */
+  private installCatalogItem(e: CatalogEntry) {
+    if (e.item.kind === "runtime") {
+      this.managedRuntime = "installed";
+      // 已加载的运行库在进程内不会更换：只在运行库仍不可用时生效
+      if (this.runtime.status !== "available") {
+        this.runtime = this.managedRuntimeInfo();
+        for (const m of this.models) this.applyModelStatus(m);
+      }
+      return;
+    }
+    const id = e.item.item_id;
+    this.fileProblems.delete(id);
+    const fresh = this.makeModel(id, e.item.name, "file");
+    fresh.license = e.item.license;
+    fresh.source_url = e.item.homepage;
+    const at = this.models.findIndex((m) => m.model_id === id);
+    if (at >= 0) {
+      fresh.reference_vocabulary_id = this.models[at]?.reference_vocabulary_id ?? null;
+      this.models[at] = fresh;
+    } else {
+      this.models.push(fresh);
+    }
+    this.applyModelStatus(fresh);
+    if (!fresh.reference_vocabulary_id) {
+      this.registerModelVocabularies(Date.now());
+      this.emit({ type: "reference_vocabularies.changed" });
+    }
   }
 
   rescanModels(): ModelList {

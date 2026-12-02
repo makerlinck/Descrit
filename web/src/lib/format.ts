@@ -62,3 +62,8 @@ export function splitDuration(seconds: number): { h: number; m: number; s: numbe
 export function shortHash(id: string): string {
   return id.slice(0, 8);
 }
+
+/** 版本的短形式：提交哈希（12 位以上的十六进制）取前 7 位，版本号（如 1.32.0）原样 */
+export function shortVersion(version: string): string {
+  return /^[0-9a-f]{12,}$/.test(version) ? version.slice(0, 7) : version;
+}

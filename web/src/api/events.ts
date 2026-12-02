@@ -183,6 +183,8 @@ export function connectEvents(opts: EventsOptions): () => void {
           void qc.invalidateQueries({ queryKey: annotationKeys.settings });
           void qc.invalidateQueries({ queryKey: annotationKeys.models });
           void qc.invalidateQueries({ queryKey: annotationKeys.annotators });
+        } else if (k === "models") {
+          void qc.invalidateQueries({ queryKey: annotationKeys.models });
         }
       }
     }, coalesceMs);
@@ -299,6 +301,9 @@ export function connectEvents(opts: EventsOptions): () => void {
         const { pagesMissing } = upsertJob(qc, job);
         if (pagesMissing) scheduleJobs("pages");
         scheduleJobs(`items:${job.job_id}`);
+        // 清单项的状态（fetching 与 job_id）随 fetch 任务的状态变化：只在状态变化时重新拉取模型列表，
+        // 进度事件不拉取（进度直接来自任务事件写入的任务缓存）。成功后的重新扫描另有 settings.changed
+        if (job.kind === "fetch" && prev !== job.status) schedule("models");
         if (TERMINAL.has(job.status) && (prev === undefined || !TERMINAL.has(prev))) {
           opts.onJobFinished?.(job);
         }

@@ -5,6 +5,7 @@ import { resetDeletedIds } from "../api/deleted";
 import { resetEventsSync } from "../api/events";
 import { resetJobEvents, resetRefreshState } from "../api/hooks";
 import { authStore } from "../auth/authStore";
+import { resetToasts } from "../components/toast";
 import { setCurrentRouter } from "../lib/currentLocation";
 import { draftStore } from "../lib/draft";
 import { resetReviewPrefs } from "../lib/reviewPrefs";
@@ -52,6 +53,7 @@ if (hasDom) {
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => {
   if (hasDom) cleanup();
+  resetToasts();
   disposeMockDb();
   resetJobEvents();
   resetRefreshState();

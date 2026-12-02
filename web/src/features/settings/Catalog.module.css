@@ -1,0 +1,351 @@
+/* 设置 · 模型中的自动获取：清单项、进度、失败与确认对话框。状态与标记一律图标 + 文字 */
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+/* 运行库的来源与「已校验」 */
+.origin {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  padding: 1px var(--space-3);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.verified {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.verified svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-default);
+}
+
+/* 状态 */
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  white-space: nowrap;
+}
+
+.state svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.state_not_installed {
+  color: var(--text-tertiary);
+}
+
+.state_installed {
+  color: var(--text-primary);
+}
+
+.state_present {
+  color: var(--text-secondary);
+}
+
+.state_damaged {
+  color: var(--issue-default);
+}
+
+.state_fetching {
+  color: var(--text-primary);
+}
+
+.recommended {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: var(--space-3);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.recommended svg {
+  width: 10px;
+  height: 10px;
+}
+
+/* 运行库的清单项 */
+.runtimeItem {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.runtimeItemProminent {
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
+.runtimeItemHead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.itemName {
+  font-family: var(--font-mono);
+  font-weight: var(--font-weight-semibold);
+}
+
+.itemAction {
+  margin-left: auto;
+}
+
+/* 可获取的模型 */
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.table th {
+  text-align: left;
+  font-weight: var(--font-weight-regular);
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+  padding: var(--space-3) var(--space-3);
+  border-bottom: 1px solid var(--border-default);
+  white-space: nowrap;
+}
+
+.table td {
+  padding: var(--space-4) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.rowWithDetail td {
+  border-bottom: none;
+}
+
+.detailRow td {
+  padding-top: 0;
+  white-space: normal;
+}
+
+.nameCell {
+  display: inline-flex;
+  align-items: center;
+}
+
+.itemId {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+.actionCell {
+  text-align: right;
+}
+
+/* 进度 */
+.progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-4);
+  row-gap: var(--space-2);
+}
+
+.progress > :first-child {
+  grid-column: 1;
+}
+
+.meta {
+  grid-column: 1;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.progress > button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+/* 失败 */
+.failure {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-sm);
+  background: var(--issue-bg);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  white-space: normal;
+}
+
+.failure > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--issue-default);
+}
+
+.failureChecksum {
+  border: 1px solid var(--issue-default);
+  font-weight: var(--font-weight-medium);
+}
+
+.failureText {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 确认对话框 */
+.form {
+  display: flex;
+  flex-direction: column;
+}
+
+.formRow {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  margin: 0;
+  padding: var(--space-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-default);
+  min-width: 0;
+}
+
+.formRowTop {
+  align-items: flex-start;
+}
+
+.formLabel {
+  width: 96px;
+  flex: none;
+  padding: 0;
+  float: left;
+  font-weight: var(--font-weight-medium);
+}
+
+.formValue {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.formMono {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.formLink {
+  composes: formMono;
+  color: var(--accent-text);
+}
+
+.sources {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+}
+
+.source {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.source input {
+  accent-color: var(--accent-default);
+  margin: 0;
+}
+
+.sourceOrder {
+  width: 16px;
+  flex: none;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+.sourceUrl {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tryFirst {
+  flex: none;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.note,
+.warn {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin: var(--space-4) 0 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.note svg,
+.warn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.note svg {
+  color: var(--accent-default);
+}
+
+.warn {
+  color: var(--text-primary);
+}
+
+.warn svg {
+  color: var(--issue-default);
+}

@@ -60,6 +60,26 @@ describe("任务分组", () => {
     ];
     const g = groupJobs(jobs, NOW);
     expect(g.queued.map((j) => j.queue_position)).toEqual([1, 2, null]);
+    // 排队位置按资源类分别计算：不同类的位置相同时按创建时间
+    const mixed = groupJobs(
+      [
+        job({ status: "queued", queue_position: 2, created_at: "2026-11-25T11:00:00Z" }),
+        job({
+          status: "queued",
+          kind: "fetch",
+          resource_class: "net",
+          queue_position: 1,
+          created_at: "2026-11-25T11:20:00Z",
+        }),
+        job({ status: "queued", queue_position: 1, created_at: "2026-11-25T11:10:00Z" }),
+      ],
+      NOW,
+    ).queued;
+    expect(mixed.map((j) => [j.resource_class, j.queue_position])).toEqual([
+      ["cpu", 1],
+      ["net", 1],
+      ["cpu", 2],
+    ]);
     expect(g.processed.map((j) => j.finished_at)).toEqual([
       "2026-11-25T11:30:00Z",
       "2026-11-25T10:00:00Z",
@@ -86,6 +106,22 @@ describe("任务分组", () => {
     );
     expect(queueSummary(g)).toEqual({ running: 3, queued: 1, failed: 2, progress: 0.5 });
     expect(queueSummary(groupJobs([], NOW)).progress).toBeNull();
+  });
+
+  it("fetch 任务按字节计数，不与项数相加：每个 fetch 任务单独算一份", () => {
+    const fetchJob = job({
+      kind: "fetch",
+      status: "running",
+      progress: { done: 900_000_000, total: 1_000_000_000 },
+    });
+    // 只有 fetch 任务：就是它的进度
+    expect(queueSummary(groupJobs([fetchJob], NOW)).progress).toBeCloseTo(0.9);
+    // 与按项计数的任务（10%）一起：两份取平均，而不是被字节数压倒
+    const g = groupJobs(
+      [fetchJob, job({ status: "running", progress: { done: 10, total: 100 } })],
+      NOW,
+    );
+    expect(queueSummary(g).progress).toBeCloseTo(0.5);
   });
 
   it("可取消、可重试与可移除", () => {

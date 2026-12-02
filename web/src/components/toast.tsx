@@ -33,6 +33,12 @@ export function dismissToast(id: number) {
   emit();
 }
 
+/** 测试用：清空所有轻提示（每个测试结束时调用，提示不会留到下一个测试） */
+export function resetToasts() {
+  toasts = [];
+  emit();
+}
+
 function useToasts(): Toast[] {
   return useSyncExternalStore(
     (cb) => {

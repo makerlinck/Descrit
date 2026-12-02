@@ -486,6 +486,8 @@ export interface paths {
          *     - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
          *     - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
          *     - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
+         *     - failed 的 fetch 任务：回到 queued，从已下载的部分续传；清单项此时已是 installed 或 present（409 `conflict`，details.state），
+         *       或已有另一个 fetch 任务（409 `conflict`，details.job_id），与 fetchCatalogItem 相同；
          *     - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
          */
         post: operations["retryJob"];
@@ -803,6 +805,33 @@ export interface paths {
          * @description 已加载、且文件大小与修改时间都没有变化的模型保持加载。
          */
         post: operations["rescanModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/catalog/{item_id}/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: components["parameters"]["CatalogItemIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 获取运行库或模型（以任务执行）
+         * @description 创建一个 fetch 任务（resource_class 为 net），按内置清单下载并校验后安装，完成后自动重新扫描（与 rescanModels 相同），
+         *     之后推送 settings.changed。服务端从不自动发起下载：只有这个接口会下载，界面在调用前向用户确认来源、版本、大小与安装位置。
+         *     - 来源按 CatalogItem.sources 的顺序依次尝试；请求给出 source 时先试它，再按原顺序试其余来源；
+         *     - 只认内置清单中的 SHA-256（运行库另核对包的 SHA-512）。某个来源的内容不符时丢弃该来源下载的内容，换下一个来源；
+         *     - item_id 不存在（或不是本平台的项）：404；source 不在 sources 中：400；
+         *     - state 为 installed 或 present：409 `conflict`，details.state 为当前状态；state 为 fetching：409 `conflict`，details.job_id 为进行中的任务。
+         */
+        post: operations["fetchCatalogItem"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2158,9 +2187,13 @@ export interface components {
          *     - conflict：预览、构建、补编译因目标的问题被拒绝时带 details.problems（TargetProblem 数组），构建时另带 details.target_id；
          *       删除被引用的 profile 时带 details.target_id 或 details.run_id；
          *     - path_not_allowed：导出路径不在导出根目录之内。
+         *     自动获取新增（只用作 fetch 任务的错误码）：
+         *     - network_error：所有来源都无法完成下载（连接失败、超时、HTTP 错误状态、长度与清单不符、被出站防护拦截）；
+         *     - checksum_mismatch：所有来源都失败，且至少一个来源下载到的内容与内置的哈希不符（内容已丢弃）。可能是来源被篡改或损坏，界面应明确提示；
+         *     - conflict：执行时安装位置已被占用（state 变为 present）；internal：本地写入失败（如磁盘已满）。
          * @enum {string}
          */
-        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "internal";
+        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "network_error" | "checksum_mismatch" | "internal";
         Health: {
             /** @constant */
             status: "ok";
@@ -2432,7 +2465,7 @@ export interface components {
             received: number;
         };
         /** @enum {string} */
-        JobKind: "import" | "trash_purge" | "annotate" | "review_promote" | "review_revoke" | "term_unify" | "compile" | "export";
+        JobKind: "import" | "trash_purge" | "annotate" | "review_promote" | "review_revoke" | "term_unify" | "compile" | "export" | "fetch";
         /**
          * @description done 表示处理结束，可能含失败项（progress.failed > 0，界面归入「失败」组）；
          *     failed 表示任务整体失败（例如路径不可读），见 error。
@@ -2443,6 +2476,10 @@ export interface components {
         ResourceClass: "cpu" | "gpu" | "net" | "llm";
         /** @enum {string} */
         JobItemStatus: "pending" | "done" | "failed" | "skipped";
+        /**
+         * @description 按任务项计数。fetch 任务例外，按字节计数：done 为已下载的字节数（含续传前已有的部分），total 为清单中的总字节数，
+         *     failed 与 skipped 恒为 0（任一文件在所有来源都失败时任务整体 failed）。
+         */
         JobProgress: {
             done: number;
             failed: number;
@@ -2494,7 +2531,7 @@ export interface components {
             /** @description 本次运行因自动填充而新建的资源库词条数（分类取自模型的参考词库，不在其中的为 unknown） */
             new_terms: number;
         };
-        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"] | components["schemas"]["ReviewBatchJobResult"] | components["schemas"]["TermUnifyResult"] | components["schemas"]["CompileResult"] | components["schemas"]["ExportResult"];
+        JobResult: components["schemas"]["ImportResult"] | components["schemas"]["TrashPurgeResult"] | components["schemas"]["AnnotateResult"] | components["schemas"]["ReviewBatchJobResult"] | components["schemas"]["TermUnifyResult"] | components["schemas"]["CompileResult"] | components["schemas"]["ExportResult"] | components["schemas"]["FetchResult"];
         Job: {
             job_id: components["schemas"]["Ulid"];
             kind: components["schemas"]["JobKind"];
@@ -2502,12 +2539,13 @@ export interface components {
              * @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
              *     annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
              *     review_promote / review_revoke：批次标题。term_unify：代表词条的名称。compile 与 export：`<数据集名> · <目标名>`。
+             *     fetch：清单项的 item_id（如 `onnxruntime-cpu`、`wd-vit-tagger-v3`）。
              */
             subject: string | null;
             status: components["schemas"]["JobStatus"];
             resource_class: components["schemas"]["ResourceClass"];
             progress: components["schemas"]["JobProgress"];
-            /** @description 仅 queued 时有值，1 表示下一个执行 */
+            /** @description 仅 queued 时有值。各 resource_class 有各自的并发槽位，按类分别排队：这是在同类排队任务中的位置，1 表示该类下一个执行 */
             queue_position: number | null;
             /** @description 仅 running 且可估计时有值 */
             eta_seconds: number | null;
@@ -2520,6 +2558,7 @@ export interface components {
              *     只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
              *     annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
              *     被取消的 compile 与 export 任务为 true（重试时继续处理剩余的项）。
+             *     fetch：status=failed 时为 true（重试时从已下载的部分续传）；被取消的为 false（取消时已删除下载的部分，从清单重新获取）。
              */
             retryable: boolean;
             /** @description 结束后的结构化结果；界面文案由前端生成 */
@@ -2534,7 +2573,7 @@ export interface components {
         };
         JobItem: {
             item_key: string;
-            /** @description 如文件的相对路径；annotate、compile 与 export 为资源标题（已清除的资源为空串） */
+            /** @description 如文件的相对路径；annotate、compile 与 export 为资源标题（已清除的资源为空串）；fetch 为要下载的文件名 */
             label: string;
             status: components["schemas"]["JobItemStatus"];
             error: components["schemas"]["JobError"] | null;
@@ -2983,6 +3022,17 @@ export interface components {
             version: string | null;
             /** @description 实际加载（或尝试加载）的动态库路径 */
             library_path: string | null;
+            /**
+             * @description library_path 来自查找顺序中的哪一项：configured（配置 ml.onnxruntime / --onnxruntime）、env（ORT_DYLIB_PATH）、
+             *     data_dir（`<data>/runtime/` 下的平台默认文件名，用户放置）、managed（自动获取安装的运行库，见 fetchCatalogItem）、
+             *     exe_dir（可执行文件所在目录）。没有找到时为 null
+             */
+            origin: ("configured" | "env" | "data_dir" | "managed" | "exe_dir") | null;
+            /**
+             * @description 动态库的 SHA-256 与内置清单一致。只有 origin=managed 的运行库会被核对（加载前核对；不一致的不加载，查找继续往下），
+             *     其余来源由用户提供，恒为 false
+             */
+            verified: boolean;
             /** @description 配置中启用、且本机可用的执行提供方，按优先顺序；cpu 恒在最后 */
             execution_providers: components["schemas"]["ExecutionProvider"][];
             /** @description 新建会话将使用的执行提供方 */
@@ -3034,6 +3084,55 @@ export interface components {
             runtime: components["schemas"]["InferenceRuntime"];
             /** @description 按 model_id 升序 */
             items: components["schemas"]["Model"][];
+            /**
+             * @description 本平台可以自动获取的项（内置清单，随 Descrit 版本固定，不跟随上游的最新版）：先是运行库（本平台没有对应的包时不列出），
+             *     再是模型，按清单顺序。状态在扫描时计算（与 items 一样是最近一次扫描的结果），fetching 例外，随任务实时变化
+             */
+            catalog: components["schemas"]["CatalogItem"][];
+        };
+        /** @description 清单项的 ID。运行库为 `onnxruntime-cpu`；模型与安装后的 model_id 相同（如 `wd-vit-tagger-v3`） */
+        CatalogItemId: string;
+        /**
+         * @description not_installed：可以获取；
+         *     installed：已经安装且与清单一致。运行库：托管目录中的动态库 SHA-256 与清单一致；模型：模型目录的 manifest.json 中
+         *       model 文件的 sha256 等于清单中的值（文件内容在首次加载会话时校验，见 Model.problem）；
+         *     present：安装位置已被占用，但不是按清单安装的（例如手动放置的同名模型目录，或同名的符号链接）。不覆盖，不能获取；
+         *     damaged：按清单安装过，但现在不完整或校验不符（运行库：托管目录存在，但其中的动态库 SHA-256 不符或缺失；托管目录不存在为 not_installed；模型：manifest 指向清单中的
+         *       sha256，而模型为 files_missing、file_rejected、manifest_invalid、tags_invalid 或 checksum_mismatch）。可以重新获取，替换原有内容；
+         *     fetching：有排队中或进行中的 fetch 任务（job_id）。
+         * @enum {string}
+         */
+        CatalogItemState: "not_installed" | "installed" | "present" | "damaged" | "fetching";
+        CatalogItem: {
+            item_id: components["schemas"]["CatalogItemId"];
+            /** @enum {string} */
+            kind: "runtime" | "model";
+            /** @description 如 `ONNX Runtime (CPU)`、`WD ViT Tagger v3` */
+            name: string;
+            /** @description 运行库为版本号（如 1.32.0）；模型为上游仓库固定的 revision（完整的提交哈希） */
+            version: string;
+            /** @description 需要下载的总字节数（运行库为整个 NuGet 包） */
+            size: number;
+            /** @description 如 MIT、apache-2.0 */
+            license: string | null;
+            /** @description 上游的页面（NuGet 包页面、Hugging Face 仓库页面），不随所选来源变化 */
+            homepage: string | null;
+            /**
+             * @description 下载来源的根地址（https），按尝试顺序排列，由服务器配置决定：运行库为 NuGet v3 flat container 的根地址，
+             *     模型为 Hugging Face 端点（官方或镜像）。只认内置的哈希，所以任何镜像都不会让未经核对的内容被安装
+             */
+            sources: string[];
+            /** @description 安装位置的绝对路径（运行库为动态库文件，模型为模型目录） */
+            destination: string;
+            /** @description 清单推荐的默认项（运行库，以及 wd-vit-tagger-v3） */
+            recommended: boolean;
+            state: components["schemas"]["CatalogItemState"];
+            /** @description state=fetching 时为进行中的任务 */
+            job_id: components["schemas"]["Ulid"] | null;
+        };
+        FetchRequest: {
+            /** @description 先尝试的来源，必须是 CatalogItem.sources 中的一项；省略时按 sources 的顺序 */
+            source?: string;
         };
         ModelTestRequest: {
             asset_id?: components["schemas"]["AssetId"];
@@ -4519,6 +4618,22 @@ export interface components {
             skipped: number;
             failed: number;
         };
+        /** @description 只在 fetch 任务 done 时给出；failed 与 cancelled 时 Job.result 为 null */
+        FetchResult: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "fetch";
+            item_id: components["schemas"]["CatalogItemId"];
+            version: string;
+            /** @description 最后一个文件实际使用的来源根地址 */
+            source: string;
+            /** @description 最后一次执行（重试或重启续跑后重新计数）实际经网络下载的字节数，不含续传前已有的部分 */
+            downloaded: number;
+            /** @description 安装位置的绝对路径（同 CatalogItem.destination） */
+            path: string;
+        };
         Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
@@ -4745,6 +4860,7 @@ export interface components {
         TermIdPath: components["schemas"]["TermId"];
         ProposalIdPath: components["schemas"]["Ulid"];
         ModelIdPath: components["schemas"]["ModelId"];
+        CatalogItemIdPath: components["schemas"]["CatalogItemId"];
         EntityIdPath: components["schemas"]["Ulid"];
         VocabularyIdPath: components["schemas"]["Ulid"];
         GroupIdPath: components["schemas"]["Ulid"];
@@ -5914,6 +6030,36 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    fetchCatalogItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: components["parameters"]["CatalogItemIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FetchRequest"];
+            };
+        };
+        responses: {
+            /** @description 已创建任务 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Job"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     testModel: {

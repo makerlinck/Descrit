@@ -27,6 +27,27 @@ describe("错误文案", () => {
     }
   });
 
+  it("自动获取的错误码：network_error 与 checksum_mismatch 文案明显不同；fetch 任务中 conflict 与 internal 另有文案", () => {
+    expect(errorCodeText("network_error")).toBe(t.errors.byCode.network_error);
+    expect(errorCodeText("checksum_mismatch")).toBe(t.errors.byCode.checksum_mismatch);
+    expect(t.errors.byCode.network_error).not.toBe(t.errors.byCode.checksum_mismatch);
+    // 校验不符：内容已丢弃，来源可能被篡改或损坏
+    expect(t.errors.byCode.checksum_mismatch).toMatch(/丢弃/);
+    expect(t.errors.byCode.checksum_mismatch).toMatch(/篡改或损坏/);
+    // 与客户端自己的网络错误（连不上服务器）不同
+    expect(t.errors.byCode.network_error).not.toBe(t.errors.byCode.network);
+    expect(errorLabel({ code: "checksum_mismatch", message: "x" }, "fetch")).toBe(
+      t.errors.byCode.checksum_mismatch,
+    );
+    expect(errorLabel({ code: "conflict", message: "x" }, "fetch")).toBe(
+      t.jobs.fetchError.conflict,
+    );
+    expect(errorLabel({ code: "internal", message: "x" }, "fetch")).toBe(
+      t.jobs.fetchError.internal,
+    );
+    expect(errorLabel({ code: "conflict", message: "x" }, "import")).toBe(t.errors.byCode.conflict);
+  });
+
   it("非接口错误按网络错误显示", () => {
     expect(errorText(new Error("boom"))).toBe(t.errors.byCode.network);
   });

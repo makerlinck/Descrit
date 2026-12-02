@@ -1,4 +1,6 @@
 // 任务中心（S7）：完整任务列表，按状态与类型筛选；展开后查看逐项状态，支持取消与重试。
+
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
@@ -9,6 +11,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
+import { useFetchRetryHidden } from "../../api/catalog";
 import { errorText } from "../../api/errorText";
 import {
   useClearFinishedJobs,
@@ -33,12 +36,14 @@ import { t } from "../../i18n/zh";
 import { formatCount, formatDateTime, formatPercent } from "../../lib/format";
 import { canCancel, canRemove, canRetry, jobProgress } from "../../lib/jobGroups";
 import { JobTitle } from "../../shell/TaskQueue";
+import { showFetchRetryError } from "../settings/catalogFeedback";
 import s from "./JobsPage.module.css";
 import {
   errorLabel,
   formatDuration,
   formatEta,
   jobDurationSeconds,
+  jobProgressText,
   jobResultText,
 } from "./jobText";
 
@@ -118,7 +123,7 @@ function JobItems({ job, initialStatus }: { job: Job; initialStatus: JobItemStat
         {err ? (
           <span className={s.errorText} title={err.message}>
             <CircleAlert aria-hidden="true" />
-            {errorLabel(err)}
+            {errorLabel(err, job.kind)}
           </span>
         ) : null}
         <span className={s.spacer} />
@@ -150,7 +155,7 @@ function JobItems({ job, initialStatus }: { job: Job; initialStatus: JobItemStat
                   {t.jobs.itemStatus[it.status]}
                 </span>
               </td>
-              <td title={it.error?.message}>{it.error ? errorLabel(it.error) : ""}</td>
+              <td title={it.error?.message}>{it.error ? errorLabel(it.error, job.kind) : ""}</td>
               <td>
                 {it.asset_id ? (
                   <Link className={s.assetLink} to={`/library?asset=${it.asset_id}`}>
@@ -190,13 +195,16 @@ function JobRow({
   onToggle: () => void;
   now: number;
 }) {
+  const qc = useQueryClient();
   const cancel = useJobAction("cancel");
   const retry = useJobAction("retry");
   const remove = useRemoveJob();
+  const retryHidden = useFetchRetryHidden(job);
   const progress = jobProgress(job);
-  const handled = job.progress.done + job.progress.failed + job.progress.skipped;
   const duration = jobDurationSeconds(job, now);
   const onError = (e: unknown) => showToast({ kind: "error", title: errorText(e) });
+  // fetch 任务的重试：409 按原因提示，并重新拉取清单
+  const onRetryError = job.kind === "fetch" ? (e: unknown) => showFetchRetryError(qc, e) : onError;
   return (
     <>
       <tr className={cx(s.row, expanded && s.rowExpanded)}>
@@ -229,7 +237,7 @@ function JobRow({
               label={t.jobs.columns.progress}
             />
             <span className={s.mono}>
-              {t.jobs.progress(handled, job.progress.total)}
+              {jobProgressText(job)}
               {progress !== null && job.status === "running" ? ` · ${formatPercent(progress)}` : ""}
               {job.eta_seconds !== null ? ` · ${t.taskQueue.eta(formatEta(job.eta_seconds))}` : ""}
             </span>
@@ -249,11 +257,11 @@ function JobRow({
               {t.jobs.cancel}
             </Button>
           ) : null}
-          {canRetry(job) ? (
+          {canRetry(job) && !retryHidden ? (
             <Button
               size="sm"
               icon={<RotateCcw />}
-              onClick={() => retry.mutate(job.job_id, { onError })}
+              onClick={() => retry.mutate(job.job_id, { onError: onRetryError })}
               disabled={retry.isPending}
             >
               {job.status === "failed" ? t.taskQueue.retryJob : t.taskQueue.retryFailed}

@@ -78,6 +78,7 @@ export function groupJobs(
     groups[key].push(job);
   }
   groups.running.sort((a, b) => ts(a.started_at) - ts(b.started_at));
+  // 排队位置按资源类分别计算：各类中下一个执行的排在前面，位置相同时按创建时间
   groups.queued.sort((a, b) => {
     const pa = a.queue_position ?? Number.MAX_SAFE_INTEGER;
     const pb = b.queue_position ?? Number.MAX_SAFE_INTEGER;
@@ -98,19 +99,30 @@ export interface QueueSummary {
   progress: number | null;
 }
 
+/**
+ * 汇总。总体进度：按项计数的任务合起来按项数计算；fetch 任务按字节计数，不能与项数相加，
+ * 每个 fetch 任务单独算一份，与按项计数的那一份取平均
+ */
 export function queueSummary(groups: JobGroups): QueueSummary {
   let handled = 0;
   let total = 0;
+  const parts: number[] = [];
   for (const job of groups.running) {
+    if (job.kind === "fetch") {
+      const p = jobProgress(job);
+      if (p !== null) parts.push(p);
+      continue;
+    }
     if (job.progress.total === null) continue;
     total += job.progress.total;
     handled += job.progress.done + job.progress.failed + job.progress.skipped;
   }
+  if (total > 0) parts.push(Math.min(1, handled / total));
   return {
     running: groups.running.length,
     queued: groups.queued.length,
     failed: groups.failed.length,
-    progress: total > 0 ? Math.min(1, handled / total) : null,
+    progress: parts.length > 0 ? parts.reduce((a, b) => a + b, 0) / parts.length : null,
   };
 }
 
