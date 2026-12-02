@@ -29,10 +29,14 @@ web/                  前端（React + TypeScript + Vite）
 contracts/            前后端契约与外部协议，规则见 contracts/README.md
 docs/                 设计文档
 design/               品牌与视觉稿
-contrib/              参考适配器等附带内容（如区域提供方的适配脚本）
+contrib/              参考适配器等附带内容（区域提供方的适配器在 contrib/region-adapters/）
 ```
 
 `contrib/` 中的内容不属于任何构建产物，**不随发行版分发**：它们是独立的进程或脚本，各自写明依赖与许可（例如适配的模型权重可能有自己的许可限制），由用户自行安装与运行。
+
+区域提供方的参考适配器（`descrit.region.v1`，见 `contracts/region-provider.yaml`）每个模型一个目录：`locateanything/`、`grounding-dino/`。
+与模型无关的协议层（HTTP 服务、鉴权、请求校验、图像解码、逐查询的结果）在 `common/region_server.py`，只用标准库，部署时复制整个 `region-adapters/` 目录。
+新增适配器时复用它、只实现模型后端，附带只用标准库的自测（桩后端的协议自测），并加入 CI 的 contrib 任务。
 
 ## 检查命令
 
@@ -54,9 +58,13 @@ npm run gen:api      # 由契约生成类型；生成结果与入库文件不一
 npm run check        # biome 检查 + tsc --noEmit
 npm test             # vitest
 npm run build
+
+# contrib 的区域适配器（在 contrib/region-adapters/ 的每个适配器目录下；只用标准库，不安装依赖、不下载权重、不运行模型）
+python3 -m py_compile adapter.py test_adapter.py
+python3 -m unittest -v test_adapter
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）在推送到 `main` 与每个 PR 上运行同样的检查：契约校验、后端在 Linux / Windows（MSVC）/ macOS 三个平台、前端在 Linux。
+GitHub Actions（`.github/workflows/ci.yml`）在推送到 `main` 与每个 PR 上运行同样的检查：契约校验、后端在 Linux / Windows（MSVC）/ macOS 三个平台、前端与 contrib 的区域适配器在 Linux。
 
 ## 规则
 

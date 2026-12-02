@@ -1,4 +1,4 @@
-# 与 CONTRIBUTING.md「检查命令」一致：契约校验、后端（Linux / Windows / macOS）、前端。
+# 与 CONTRIBUTING.md「检查命令」一致：契约校验、后端（Linux / Windows / macOS）、前端、contrib 的区域适配器。
 # 第三方 action 一律固定到提交 SHA；工作流只有读权限，不使用任何 secret。
 name: CI
 
@@ -65,17 +65,23 @@ jobs:
     timeout-minutes: 5
     defaults:
       run:
-        working-directory: contrib/region-adapters/locateanything
+        working-directory: contrib/region-adapters
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # 只用 runner 自带的 python3 与标准库：桩后端的协议自测，不安装依赖、不下载权重、不运行模型
+      # 只用 runner 自带的 python3 与标准库：桩后端的协议自测与换算测试，不安装依赖、不下载权重、不运行模型
       - name: Compile
         run: |
           python3 --version
-          python3 -m py_compile adapter.py test_adapter.py
-      - name: Protocol tests (stub backend)
+          python3 -m py_compile common/region_server.py \
+            locateanything/adapter.py locateanything/test_adapter.py \
+            grounding-dino/adapter.py grounding-dino/test_adapter.py
+      - name: Protocol tests (locateanything, stub backend)
+        working-directory: contrib/region-adapters/locateanything
+        run: python3 -m unittest -v test_adapter
+      - name: Protocol tests (grounding-dino, stub backend)
+        working-directory: contrib/region-adapters/grounding-dino
         run: python3 -m unittest -v test_adapter
 
   web:
