@@ -11,7 +11,7 @@ import { Dialog } from "../../components/Dialog";
 import { showToast } from "../../components/toast";
 import { Button, cx, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
-import s from "../library/AnnotateDialog.module.css";
+import s from "./CreateBatchDialog.module.css";
 
 const PREVIEW_DEBOUNCE_MS = 300;
 

@@ -10,6 +10,7 @@ import {
   EyeOff,
   Hand,
   MousePointer2,
+  Sparkles,
   SquareDashed,
   ZoomIn,
 } from "lucide-react";
@@ -73,6 +74,7 @@ import {
   rememberViewerMode,
   type ViewerMode,
 } from "../../lib/reviewPrefs";
+import { AnnotateDialog } from "../library/AnnotateDialog";
 import { AnnotatePanel } from "./annotate/AnnotatePanel";
 import { type AnnotateTool, BboxOverlay, type OverlayHandle } from "./annotate/BboxOverlay";
 import type { TermInputHandle } from "./annotate/TermInput";
@@ -217,6 +219,7 @@ export function Viewer({
   const committingRef = useRef(false);
   /** 离开时的未保存提示：run 继续离开，cancel 取消（被拦下的路由跳转需要复位） */
   const [leave, setLeave] = useState<{ run: () => void; cancel?: () => void } | null>(null);
+  const [annotating, setAnnotating] = useState(false);
   const cancelLeave = useCallback(() => {
     // 复位被拦下的跳转不放进状态更新函数：更新函数应当没有副作用（严格模式下会执行两次）
     leave?.cancel?.();
@@ -683,6 +686,11 @@ export function Viewer({
           <BatchChip batch={baseline.review_batch} />
         ) : null}
         {asset ? (
+          <Button variant="ghost" size="sm" icon={<Sparkles />} onClick={() => setAnnotating(true)}>
+            {t.selection.runAnnotate}
+          </Button>
+        ) : null}
+        {asset ? (
           <StateBadge
             state={state}
             revision={revision}
@@ -878,6 +886,13 @@ export function Viewer({
         onNeedMore={() => {
           if (hasNextPage) fetchNextPage();
         }}
+      />
+      <AnnotateDialog
+        open={annotating && asset !== undefined && asset !== null}
+        selection={{ kind: "ids", ids: [assetId] }}
+        count={1}
+        name={asset?.title ?? ""}
+        onClose={() => setAnnotating(false)}
       />
       <Dialog
         open={leave !== null}

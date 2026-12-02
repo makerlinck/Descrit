@@ -21,6 +21,7 @@ import type {
   BaselineCommit,
   BaselineCommitResult,
   BaselineContent,
+  BaselineItem,
   BaselineReviewBatch,
   BatchVerdict,
   BuildCreate,
@@ -56,6 +57,7 @@ import type {
   IssuePage,
   IssueStats,
   IssueStatus,
+  ItemsSignals,
   Job,
   JobError,
   JobItem,
@@ -72,6 +74,8 @@ import type {
   ModelProblem,
   ModelTestResult,
   NlGateSettings,
+  NlLink,
+  NlSignals,
   OutputChangeKind,
   OutputStatus,
   PatchRebase,
@@ -82,6 +86,7 @@ import type {
   ProfilePatch,
   ProfileVersionCreate,
   Proposal,
+  ProposalAcceptance,
   ProposalRejection,
   ProposalStatus,
   Rating,
@@ -92,6 +97,7 @@ import type {
   ReferenceVocabularyList,
   ReferenceVocabularyOrder,
   ReferenceVocabularyPatch,
+  RegionQueryKind,
   ResourceClass,
   ReviewBatch,
   ReviewBatchCreate,
@@ -116,6 +122,16 @@ import type {
   TermUnifyRequest,
   UploadSession,
 } from "../api/types";
+import {
+  type DescriptionParams,
+  descriptionOutput,
+  type FixedQuery,
+  nlKey,
+  type RefTerm,
+  type RegionParams,
+  referenceTerms,
+  regionOutput,
+} from "./acquisition";
 import {
   canonical,
   cascadeLinks,
@@ -144,7 +160,13 @@ import { type IssueRow, IssueStore } from "./issues";
 import { fakeSha256, hash32, isoSeconds, rng, sha256Hex, ulid } from "./prng";
 import type { RefEntry, RefTermRow } from "./reference";
 import { RemoteStore } from "./remote";
-import { checkTermName, syntheticReferenceNames, TermStore, VOCAB_SEEDS } from "./vocab";
+import {
+  checkTermName,
+  defaultLocalizable,
+  syntheticReferenceNames,
+  TermStore,
+  VOCAB_SEEDS,
+} from "./vocab";
 
 export { MockHttpError };
 
@@ -230,14 +252,24 @@ interface EntryRow {
   op: "add" | "remove" | "set";
   tag?: string;
   rating?: Rating;
-  confidence: number;
+  /** LLM 的分歧没有校准过的置信度：null */
+  confidence: number | null;
+  /** LLM 分歧的理由 */
+  reason?: string | null;
+  /** nl 提议的条目 */
+  nl?: string;
+  nlLinks?: NlLink[];
+  /** items 提议的条目 */
+  item?: BaselineItem;
+  query?: { kind: RegionQueryKind; text: string };
+  score?: number | null;
   resolution: "open" | "accepted" | "rejected" | "applied";
 }
 
 interface ProposalRow {
   id: string;
   assetId: string;
-  kind: "tags" | "rating";
+  kind: "tags" | "rating" | "nl" | "items";
   provider: string;
   providerVersion: string;
   paramsHash: string;
@@ -245,18 +277,28 @@ interface ProposalRow {
   baseRevision: number;
   entries: EntryRow[];
   scores: RatingScores | null;
+  /** nl 与 items 提议的信号 */
+  signals?: NlSignals | ItemsSignals;
   createdAt: number;
 }
 
-interface AnnotateRun {
-  modelId: string;
-  kinds: ("tags" | "rating")[];
-  general: number;
-  character: number;
-}
+type AnnotateRun =
+  | {
+      type: "tagger";
+      modelId: string;
+      kinds: ("tags" | "rating")[];
+      general: number;
+      character: number;
+    }
+  | { type: "region"; provider: string; params: RegionParams }
+  | { type: "description"; provider: string; params: DescriptionParams };
+
+type TaggerRunState = Extract<AnnotateRun, { type: "tagger" }>;
 
 interface AnnotateState {
   runs: AnnotateRun[];
+  /** 含远程 run（区域、画面描述） */
+  remote: boolean;
   autoFilled: number;
   proposed: number;
   unchanged: number;
@@ -299,6 +341,8 @@ function paramsHash(general: number, character: number): string {
 }
 
 function satisfied(e: EntryRow, c: BaselineContent): boolean {
+  if (e.item) return c.items.some((it) => it.id === e.item?.id);
+  if (e.nl !== undefined) return c.nl === e.nl;
   if (e.op === "add") return c.tags.includes(e.tag ?? "");
   if (e.op === "remove") return !c.tags.includes(e.tag ?? "");
   return c.rating === e.rating;
@@ -602,6 +646,10 @@ export class MockDb {
   readonly remote: RemoteStore;
   /** M4：远程提供方接口的模拟耗时 */
   readonly remoteDelayMs: number;
+  private annotateFailure: {
+    code: "llm_unavailable" | "region_unavailable" | "provider_output_invalid";
+    scope: "job" | "items";
+  } | null = null;
 
   constructor(opts: MockDbOptions) {
     const seed = opts.seed ?? 20261125;
@@ -1586,8 +1634,11 @@ export class MockDb {
   /** 是否可以重试（契约 Job.retryable）：整体失败，或已结束且有可重试的失败项 */
   private retryable(j: JobRow): boolean {
     if (j.job.status === "failed") return true;
-    // 被取消的 compile 与 export 任务可以重试：继续处理剩余的项（契约 Job.retryable）
-    if (j.job.status === "cancelled" && (j.job.kind === "compile" || j.job.kind === "export")) {
+    // 被取消的 compile、export 与 annotate 任务可以重试：继续处理剩余的项（契约 Job.retryable）
+    if (
+      j.job.status === "cancelled" &&
+      (j.job.kind === "compile" || j.job.kind === "export" || j.job.kind === "annotate")
+    ) {
       return true;
     }
     if (j.job.status !== "done" && j.job.status !== "cancelled") return false;
@@ -1800,7 +1851,22 @@ export class MockDb {
     ) {
       throw new MockHttpError(409, "conflict", "run or export record deleted");
     }
-    if (j.job.status === "failed") {
+    if (j.job.kind === "annotate") {
+      // 标注：已完成的项不重做；跳过的项与可重试的失败项重新处理，提供方的配置在开始时重新读取
+      for (const it of j.items) {
+        if (it.status === "skipped") {
+          it.status = "pending";
+          j.job.progress.skipped -= 1;
+        } else if (it.status === "failed" && isRetryableItem(it)) {
+          it.status = "pending";
+          it.error = null;
+          j.job.progress.failed -= 1;
+        }
+      }
+      j.job.error = null;
+      j.job.first_item_error = j.items.find((it) => it.status === "failed")?.error ?? null;
+      j.job.result = null;
+    } else if (j.job.status === "failed") {
       for (const it of j.items) it.status = "pending";
       j.job.progress = { done: 0, failed: 0, skipped: 0, total: j.items.length || null };
       // 整个任务重新执行；路径仍不可读时会再次失败
@@ -1907,9 +1973,10 @@ export class MockDb {
         return;
       }
       if (j.annotate) {
-        const problem = this.prepareAnnotate(j.annotate);
-        if (problem) {
-          j.job.error = { code: "model_unavailable", message: `model unavailable: ${problem}` };
+        const error = this.prepareAnnotate(j.annotate);
+        if (error) {
+          if (j.annotate.remote) await this.sleep(this.remoteDelayMs);
+          j.job.error = error;
           this.finishJob(j, "failed");
           return;
         }
@@ -1924,6 +1991,8 @@ export class MockDb {
         if (item.status !== "pending") continue;
         if (j.cancelRequested) break;
         if (!batched || handledHere % 50 === 0) await this.sleep(this.itemDelayMs);
+        // 远程标注：每项等待一次请求的时间
+        if (j.annotate?.remote) await this.sleep(this.remoteDelayMs);
         handledHere += 1;
         await this.processItem(j, item, changedIds);
         if (batched && Date.now() - lastFlush > 1000) {
@@ -2857,11 +2926,16 @@ export class MockDb {
     const history = this.historyOf(row);
     let content: BaselineContent;
     let rejects: ProposalRejection[] = [];
+    let accepts: ProposalAcceptance[] = [];
     if (body.action === "verify" || body.action === "save_draft") {
       content = normalizeContent(body.content, this.terms, size);
       rejects = body.reject ?? [];
       if (!Array.isArray(rejects) || rejects.length > 100) {
         throw new MockHttpError(400, "invalid_request", "reject", { path: "reject" });
+      }
+      accepts = body.accept ?? [];
+      if (!Array.isArray(accepts) || accepts.length > 100) {
+        throw new MockHttpError(400, "invalid_request", "accept", { path: "accept" });
       }
     } else if (body.action === "revert") {
       const to = body.to_revision;
@@ -2904,6 +2978,27 @@ export class MockDb {
         set.add(key);
       }
       rejectSets.set(p, set);
+    });
+    // accept：只用于 nl 提议的 set 条目，content.nl 不得为 null，不得与 reject 重叠
+    const acceptSets = new Map<ProposalRow, Set<string>>();
+    accepts.forEach((ac, i) => {
+      const p = proposals.find((x) => x.id === ac?.proposal_id);
+      if (p?.kind !== "nl") {
+        throw new MockHttpError(400, "invalid_request", "proposal", {
+          path: `accept[${i}].proposal_id`,
+        });
+      }
+      if (!Array.isArray(ac.keys) || ac.keys.length === 0 || content.nl === null) {
+        throw new MockHttpError(400, "invalid_request", "keys", { path: `accept[${i}].keys` });
+      }
+      const set = acceptSets.get(p) ?? new Set<string>();
+      for (const key of ac.keys) {
+        if (!p.entries.some((e) => e.key === key) || rejectSets.get(p)?.has(key)) {
+          throw new MockHttpError(400, "invalid_request", "key", { path: `accept[${i}].keys` });
+        }
+        set.add(key);
+      }
+      acceptSets.set(p, set);
     });
     let state: ReviewState;
     let prot = false;
@@ -2984,8 +3079,9 @@ export class MockDb {
         proposalsChanged = true;
         continue;
       }
+      const explicit = acceptSets.get(p);
       for (const e of p.entries) {
-        if (e.resolution === "open" && satisfied(e, content)) {
+        if (e.resolution === "open" && (satisfied(e, content) || explicit?.has(e.key))) {
           e.resolution = "accepted";
           accepted.add(p.id);
           proposalsChanged = true;
@@ -3107,10 +3203,39 @@ export class MockDb {
           key: "set",
           op: "set",
           rating: e.rating ?? "general",
-          confidence: e.confidence,
+          confidence: e.confidence ?? 0,
           resolution: e.resolution,
         })),
         scores: p.scores ?? { general: 1, sensitive: 0, questionable: 0, explicit: 0 },
+      };
+    }
+    if (p.kind === "nl") {
+      return {
+        ...common,
+        kind: "nl",
+        entries: p.entries.map((e) => ({
+          key: e.key,
+          op: "set",
+          nl: e.nl ?? "",
+          nl_links: structuredClone(e.nlLinks ?? []),
+          resolution: e.resolution,
+        })),
+        signals: structuredClone(p.signals as NlSignals),
+      };
+    }
+    if (p.kind === "items") {
+      return {
+        ...common,
+        kind: "items",
+        entries: p.entries.map((e) => ({
+          key: e.key,
+          op: "add",
+          item: structuredClone(e.item as BaselineItem),
+          query: { ...(e.query ?? { kind: "custom", text: "" }) },
+          score: e.score ?? null,
+          resolution: e.resolution,
+        })),
+        signals: structuredClone(p.signals as ItemsSignals),
       };
     }
     return {
@@ -3123,7 +3248,7 @@ export class MockDb {
         category: this.terms.proposalCategory(e.tag ?? "", this.proposalVocab(p)),
         in_library: this.terms.resolveRow(e.tag ?? "") !== undefined,
         confidence: e.confidence,
-        reason: null,
+        reason: e.reason ?? null,
         resolution: e.resolution,
       })),
     };
@@ -4592,44 +4717,22 @@ export class MockDb {
       throw new MockHttpError(400, "invalid_request", "runs");
     }
     const providers = new Set<string>();
-    const runs: AnnotateRun[] = body.runs.map((run, i) => {
-      if (run.type !== "tagger" || run.provider !== WD14)
-        throw new MockHttpError(400, "invalid_request", "provider", {
-          path: `runs[${i}].provider`,
-        });
-      if (providers.has(run.provider))
-        throw new MockHttpError(400, "invalid_request", "duplicate provider");
-      providers.add(run.provider);
-      const model = this.requireModel(run.model_id);
-      const inRange = (v: unknown) => v === undefined || (typeof v === "number" && v > 0 && v < 1);
-      if (!inRange(run.general_threshold) || !inRange(run.character_threshold)) {
-        throw new MockHttpError(400, "invalid_request", "threshold", { path: `runs[${i}]` });
-      }
-      const kinds = run.kinds ?? ["tags", "rating"];
-      if (
-        !Array.isArray(kinds) ||
-        kinds.length === 0 ||
-        kinds.some((k) => k !== "tags" && k !== "rating") ||
-        new Set(kinds).size !== kinds.length
-      ) {
-        throw new MockHttpError(400, "invalid_request", "kinds", { path: `runs[${i}].kinds` });
-      }
-      if (model.status !== "available" || this.runtime.status !== "available") {
-        throw new MockHttpError(409, "model_unavailable", "model unavailable", {
-          problem: model.problem ?? this.runtime.problem ?? "load_failed",
-        });
-      }
-      return {
-        modelId: model.model_id,
-        kinds,
-        general: run.general_threshold ?? model.thresholds.general,
-        character: run.character_threshold ?? model.thresholds.character,
-      };
-    });
+    const seen = { region: 0, description: 0 };
+    const runs: AnnotateRun[] = body.runs.map((run, i) =>
+      this.annotateRun(run, i, providers, seen),
+    );
+    // 远程提供方的检查在格式校验之后（不连接提供方）
+    for (const run of runs) this.checkRemoteRun(run);
     const rows = this.expand(sel).filter((r) => r.status === "active");
-    const job = this.baseJob("annotate", runs.map((r) => r.modelId).join(", "), Date.now());
-    job.resource_class =
-      this.runtime.active === "cpu" || this.runtime.active === null ? "cpu" : "gpu";
+    const subject = runs.map((r) => (r.type === "tagger" ? r.modelId : r.provider)).join(", ");
+    const job = this.baseJob("annotate", subject, Date.now());
+    job.resource_class = runs.some((r) => r.type === "description")
+      ? "llm"
+      : runs.some((r) => r.type === "region")
+        ? "net"
+        : this.runtime.active === "cpu" || this.runtime.active === null
+          ? "cpu"
+          : "gpu";
     const items: JobItem[] = rows.map((r) => ({
       item_key: r.id,
       label: r.title,
@@ -4642,6 +4745,7 @@ export class MockDb {
     const jr = this.putJob(job, items, work, null);
     jr.annotate = {
       runs,
+      remote: runs.some((r) => r.type !== "tagger"),
       autoFilled: 0,
       proposed: 0,
       unchanged: 0,
@@ -4659,19 +4763,226 @@ export class MockDb {
     return this.snap(jr);
   }
 
-  /** 开始处理资源之前：加载模型会话、首次使用的模型自动导入标签表；模型不可用时返回问题 */
-  private prepareAnnotate(a: AnnotateState): string | null {
+  /** 校验一个 run 的格式（400）与模型（404、409 model_unavailable） */
+  private annotateRun(
+    raw: unknown,
+    i: number,
+    providers: Set<string>,
+    seen: { region: number; description: number },
+  ): AnnotateRun {
+    const path = `runs[${i}]`;
+    const bad = (sub: string, message = `invalid ${sub}`) =>
+      new MockHttpError(400, "invalid_request", message, { path: `${path}${sub}` });
+    if (!raw || typeof raw !== "object") throw bad("");
+    const run = raw as Record<string, unknown>;
+    const provider = run.provider;
+    if (typeof provider !== "string") throw bad(".provider");
+    if (providers.has(provider)) throw bad(".provider", "duplicate provider");
+    providers.add(provider);
+    const known = (keys: string[]) => {
+      for (const k of Object.keys(run))
+        if (!keys.includes(k)) throw bad(`.${k}`, `unknown field ${k}`);
+    };
+    if (run.type === "tagger") {
+      if (provider !== WD14) throw bad(".provider");
+      const model = this.requireModel(run.model_id as string);
+      const inRange = (v: unknown) => v === undefined || (typeof v === "number" && v > 0 && v < 1);
+      if (!inRange(run.general_threshold) || !inRange(run.character_threshold)) {
+        throw bad("", "threshold");
+      }
+      const kinds = (run.kinds as ("tags" | "rating")[] | undefined) ?? ["tags", "rating"];
+      if (
+        !Array.isArray(kinds) ||
+        kinds.length === 0 ||
+        kinds.some((k) => k !== "tags" && k !== "rating") ||
+        new Set(kinds).size !== kinds.length
+      ) {
+        throw bad(".kinds");
+      }
+      if (model.status !== "available" || this.runtime.status !== "available") {
+        throw new MockHttpError(409, "model_unavailable", "model unavailable", {
+          problem: model.problem ?? this.runtime.problem ?? "load_failed",
+        });
+      }
+      return {
+        type: "tagger",
+        modelId: model.model_id,
+        kinds,
+        general: (run.general_threshold as number | undefined) ?? model.thresholds.general,
+        character: (run.character_threshold as number | undefined) ?? model.thresholds.character,
+      };
+    }
+    if (run.type === "region") {
+      known(["type", "provider", "queries", "max_boxes_per_query"]);
+      seen.region += 1;
+      if (seen.region > 1) throw bad(".type", "at most one region run");
+      if (!/^region:[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) throw bad(".provider");
+      const q = (run.queries ?? {}) as Record<string, unknown>;
+      if (typeof q !== "object" || q === null) throw bad(".queries");
+      for (const k of Object.keys(q)) {
+        if (!["localizable_terms", "custom", "fixed"].includes(k)) throw bad(`.queries.${k}`);
+      }
+      const localizable = q.localizable_terms ?? true;
+      if (typeof localizable !== "boolean") throw bad(".queries.localizable_terms");
+      const custom = q.custom ?? [];
+      if (!Array.isArray(custom) || custom.length > 16) throw bad(".queries.custom");
+      const trimmed = custom.map((c, k) => {
+        const v = typeof c === "string" ? c.trim() : "";
+        const control = [...v].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f);
+        if (v.length < 1 || v.length > 64 || control) throw bad(`.queries.custom[${k}]`);
+        return v;
+      });
+      if (new Set(trimmed).size !== trimmed.length) throw bad(".queries.custom");
+      const fixed = q.fixed ?? [];
+      if (
+        !Array.isArray(fixed) ||
+        fixed.some((f) => f !== "watermark" && f !== "text" && f !== "border") ||
+        new Set(fixed).size !== fixed.length
+      ) {
+        throw bad(".queries.fixed");
+      }
+      if (!localizable && trimmed.length === 0 && fixed.length === 0) {
+        throw bad(".queries", "no queries");
+      }
+      const maxBoxes = run.max_boxes_per_query ?? 4;
+      if (
+        typeof maxBoxes !== "number" ||
+        !Number.isInteger(maxBoxes) ||
+        maxBoxes < 1 ||
+        maxBoxes > 16
+      ) {
+        throw bad(".max_boxes_per_query");
+      }
+      return {
+        type: "region",
+        provider,
+        params: { localizable, custom: trimmed, fixed: fixed as FixedQuery[], maxBoxes },
+      };
+    }
+    if (run.type === "description") {
+      known(["type", "provider", "references", "max_reference_terms"]);
+      seen.description += 1;
+      if (seen.description > 1) throw bad(".type", "at most one description run");
+      if (!/^llm:[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) {
+        throw bad(".provider");
+      }
+      const refs = (run.references ?? {}) as Record<string, unknown>;
+      if (typeof refs !== "object" || refs === null) throw bad(".references");
+      const flag = (k: string) => {
+        const v = refs[k] ?? true;
+        if (typeof v !== "boolean") throw bad(`.references.${k}`);
+        return v;
+      };
+      for (const k of Object.keys(refs)) {
+        if (!["character", "localizable", "other_general", "regions"].includes(k)) {
+          throw bad(`.references.${k}`);
+        }
+      }
+      const maxTerms = run.max_reference_terms ?? 48;
+      if (
+        typeof maxTerms !== "number" ||
+        !Number.isInteger(maxTerms) ||
+        maxTerms < 0 ||
+        maxTerms > 128
+      ) {
+        throw bad(".max_reference_terms");
+      }
+      return {
+        type: "description",
+        provider,
+        params: {
+          character: flag("character"),
+          localizable: flag("localizable"),
+          otherGeneral: flag("other_general"),
+          regions: flag("regions"),
+          maxTerms,
+        },
+      };
+    }
+    throw bad(".type");
+  }
+
+  /** 远程提供方（或模型）不存在、引用的凭据不存在：409 */
+  private checkRemoteRun(run: AnnotateRun) {
+    const problem = this.remoteProblem(run);
+    if (!problem) return;
+    throw new MockHttpError(409, problem.code, `${run.type} provider unavailable`, {
+      provider: problem.provider,
+      problem: problem.problem,
+    });
+  }
+
+  private remoteProblem(
+    run: AnnotateRun,
+  ): { code: "llm_unavailable" | "region_unavailable"; provider: string; problem: string } | null {
+    if (run.type === "region") {
+      const p = this.remote.regionProvider(run.provider);
+      const problem = !p
+        ? "not_found"
+        : !this.remote.hasCredential(p.credential)
+          ? "credential_missing"
+          : null;
+      return problem ? { code: "region_unavailable", provider: run.provider, problem } : null;
+    }
+    if (run.type === "description") {
+      const found = this.remote.llmModel(run.provider);
+      const problem = !found
+        ? "not_found"
+        : !this.remote.hasCredential(found.provider.credential)
+          ? "credential_missing"
+          : null;
+      return problem ? { code: "llm_unavailable", provider: run.provider, problem } : null;
+    }
+    return null;
+  }
+
+  /**
+   * 开始处理资源之前：加载模型会话；读取远程提供方的配置（区域提供方另读 /info）。
+   * 模型不可用、提供方不存在或缺少凭据、/info 不是 descrit.region.v1：任务整体失败
+   */
+  private prepareAnnotate(a: AnnotateState): { code: ErrorCode; message: string } | null {
     let settingsChanged = false;
     for (const run of a.runs) {
+      if (run.type !== "tagger") {
+        const problem = this.remoteProblem(run);
+        if (problem) {
+          return { code: problem.code, message: `${problem.provider}: ${problem.problem}` };
+        }
+        if (run.type === "region") {
+          const p = this.remote.regionProvider(run.provider);
+          if (!p || !this.remote.regionInfo(p.baseUrl)) {
+            return { code: "region_unavailable", message: `${run.provider}: /info failed` };
+          }
+        }
+        continue;
+      }
       const m = this.models.find((x) => x.model_id === run.modelId);
-      if (m?.status !== "available") return m?.problem ?? "files_missing";
+      if (m?.status !== "available") {
+        return {
+          code: "model_unavailable",
+          message: `model unavailable: ${m?.problem ?? "files_missing"}`,
+        };
+      }
       if (!m.loaded) {
         this.loadModel(m);
         settingsChanged = true;
       }
     }
     if (settingsChanged) this.emit({ type: "settings.changed" });
+    if (a.remote && this.annotateFailure?.scope === "job") {
+      return { code: this.annotateFailure.code, message: "circuit breaker: provider unavailable" };
+    }
     return null;
+  }
+
+  /** 测试与演示用：远程标注失败（scope job：任务整体失败；items：每一项失败） */
+  setAnnotateFailure(
+    failure: {
+      code: "llm_unavailable" | "region_unavailable" | "provider_output_invalid";
+      scope: "job" | "items";
+    } | null,
+  ) {
+    this.annotateFailure = failure;
   }
 
   private loadModel(m: Model) {
@@ -4687,6 +4998,12 @@ export class MockDb {
       this.failItem(j, item, "not_found", "asset is gone or in trash");
       return;
     }
+    if (a.remote && this.annotateFailure?.scope === "items") {
+      const code = this.annotateFailure.code;
+      const step = code === "region_unavailable" ? "region" : "description";
+      this.failItem(j, item, code, `${step}: ${code}`);
+      return;
+    }
     const b = row.baseline;
     const now = Date.now();
     const out = taggerOutput(row.seed);
@@ -4694,7 +5011,19 @@ export class MockDb {
     const next: BaselineContent = structuredClone(b.content);
     const applied: ProposalRow[] = [];
     let touched = false;
-    for (const run of a.runs) {
+    /** 本次 tagger 的结果（含进入待审的），作为区域与描述的参考 */
+    const tagged = new Map<string, { category: TermCategory; confidence: number }>();
+    const taggers = a.runs.filter((r): r is TaggerRunState => r.type === "tagger");
+    for (const run of taggers) {
+      if (!run.kinds.includes("tags")) continue;
+      const vocab = this.modelVocab(run.modelId);
+      for (const t of out.tags) {
+        if (t.score < (t.category === "character" ? run.character : run.general)) continue;
+        const name = this.terms.resolveForProvider(t.name, vocab)?.name ?? t.name;
+        if (!tagged.has(name)) tagged.set(name, { category: t.category, confidence: t.score });
+      }
+    }
+    for (const run of taggers) {
       const pv = this.providerVersion(run.modelId);
       const ph = paramsHash(run.general, run.character);
       for (const kind of run.kinds) {
@@ -4790,11 +5119,14 @@ export class MockDb {
         }
       }
     }
+    const remote = this.remoteAnnotate(row, a, next, canFill, tagged, now);
+    applied.push(...remote.applied);
+    if (remote.touched) touched = true;
     if (applied.length > 0) {
       next.nl_links = cascadeLinks(next).nl_links;
       this.historyOf(row);
       // 只有自动填充写进基准的名称才新建词条（分类取自模型的参考词库）
-      const vocab = this.modelVocab(a.runs[0]?.modelId ?? "");
+      const vocab = this.modelVocab(taggers[0]?.modelId ?? "");
       for (const t of next.tags) {
         if (!this.terms.resolveRow(t)) {
           this.terms.createForProvider(t, vocab);
@@ -4808,7 +5140,7 @@ export class MockDb {
       b.history?.push({
         revision,
         action: "auto_fill",
-        actor: WD14,
+        actor: applied[0]?.provider ?? WD14,
         state: "draft",
         protected: false,
         proposalIds: applied.map((p) => p.id),
@@ -4834,6 +5166,233 @@ export class MockDb {
     }
     item.status = "done";
     j.job.progress.done += 1;
+  }
+
+  /** 参考词条：写入后的基准 tags 在前，加上本次 tagger 的结果 */
+  private refTerms(
+    tags: readonly string[],
+    tagged: ReadonlyMap<string, { category: TermCategory; confidence: number }>,
+  ): RefTerm[] {
+    const names = [...tags, ...[...tagged.keys()].filter((n) => !tags.includes(n))];
+    return names.map((name) => {
+      const row = this.terms.resolveRow(name);
+      const category = row?.category ?? tagged.get(name)?.category ?? "unknown";
+      return {
+        name,
+        category,
+        localizable: row
+          ? (row.localizableManual ?? defaultLocalizable(row))
+          : defaultLocalizable({ name, category, traits: [] }),
+        confidence: tagged.get(name)?.confidence ?? null,
+      };
+    });
+  }
+
+  /** 同一提供方、同一类型仍在待审的提议改为 superseded */
+  private supersede(row: AssetRow, provider: string, kind: ProposalRow["kind"]): boolean {
+    let changed = false;
+    for (const p of row.proposals ?? []) {
+      if (p.provider === provider && p.kind === kind && p.status === "pending") {
+        p.status = "superseded";
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** 同一提供方被拒绝过的条目键 */
+  private rejectedKeys(row: AssetRow, provider: string, kind: ProposalRow["kind"]): Set<string> {
+    const out = new Set<string>();
+    for (const p of row.proposals ?? []) {
+      if (p.provider !== provider || p.kind !== kind) continue;
+      for (const e of p.entries) if (e.resolution === "rejected") out.add(e.key);
+    }
+    return out;
+  }
+
+  /** 与仍在待审的上一条相同（open 条目的键相同）：不新建 */
+  private samePending(
+    row: AssetRow,
+    provider: string,
+    kind: ProposalRow["kind"],
+    keys: readonly string[],
+  ): boolean {
+    const last = (row.proposals ?? []).find(
+      (p) => p.provider === provider && p.kind === kind && p.status === "pending",
+    );
+    if (!last) return false;
+    const open = last.entries.filter((e) => e.resolution === "open").map((e) => e.key);
+    return open.length === keys.length && keys.every((k) => open.includes(k));
+  }
+
+  /**
+   * 区域与画面描述（在 tagger 之后依次执行）：主来源且可以填入时写进 next（items 整体替换；
+   * nl 另需通过门槛且为空），其余为待审的提议；描述认为与画面矛盾、且在写入后 tags 中的词条为 tags 提议的 remove 条目
+   */
+  private remoteAnnotate(
+    row: AssetRow,
+    a: AnnotateState,
+    next: BaselineContent,
+    canFill: boolean,
+    tagged: ReadonlyMap<string, { category: TermCategory; confidence: number }>,
+    now: number,
+  ): { applied: ProposalRow[]; touched: boolean } {
+    const applied: ProposalRow[] = [];
+    let touched = false;
+    const b = row.baseline;
+    const make = (
+      status: "pending" | "applied",
+      kind: ProposalRow["kind"],
+      provider: string,
+      providerVersion: string,
+      paramsHash: string,
+      entries: EntryRow[],
+      signals?: NlSignals | ItemsSignals,
+    ): ProposalRow => ({
+      id: this.newUlid(now),
+      assetId: row.id,
+      kind,
+      provider,
+      providerVersion,
+      paramsHash,
+      status,
+      baseRevision: b.revision,
+      entries,
+      scores: null,
+      signals,
+      createdAt: now,
+    });
+    const pending = (p: ProposalRow) => {
+      this.addProposal(row, p);
+      touched = true;
+    };
+    /** 本次区域的结果（含进入待审的），作为描述的区域参考 */
+    let found: BaselineItem[] = [];
+    for (const run of a.runs) {
+      if (run.type !== "region") continue;
+      const rp = this.remote.regionProvider(run.provider);
+      const info = rp ? this.remote.regionInfo(rp.baseUrl) : null;
+      if (!rp || !info) continue;
+      const pv = `${info.model}@${info.revision ?? "-"}`;
+      const ph = JSON.stringify(run.params);
+      const out = regionOutput({
+        seed: row.seed,
+        provider: run.provider,
+        model: info.model,
+        size: { width: row.width, height: row.height },
+        terms: this.refTerms(next.tags, tagged),
+        params: run.params,
+        maxQueries: info.max_queries,
+      });
+      const rejected = this.rejectedKeys(row, run.provider, "items");
+      const entries = out.entries.filter((e) => !rejected.has(e.key));
+      found = entries.map((e) => e.item);
+      const rows = (resolution: EntryRow["resolution"]): EntryRow[] =>
+        entries.map((e) => ({
+          key: e.key,
+          op: "add",
+          confidence: null,
+          item: structuredClone(e.item),
+          query: { ...e.query },
+          score: e.score,
+          resolution,
+        }));
+      if (canFill && this.autofill.items === run.provider) {
+        if (this.supersede(row, run.provider, "items")) touched = true;
+        const tags = new Set(next.tags);
+        next.items = entries.map((e) => ({
+          ...structuredClone(e.item),
+          terms: e.item.terms.filter((t) => tags.has(t)),
+        }));
+        applied.push(make("applied", "items", run.provider, pv, ph, rows("applied"), out.signals));
+        a.autoFilled += 1;
+        continue;
+      }
+      const keys = entries.map((e) => e.key);
+      if (entries.length === 0 && out.signals.not_located.length === 0) {
+        if (this.supersede(row, run.provider, "items")) touched = true;
+        a.unchanged += 1;
+      } else if (this.samePending(row, run.provider, "items", keys)) {
+        a.unchanged += 1;
+      } else {
+        this.supersede(row, run.provider, "items");
+        pending(make("pending", "items", run.provider, pv, ph, rows("open"), out.signals));
+        a.proposed += 1;
+      }
+    }
+    for (const run of a.runs) {
+      if (run.type !== "description") continue;
+      const m = this.remote.llmModel(run.provider);
+      if (!m) continue;
+      const pv = `${m.model.model}@${m.model.revision ?? "-"}`;
+      const ph = JSON.stringify(run.params);
+      const refs = referenceTerms(this.refTerms(next.tags, tagged), run.params);
+      const regions = run.params.regions
+        ? [...next.items, ...found.filter((it) => !next.items.some((x) => x.id === it.id))].slice(
+            0,
+            24,
+          )
+        : [];
+      const d = descriptionOutput({
+        seed: row.seed,
+        provider: run.provider,
+        refs,
+        regions,
+        gate: this.nlGate,
+      });
+      const key = nlKey(d.nl);
+      const signals: NlSignals = {
+        ...d.signals,
+        base_nl_empty: next.nl === null,
+        disagreements_outside_base: d.disagreements.filter((x) => !next.tags.includes(x.term)),
+      };
+      const entry = (resolution: EntryRow["resolution"]): EntryRow => ({
+        key,
+        op: "set",
+        confidence: null,
+        nl: d.nl,
+        nlLinks: structuredClone(d.links),
+        resolution,
+      });
+      if (this.rejectedKeys(row, run.provider, "nl").has(key)) {
+        a.unchanged += 1;
+      } else if (
+        canFill &&
+        this.autofill.nl === run.provider &&
+        d.signals.gate.passed &&
+        next.nl === null
+      ) {
+        if (this.supersede(row, run.provider, "nl")) touched = true;
+        next.nl = d.nl;
+        next.nl_links = structuredClone(d.links);
+        applied.push(make("applied", "nl", run.provider, pv, ph, [entry("applied")], signals));
+        a.autoFilled += 1;
+      } else if (this.samePending(row, run.provider, "nl", [key])) {
+        a.unchanged += 1;
+      } else {
+        this.supersede(row, run.provider, "nl");
+        pending(make("pending", "nl", run.provider, pv, ph, [entry("open")], signals));
+        a.proposed += 1;
+      }
+      // 分歧：同一提供方名下的 tags 提议，只有带理由的 remove 条目
+      const rejected = this.rejectedKeys(row, run.provider, "tags");
+      const removes: EntryRow[] = d.disagreements
+        .filter((x) => next.tags.includes(x.term) && !rejected.has(`remove:${x.term}`))
+        .map((x) => ({
+          key: `remove:${x.term}`,
+          op: "remove",
+          tag: x.term,
+          confidence: null,
+          reason: x.reason,
+          resolution: "open",
+        }));
+      const keys = removes.map((e) => e.key);
+      if (removes.length > 0 && !this.samePending(row, run.provider, "tags", keys)) {
+        this.supersede(row, run.provider, "tags");
+        pending(make("pending", "tags", run.provider, pv, ph, removes));
+      }
+    }
+    return { applied, touched };
   }
 
   private appliedProposal(
@@ -5301,6 +5860,8 @@ const NON_RETRYABLE: ReadonlySet<ErrorCode> = new Set([
   "unsupported_media",
   "media_too_large",
   "not_found",
+  "provider_refused",
+  "invalid_request",
 ]);
 
 function isRetryableItem(it: JobItem): boolean {

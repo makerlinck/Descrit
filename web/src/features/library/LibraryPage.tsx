@@ -105,7 +105,9 @@ export function LibraryPage() {
   const [selection, setSelection] = useState<SelectionModel>(emptySelection);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
-  const [annotateSel, setAnnotateSel] = useState<Selection | null>(null);
+  const [annotateSel, setAnnotateSel] = useState<{ selection: Selection; count: number } | null>(
+    null,
+  );
   const tagInput = useRef<TagFilterHandle>(null);
   const cols = useRef(1);
   const grid = useRef<GridHandle>(null);
@@ -256,7 +258,7 @@ export function LibraryPage() {
 
   const doAnnotate = () => {
     const sel = toSelection(selection, assetFilter);
-    if (sel) setAnnotateSel(sel);
+    if (sel) setAnnotateSel({ selection: sel, count });
   };
   const doRemove = () => {
     if (scope.kind !== "collection") return;
@@ -529,8 +531,8 @@ export function LibraryPage() {
       ) : null}
       <AnnotateDialog
         open={annotateSel !== null}
-        selection={annotateSel}
-        count={count}
+        selection={annotateSel?.selection ?? null}
+        count={annotateSel?.count ?? 0}
         onClose={() => setAnnotateSel(null)}
       />
       {batchSel ? (

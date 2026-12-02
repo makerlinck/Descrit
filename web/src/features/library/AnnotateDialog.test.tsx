@@ -1,12 +1,21 @@
-// 「运行标注」对话框：请求体（当前 Selection、模型、类型、阈值），记住上次的模型；任务结束后
-// 任务队列显示「标注 · <subject>」与结果摘要。
+// 「运行标注」弹窗：四种模式、步骤之间的依赖、结果的去向、未配置与凭据缺失、提交时的 409、预计调用量、
+// 提供方下拉（按提供方分组）、本机记住的模式与参数；任务按项推进，结束后进入任务队列。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { annotationKeys } from "../../api/annotation";
 import type { AnnotateRequest, Job } from "../../api/types";
 import { t } from "../../i18n/zh";
+import { server } from "../../mocks/node";
+import { ui } from "../../shell/uiStore";
 import { recordRequests, renderApp } from "../../test/renderApp";
+import { ANNOTATE_PREFS_KEY, defaultAnnotatePrefs } from "./annotatePrefs";
+
+const HUB = "llm:hub-remote/aster-chat-70b";
+const VLM = "llm:vlm-local/vision-7b";
+const LAB = "llm:lab-remote/lab-vision";
+const REGION = "region:locate-local";
 
 async function selectTwo() {
   const grid = await screen.findByRole("listbox", { name: t.library.gridLabel });
@@ -23,14 +32,57 @@ async function selectTwo() {
   };
 }
 
-describe("运行标注", () => {
-  it("提交当前选择、所选模型、类型与阈值；记住模型；任务结果进入任务队列", async () => {
-    const { db } = renderApp("/library", { seedJobs: false });
-    const { user, ids } = await selectTwo();
-    const bar = screen.getByRole("toolbar", { name: t.selection.batchLabel });
-    await user.click(within(bar).getByRole("button", { name: t.selection.runAnnotate }));
-    const dialog = await screen.findByRole("dialog", { name: t.annotateDialog.title });
-    const model = await within(dialog).findByRole("combobox", { name: t.annotateDialog.model });
+/** 选两张图并打开弹窗；等到表单出现（数据加载完） */
+async function openDialog(opts: Parameters<typeof renderApp>[1] = {}) {
+  const r = renderApp("/library", { seedJobs: false, ...opts });
+  const { user, ids } = await selectTwo();
+  const bar = screen.getByRole("toolbar", { name: t.selection.batchLabel });
+  const trigger = within(bar).getByRole("button", { name: t.selection.runAnnotate });
+  await user.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: t.annotateDialog.title(2) });
+  await within(dialog).findByRole("tablist", { name: t.annotateDialog.modesLabel });
+  return { ...r, user, ids, dialog, trigger, bar };
+}
+
+function tab(dialog: HTMLElement, mode: keyof typeof t.annotateDialog.modes) {
+  return within(dialog).getByRole("tab", { name: new RegExp(`^${t.annotateDialog.modes[mode]}`) });
+}
+
+function runButton(dialog: HTMLElement) {
+  return within(dialog).getByRole("button", { name: new RegExp(`^${t.annotateDialog.submit}`) });
+}
+
+function estimate(dialog: HTMLElement) {
+  return within(dialog).getByText(t.annotateDialog.estimate).nextElementSibling as HTMLElement;
+}
+
+function step(dialog: HTMLElement, index: number, key: keyof typeof t.annotateDialog.steps) {
+  return within(dialog).getByRole("group", {
+    name: t.annotateDialog.stepLegend(index, t.annotateDialog.steps[key]),
+  });
+}
+
+function storePrefs(patch: (p: ReturnType<typeof defaultAnnotatePrefs>) => void) {
+  const p = defaultAnnotatePrefs();
+  patch(p);
+  localStorage.setItem(ANNOTATE_PREFS_KEY, JSON.stringify(p));
+}
+
+/** 设置弹窗打开在这个分区（弹窗的名称为分区的标题，左侧的分区标为当前） */
+async function expectSettings(section: "llm" | "regions" | "models" | "autofill") {
+  const settings = await screen.findByRole("dialog", { name: t.settings.sections[section] });
+  expect(settings.querySelector('[aria-current="true"]')).toHaveTextContent(
+    t.settings.sections[section],
+  );
+}
+
+describe("运行标注 · 画面词条", () => {
+  it("提交当前选择、所选模型、类型与阈值；记住模式与参数；任务结果进入任务队列", async () => {
+    const { db, dialog, user, ids, bar } = await openDialog();
+    // 默认的模式为画面词条，打开时焦点在选中的模式上
+    expect(tab(dialog, "tags")).toHaveAttribute("aria-selected", "true");
+    expect(tab(dialog, "tags")).toHaveFocus();
+    const model = within(dialog).getByRole("combobox", { name: t.annotateDialog.model });
     // 只列出可用的模型
     expect(
       within(model)
@@ -45,11 +97,30 @@ describe("运行标注", () => {
     await user.clear(general);
     await user.type(general, "0.5");
     await user.click(within(dialog).getByRole("checkbox", { name: t.annotateDialog.kind.rating }));
+    // 去向：主来源为 WD14 时，词条直接填入空白或未保护的草稿，其余待审
+    const dest = within(dialog).getByText(t.annotateDialog.destination)
+      .parentElement as HTMLElement;
+    expect(dest).toHaveTextContent(
+      [
+        t.annotateDialog.destKind.tags,
+        t.annotateDialog.fill,
+        t.annotateDialog.condBlank,
+        t.annotateDialog.review,
+        t.annotateDialog.condRest,
+        t.annotateDialog.autofill("builtin:wd14"),
+      ].join(""),
+    );
+    // 取消的类型不列出去向
+    expect(dest).not.toHaveTextContent(t.annotateDialog.destKind.rating);
+    expect(estimate(dialog)).toHaveTextContent(`${t.annotateDialog.estimateKind.local}2`);
+    expect(estimate(dialog)).not.toHaveTextContent(t.annotateDialog.estimateKind.llm);
+
     const rec = recordRequests();
-    await user.click(within(dialog).getByRole("button", { name: t.annotateDialog.submit }));
+    await user.click(runButton(dialog));
     await screen.findByText(t.annotateDialog.started(2));
-    // 开始标注后选择保持不变
+    // 开始标注后选择保持不变，弹窗关闭
     expect(within(bar).getByText(t.selection.selected(2))).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: t.annotateDialog.title(2) })).toBeNull();
     rec.stop();
     const req = rec.requests.find((r) => r.path === "/api/annotate");
     expect(req?.body as AnnotateRequest).toEqual({
@@ -65,9 +136,14 @@ describe("运行标注", () => {
         },
       ],
     });
-    expect(localStorage.getItem("descrit.annotateModel")).toBe("wd-vit-tagger-v3");
+    const stored = JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null");
+    expect(stored).toMatchObject({
+      v: 1,
+      mode: "tags",
+      tagger: { modelId: "wd-vit-tagger-v3", kinds: ["tags"], general: 0.5, character: 0.85 },
+    });
 
-    // 任务结束：任务队列中显示「标注 · wd-vit-tagger-v3」与结果摘要
+    // 任务结束：任务队列中显示结果摘要
     const job = await waitFor(() => {
       const j = db.listJobs(["done"], 10, null).items.find((x: Job) => x.kind === "annotate");
       expect(j).toBeDefined();
@@ -76,24 +152,38 @@ describe("运行标注", () => {
     expect(job.subject).toBe("wd-vit-tagger-v3");
     await user.click(screen.getByRole("button", { name: t.taskQueue.label }));
     const queue = await screen.findByRole("dialog", { name: t.taskQueue.title });
-    expect(await within(queue).findByText(/标注/)).toBeInTheDocument();
     const r = job.result;
     if (r?.kind !== "annotate") throw new Error("result");
-    expect(queue).toHaveTextContent(
-      t.jobs.annotateResult(r.auto_filled, r.proposed, r.unchanged, r.failed),
+    await waitFor(() =>
+      expect(queue).toHaveTextContent(
+        t.jobs.annotateResult(r.auto_filled, r.proposed, r.unchanged, r.failed),
+      ),
     );
   });
 
-  it("提交时模型不可用：按错误码提示（含 problem 的文案），对话框保留", async () => {
-    renderApp("/library", { seedJobs: false });
-    const { user } = await selectTwo();
-    const bar = screen.getByRole("toolbar", { name: t.selection.batchLabel });
-    await user.click(within(bar).getByRole("button", { name: t.selection.runAnnotate }));
-    const dialog = await screen.findByRole("dialog", { name: t.annotateDialog.title });
-    await within(dialog).findByRole("combobox", { name: t.annotateDialog.model });
-    // 另一个客户端把模型目录删掉了：服务端返回 409 model_unavailable
-    const { http, HttpResponse } = await import("msw");
-    const { server } = await import("../../mocks/node");
+  it("模型列表重新拉取时不覆盖已输入的阈值；换模型时才预填", async () => {
+    const { queryClient, db, dialog, user } = await openDialog();
+    const general = within(dialog).getByRole("spinbutton", {
+      name: t.annotateDialog.generalThreshold,
+    });
+    await user.clear(general);
+    await user.type(general, "0.6");
+    const model = within(dialog).getByRole("combobox", {
+      name: t.annotateDialog.model,
+    }) as HTMLSelectElement;
+    db.testModel(model.value, undefined);
+    const rec = recordRequests();
+    await act(() => queryClient.invalidateQueries({ queryKey: annotationKeys.models }));
+    await waitFor(() => expect(rec.requests.some((r) => r.path === "/api/models")).toBe(true));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    rec.stop();
+    expect(general).toHaveValue(0.6);
+    await user.selectOptions(model, "wd-vit-tagger-v3");
+    await waitFor(() => expect(general).toHaveValue(0.35));
+  });
+
+  it("提交时模型不可用（409）：弹窗内的警示条给出错误码、模型、问题与「去设置」；列表刷新后换成可用的模型", async () => {
+    const { dialog, user, db } = await openDialog();
     server.use(
       http.post("*/api/annotate", () =>
         HttpResponse.json(
@@ -108,43 +198,443 @@ describe("运行标注", () => {
         ),
       ),
     );
-    await user.click(within(dialog).getByRole("button", { name: t.annotateDialog.submit }));
-    expect(
-      await screen.findByText(
-        `${t.errors.byCode.model_unavailable} · ${t.modelProblem.files_missing}`,
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: t.annotateDialog.title })).toBeInTheDocument();
+    const model = within(dialog).getByRole("combobox", {
+      name: t.annotateDialog.model,
+    }) as HTMLSelectElement;
+    expect(model.value).toBe("wd-swinv2-tagger-v3");
+    // 提交之前就把模型列表的响应换掉：拉取被延迟，先看到被阻止的状态
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(
+      http.get("*/api/models", async () => {
+        await gate;
+        const list = db.modelList();
+        return HttpResponse.json({
+          ...list,
+          items: list.items.map((m) =>
+            m.model_id === "wd-swinv2-tagger-v3"
+              ? { ...m, status: "unavailable", problem: "files_missing" }
+              : m,
+          ),
+        });
+      }),
+    );
+    await user.click(runButton(dialog));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(t.annotateDialog.blocked);
+    expect(alert).toHaveTextContent("model_unavailable");
+    expect(alert).toHaveTextContent("wd-swinv2-tagger-v3");
+    expect(alert).toHaveTextContent(t.modelProblem.files_missing);
+    expect(model).toHaveAttribute("aria-invalid", "true");
+    expect(runButton(dialog)).toBeDisabled();
+    expect(estimate(dialog)).toHaveTextContent(t.common.none);
+    await user.click(
+      within(alert).getByRole("button", {
+        name: t.annotateDialog.goSettingsLabel(t.settings.sections.models),
+      }),
+    );
+    await expectSettings("models");
+    act(() => ui.closeSettings());
+    // 重新拉取的模型列表中它已不可用：换成另一个模型，警示条保留，可以用新模型运行
+    release();
+    await waitFor(() => expect(model.value).toBe("wd-vit-tagger-v3"));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("wd-swinv2-tagger-v3");
+    expect(model).not.toHaveAttribute("aria-invalid");
+    expect(runButton(dialog)).toBeEnabled();
+  });
+});
+
+describe("运行标注 · 完整采集", () => {
+  it("三步的依赖与去向；取消第 1 步后依赖去掉这一步；请求按 tagger → region → description；任务按项推进", async () => {
+    storePrefs((p) => {
+      p.mode = "full";
+    });
+    const { db, dialog, user } = await openDialog({ seedRemote: true, remoteDelayMs: 200 });
+    expect(tab(dialog, "full")).toHaveAttribute("aria-selected", "true");
+    const s1 = step(dialog, 1, "tagger");
+    const s2 = step(dialog, 2, "region");
+    const s3 = step(dialog, 3, "description");
+    // 第 2 步的可定位词条含第 1 步的结果；第 3 步的参考含第 1、2 步的结果
+    expect(s2).toHaveTextContent(t.annotateDialog.includes("1"));
+    expect(s3).toHaveTextContent(t.annotateDialog.includes("1、2"));
+    // 去向：区域条目与 NL 的自动填充未设置，全部待审；分歧为删除词条的提议
+    expect(s2).toHaveTextContent(t.annotateDialog.autofill(t.common.noneOption));
+    expect(s2).not.toHaveTextContent(t.annotateDialog.fill);
+    expect(s3).toHaveTextContent(t.annotateDialog.condDisagreement);
+    // 第 1 步收起时显示参数摘要与合在一行的去向
+    expect(s1).toHaveTextContent(
+      `${t.annotateDialog.destKind.tags} · ${t.annotateDialog.destKind.rating}`,
+    );
+    expect(estimate(dialog)).toHaveTextContent(
+      [
+        `${t.annotateDialog.estimateKind.local}2`,
+        `${t.annotateDialog.estimateKind.region}2`,
+        `${t.annotateDialog.estimateKind.llm}2–4`,
+      ].join(""),
+    );
+
+    // 取消第 1 步：编号变为虚线、依赖去掉第 1 步，第 2 步改为基准
+    const c1 = within(s1).getByRole("checkbox", { name: t.annotateDialog.steps.tagger });
+    await user.click(c1);
+    expect(s2).not.toHaveTextContent(t.annotateDialog.includes("1"));
+    expect(within(s2).getByText(t.annotateDialog.sourceBase)).toBeInTheDocument();
+    expect(s3).toHaveTextContent(t.annotateDialog.includes("2"));
+    expect(estimate(dialog)).not.toHaveTextContent(t.annotateDialog.estimateKind.local);
+    await user.click(c1);
+
+    // 添加一个自定义查询并勾选 watermark
+    await user.type(
+      within(s2).getByRole("textbox", { name: t.annotateDialog.customInput }),
+      "neon sign{Enter}",
+    );
+    await user.click(within(s2).getByRole("checkbox", { name: "watermark" }));
+
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const body = rec.requests.find((r) => r.path === "/api/annotate")?.body as AnnotateRequest;
+    expect(body.runs.map((r) => r.type)).toEqual(["tagger", "region", "description"]);
+    expect(body.runs[1]).toEqual({
+      type: "region",
+      provider: REGION,
+      queries: { localizable_terms: true, custom: ["neon sign"], fixed: ["watermark"] },
+      max_boxes_per_query: 4,
+    });
+    expect(body.runs[2]).toEqual({
+      type: "description",
+      provider: HUB,
+      references: { character: true, localizable: true, other_general: false, regions: true },
+      max_reference_terms: 48,
+    });
+
+    // 任务按项推进：先看到 1 / 2，再结束；结果为提议（区域条目与 NL 的自动填充未设置）
+    await waitFor(
+      () => {
+        const j = db.listJobs(["running"], 10, null).items.find((x: Job) => x.kind === "annotate");
+        expect(j?.progress).toMatchObject({ done: 1, total: 2 });
+      },
+      { interval: 20 },
+    );
+    const job = await waitFor(() => {
+      const j = db.listJobs(["done"], 10, null).items.find((x: Job) => x.kind === "annotate");
+      expect(j).toBeDefined();
+      return j as Job;
+    });
+    if (job.result?.kind !== "annotate") throw new Error("result");
+    expect(job.result.proposed).toBeGreaterThan(0);
   });
 
-  it("模型列表重新拉取时不覆盖已输入的阈值；换模型时才预填", async () => {
-    const { queryClient, db } = renderApp("/library", { seedJobs: false });
-    const { user } = await selectTwo();
-    const bar = screen.getByRole("toolbar", { name: t.selection.batchLabel });
-    await user.click(within(bar).getByRole("button", { name: t.selection.runAnnotate }));
-    const dialog = await screen.findByRole("dialog", { name: t.annotateDialog.title });
-    const general = within(dialog).getByRole("spinbutton", {
-      name: t.annotateDialog.generalThreshold,
+  it("没有远程提供方：第 2、3 步不可用、不勾选，标出原因并给出设置入口；只运行第 1 步", async () => {
+    storePrefs((p) => {
+      p.mode = "full";
     });
-    await waitFor(() => expect(general).toHaveValue(0.35));
-    await user.clear(general);
-    await user.type(general, "0.6");
-    // 模型状态变化（例如另一个窗口测试推理时加载了它）后模型列表重新拉取
-    const selected = (
-      within(dialog).getByRole("combobox", { name: t.annotateDialog.model }) as HTMLSelectElement
-    ).value;
-    db.testModel(selected, undefined);
-    const rec = recordRequests();
-    await act(() => queryClient.invalidateQueries({ queryKey: annotationKeys.models }));
-    await waitFor(() => expect(rec.requests.some((r) => r.path === "/api/models")).toBe(true));
-    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
-    rec.stop();
-    expect(general).toHaveValue(0.6);
-    // 换模型：预填该模型的默认值
-    await user.selectOptions(
-      within(dialog).getByRole("combobox", { name: t.annotateDialog.model }),
-      "wd-vit-tagger-v3",
+    const { dialog, user } = await openDialog();
+    const s2 = step(dialog, 2, "region");
+    const s3 = step(dialog, 3, "description");
+    const c2 = within(s2).getByRole("checkbox", { name: t.annotateDialog.steps.region });
+    expect(c2).toBeDisabled();
+    expect(c2).not.toBeChecked();
+    expect(c2).toHaveAccessibleDescription(t.annotateDialog.noRegion);
+    expect(
+      within(s3).getByRole("checkbox", { name: t.annotateDialog.steps.description }),
+    ).toBeDisabled();
+    expect(s3).toHaveTextContent(t.annotateDialog.noLlm);
+    expect(estimate(dialog)).toHaveTextContent(`${t.annotateDialog.estimateKind.local}2`);
+    expect(estimate(dialog)).not.toHaveTextContent(t.annotateDialog.estimateKind.region);
+
+    await user.click(
+      within(s3).getByRole("button", {
+        name: t.annotateDialog.goSettingsLabel(t.settings.sections.llm),
+      }),
     );
-    await waitFor(() => expect(general).toHaveValue(0.35));
+    await expectSettings("llm");
+  });
+});
+
+describe("运行标注 · 画面描述与区域条目", () => {
+  it("未配置：原因（图标 + 文字）与「去设置」；不能运行，预计调用为「—」；模式上有标记", async () => {
+    const { dialog, user } = await openDialog();
+    await user.click(tab(dialog, "nl"));
+    const panel = within(dialog).getByRole("tabpanel");
+    expect(within(panel).getByText(t.annotateDialog.noLlm)).toBeInTheDocument();
+    expect(tab(dialog, "nl")).toHaveTextContent(t.annotateDialog.noLlm);
+    expect(runButton(dialog)).toBeDisabled();
+    expect(estimate(dialog)).toHaveTextContent(t.common.none);
+    await user.click(tab(dialog, "items"));
+    expect(within(panel).getByText(t.annotateDialog.noRegion)).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("button", {
+        name: t.annotateDialog.goSettingsLabel(t.settings.sections.regions),
+      }),
+    );
+    await expectSettings("regions");
+  });
+
+  it("记住的提供方凭据缺失：下拉标为无效并说明「凭据缺失」，给出入口，不能运行；换一个提供方后可以运行", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = LAB;
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true });
+    const picker = within(dialog).getByRole("combobox", { name: t.annotateDialog.provider });
+    expect(picker).toHaveTextContent("lab-remote · lab-vision");
+    expect(picker).toHaveAttribute("aria-invalid", "true");
+    expect(picker).toHaveAccessibleDescription(t.annotateDialog.credentialMissing);
+    expect(
+      within(dialog).getByRole("button", {
+        name: t.annotateDialog.goSettingsLabel(t.settings.sections.llm),
+      }),
+    ).toBeInTheDocument();
+    expect(runButton(dialog)).toBeDisabled();
+
+    // 键盘打开下拉：按提供方分组，缺少凭据的组不可选
+    picker.focus();
+    await user.keyboard("{ArrowDown}");
+    const list = within(dialog).getByRole("listbox");
+    const groups = within(list).getAllByRole("group");
+    expect(groups.map((g) => g.firstChild?.textContent)).toEqual([
+      "hub-remote",
+      `lab-remote${t.annotateDialog.credentialMissing}`,
+      "local-small",
+      "vlm-local",
+    ]);
+    const lab = within(list).getByRole("option", { name: /lab-vision/ });
+    expect(lab).toHaveAttribute("aria-disabled", "true");
+    // 当前项从第一个可选的开始；↓ 跳过不可选的项
+    expect(picker.getAttribute("aria-activedescendant")).toBe(
+      within(list).getByRole("option", { name: /aster\/chat-70b/ }).id,
+    );
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
+    expect(picker.getAttribute("aria-activedescendant")).toBe(
+      within(list).getByRole("option", { name: /small-3b/ }).id,
+    );
+    // Esc 只收起下拉，不关闭弹窗
+    await user.keyboard("{Escape}");
+    expect(within(dialog).queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("dialog", { name: t.annotateDialog.title(2) })).toBeInTheDocument();
+    expect(picker).toHaveFocus();
+    // 重新打开，选 local-small
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}{Enter}");
+    expect(picker).toHaveTextContent("local-small · small-3b");
+    expect(picker).not.toHaveAttribute("aria-invalid");
+    expect(runButton(dialog)).toBeEnabled();
+    expect(estimate(dialog)).toHaveTextContent(`${t.annotateDialog.estimateKind.llm}2–4`);
+  });
+
+  it("下拉最后一项打开 LLM 提供方的设置", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true });
+    await user.click(within(dialog).getByRole("combobox", { name: t.annotateDialog.provider }));
+    await user.click(within(dialog).getByRole("option", { name: t.annotateDialog.manageLlm }));
+    await expectSettings("llm");
+  });
+
+  it("提交时凭据缺失（409）：警示条给出错误码、提供方与问题，入口去 LLM 提供方；刷新后的列表仍显示缺失时保留", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = VLM;
+    });
+    const { db, dialog, user, queryClient } = await openDialog({ seedRemote: true });
+    // 另一个客户端删掉了凭据：提交时 409，之后的提供方列表也显示缺失
+    let missing = true;
+    server.use(
+      http.post("*/api/annotate", () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: "llm_unavailable",
+              message: "credential missing",
+              details: { provider: VLM, problem: "credential_missing" },
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+      http.get("*/api/annotators", () =>
+        HttpResponse.json({
+          items: db
+            .annotators()
+            .map((a) =>
+              a.provider === VLM && missing
+                ? { ...a, available: false, problem: "credential_missing" }
+                : a,
+            ),
+        }),
+      ),
+    );
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent("llm_unavailable");
+    expect(alert).toHaveTextContent("vlm-local · vision-7b");
+    expect(alert).toHaveTextContent(t.annotateDialog.credentialMissing);
+    expect(runButton(dialog)).toBeDisabled();
+    // 提供方列表随之重新拉取；仍缺失，警示条保留
+    await waitFor(() => expect(rec.requests.some((r) => r.path === "/api/annotators")).toBe(true));
+    rec.stop();
+    await waitFor(() => expect(tab(dialog, "nl")).toHaveTextContent(t.annotateDialog.blocked));
+    expect(within(dialog).getByRole("alert")).toBeInTheDocument();
+    await user.click(
+      within(alert).getByRole("button", {
+        name: t.annotateDialog.goSettingsLabel(t.settings.sections.llm),
+      }),
+    );
+    await expectSettings("llm");
+    act(() => ui.closeSettings());
+    // 凭据补上之后列表刷新：警示条消失，可以再运行
+    missing = false;
+    await act(() => queryClient.invalidateQueries({ queryKey: annotationKeys.annotators }));
+    await waitFor(() => expect(within(dialog).queryByRole("alert")).toBeNull());
+    expect(runButton(dialog)).toBeEnabled();
+  });
+
+  it("区域条目：固定查询、自定义查询（Enter 添加，空输入时 Backspace 移除最后一个，不重复）与框数；自动填充为该提供方时直接填入", async () => {
+    storePrefs((p) => {
+      p.mode = "items";
+    });
+    const { db, dialog, user, queryClient } = await openDialog({ seedRemote: true });
+    expect(within(dialog).queryByText(t.annotateDialog.condItems)).toBeNull();
+    db.patchSettings({ autofill: { items: REGION } });
+    // 设置刷新后，去向改为直接填入（整体替换），其余待审
+    await act(() => queryClient.invalidateQueries({ queryKey: annotationKeys.settings }));
+    await waitFor(() =>
+      expect(within(dialog).getByText(t.annotateDialog.condItems)).toBeInTheDocument(),
+    );
+    const input = within(dialog).getByRole("textbox", { name: t.annotateDialog.customInput });
+    await user.type(input, "  neon sign  {Enter}puddle{Enter}neon sign{Enter}");
+    // 重复的不添加，输入保留
+    expect(input).toHaveValue("neon sign");
+    expect(within(dialog).getByText(t.annotateDialog.queryCount(2, 16))).toBeInTheDocument();
+    await user.clear(input);
+    await user.keyboard("{Backspace}");
+    expect(
+      within(dialog).queryByRole("button", { name: t.annotateDialog.removeQuery("puddle") }),
+    ).toBeNull();
+    await user.click(
+      within(dialog).getByRole("button", { name: t.annotateDialog.removeQuery("neon sign") }),
+    );
+    expect(within(dialog).getByText(t.annotateDialog.queryCount(0, 16))).toBeInTheDocument();
+    // 不查可定位词条、也没有其它查询时不能运行
+    await user.click(
+      within(dialog).getByRole("switch", { name: t.annotateDialog.localizableTerms }),
+    );
+    expect(runButton(dialog)).toBeDisabled();
+    await user.click(within(dialog).getByRole("checkbox", { name: "text" }));
+    const boxes = within(dialog).getByRole("spinbutton", { name: t.annotateDialog.maxBoxes });
+    await user.clear(boxes);
+    await user.type(boxes, "17");
+    expect(boxes).toHaveAttribute("aria-invalid", "true");
+    expect(runButton(dialog)).toBeDisabled();
+    await user.clear(boxes);
+    await user.type(boxes, "2");
+    const rec = recordRequests();
+    // Ctrl+Enter 运行
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const body = rec.requests.find((r) => r.path === "/api/annotate")?.body as AnnotateRequest;
+    expect(body.runs).toEqual([
+      {
+        type: "region",
+        provider: REGION,
+        queries: { localizable_terms: false, custom: [], fixed: ["text"] },
+        max_boxes_per_query: 2,
+      },
+    ]);
+  });
+});
+
+describe("运行标注 · 弹窗", () => {
+  it("模式切换：← → Home End 移动并选中；Esc 关闭后焦点回到触发按钮", async () => {
+    const { dialog, user, trigger } = await openDialog({ seedRemote: true });
+    expect(tab(dialog, "tags")).toHaveFocus();
+    await user.keyboard("{ArrowRight}");
+    expect(tab(dialog, "nl")).toHaveAttribute("aria-selected", "true");
+    expect(tab(dialog, "nl")).toHaveFocus();
+    expect(within(dialog).getByRole("tabpanel")).toHaveAccessibleName(
+      new RegExp(`^${t.annotateDialog.modes.nl}`),
+    );
+    await user.keyboard("{End}");
+    expect(tab(dialog, "items")).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{ArrowRight}");
+    expect(tab(dialog, "full")).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{ArrowLeft}{Home}");
+    expect(tab(dialog, "full")).toHaveFocus();
+    // 只有选中的模式在 Tab 顺序中
+    expect(tab(dialog, "tags")).toHaveAttribute("tabindex", "-1");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: t.annotateDialog.title(2) })).toBeNull();
+    expect(trigger).toHaveFocus();
+    expect(JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null")?.mode).toBe("full");
+  });
+
+  it("本机记住的值：版本不同或结构不合法时回到默认；记住的提供方已不存在时回到第一个可用的", async () => {
+    // 其它版本的值（结构相同）不读
+    localStorage.setItem(
+      ANNOTATE_PREFS_KEY,
+      JSON.stringify({ ...defaultAnnotatePrefs(), v: 2, mode: "nl" }),
+    );
+    const first = await openDialog({ seedRemote: true });
+    expect(tab(first.dialog, "tags")).toHaveAttribute("aria-selected", "true");
+    first.unmount();
+
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = "llm:gone/model";
+      p.description.maxTerms = 12;
+      p.description.otherGeneral = true;
+    });
+    const { dialog } = await openDialog({ seedRemote: true });
+    expect(tab(dialog, "nl")).toHaveAttribute("aria-selected", "true");
+    expect(
+      within(dialog).getByRole("combobox", { name: t.annotateDialog.provider }),
+    ).toHaveTextContent("hub-remote · aster/chat-70b");
+    expect(within(dialog).getByRole("spinbutton", { name: t.annotateDialog.maxTerms })).toHaveValue(
+      12,
+    );
+    expect(
+      within(dialog).getByRole("checkbox", { name: t.annotateDialog.refs.otherGeneral }),
+    ).toBeChecked();
+  });
+
+  it("单图视图中打开：标题为资源名，对象为这一张", async () => {
+    const { db, router } = renderApp("/library", { seedJobs: false });
+    const grid = await screen.findByRole("listbox", { name: t.library.gridLabel });
+    await waitFor(() => expect(within(grid).getAllByRole("option").length).toBeGreaterThan(10));
+    const card = within(grid).getAllByRole("option")[2] as HTMLElement;
+    const id = card.dataset.assetId as string;
+    const title = db.getAsset(id).title;
+    const user = userEvent.setup();
+    await act(() => router.navigate(`/library?asset=${id}`));
+    const viewer = await screen.findByRole("dialog", { name: title });
+    const open = await within(viewer).findByRole("button", { name: t.selection.runAnnotate });
+    await user.click(open);
+    const dialog = await screen.findByRole("dialog", { name: t.annotateDialog.titleOne(title) });
+    await within(dialog).findByRole("tablist");
+    expect(estimate(dialog)).toHaveTextContent(`${t.annotateDialog.estimateKind.local}1`);
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(1));
+    rec.stop();
+    const body = rec.requests.find((r) => r.path === "/api/annotate")?.body as AnnotateRequest;
+    expect(body.selection).toEqual({ kind: "ids", ids: [id] });
+    // 弹窗关闭后焦点回到单图视图中的按钮
+    expect(open).toHaveFocus();
+  });
+
+  it("「自动填充：…」打开设置的自动填充来源", async () => {
+    const { dialog, user } = await openDialog();
+    await user.click(
+      within(dialog).getAllByRole("button", {
+        name: new RegExp(t.annotateDialog.autofill("builtin:wd14")),
+      })[0] as HTMLElement,
+    );
+    await expectSettings("autofill");
+    act(() => ui.closeSettings());
   });
 });

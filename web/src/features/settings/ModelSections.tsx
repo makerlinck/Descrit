@@ -22,6 +22,7 @@ import { TermChip } from "../../components/TermChip";
 import { showToast } from "../../components/toast";
 import { Button, cx, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
+import { annotatorLabel, llmProviderName } from "../../lib/annotators";
 import { formatCount } from "../../lib/format";
 import {
   type CompletionScope,
@@ -32,7 +33,7 @@ import {
   useCompletionScope,
   useUnderscoreAsSpace,
 } from "../../lib/reviewPrefs";
-import { annotateErrorText } from "../library/AnnotateDialog";
+import { annotateErrorText } from "../library/annotateErrors";
 import {
   CatalogTable,
   catalogView,
@@ -335,19 +336,6 @@ export function ModelsSection() {
       ) : null}
     </div>
   );
-}
-
-/** 标注提供方的显示名：llm 为「<提供方> · <模型>」，region 为提供方名，其它为 id */
-export function annotatorLabel(a: Annotator): string {
-  const llm = /^llm:([^/]+)\//.exec(a.provider);
-  if (llm) return `${llm[1]} · ${a.model ?? a.provider.slice(llm[0].length)}`;
-  const region = /^region:(.+)$/.exec(a.provider);
-  return region ? (region[1] ?? a.provider) : a.provider;
-}
-
-/** LLM 提供方名（llm:<提供方>/<key>） */
-export function llmProviderName(provider: string): string | null {
-  return /^llm:([^/]+)\//.exec(provider)?.[1] ?? null;
 }
 
 const GATE_FIELDS: readonly {
