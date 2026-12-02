@@ -4495,7 +4495,10 @@ export interface components {
             started_at: components["schemas"]["Timestamp"];
             finished_at: components["schemas"]["Timestamp"];
             outcome: components["schemas"]["CallOutcome"];
-            /** @description outcome 为 failed 时为这一项的错误；否则为 null */
+            /**
+             * @description outcome 为 failed 时为这一步的错误（通常与任务项的 error 相同；立即熔断的失败使任务项保持 pending、没有 error，
+             *     但记录仍带这一步的错误）；否则为 null
+             */
             error: components["schemas"]["JobError"] | null;
             /** @description HTTP 尝试的次数（含传输重试与修复轮） */
             attempt_count: number;
@@ -6311,7 +6314,8 @@ export interface components {
         };
         /**
          * @description 提示词预设新建、改名、保存了新版本或被删除。客户端重新拉取 /api/prompts 与打开的预设详情（编辑中的正文不被覆盖），
-         *     运行标注对话框中的预设与版本选择随之刷新
+         *     运行标注对话框中的预设与版本选择随之刷新。改名与删除还会改变提议（NlProposal.prompt.name）与调用记录（CallRecord.prompt.name）
+         *     中读取时的名称，客户端同时刷新已经读取的提议与调用记录
          */
         PromptsChangedEvent: {
             /**
