@@ -158,6 +158,39 @@ class ParseTests(unittest.TestCase):
             adapter.parse_answer("<box><1><2><3></box>", "term", "cat")
         self.assertEqual(adapter.parse_answer("<null>", "term", "cat"), ([], []))
 
+    def test_box_none_means_nothing_found(self) -> None:
+        # 模型没有找到目标时的真实回答：不产生框，也不是出错
+        for answer, kind, text in (
+            ("<ref>watermark or signature</ref><box>None</box><|im_end|>", "watermark", "watermark"),
+            ("<ref>red umbrella</ref><box>None</box><|im_end|>", "term", "red umbrella"),
+            ("<box> null </box>", "custom", "lamp"),
+            ("<box></box>", "term", "cat"),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(adapter.parse_answer(answer, kind, text), ([], []))
+        # 之后的框照常解析，原文取两个块之间的文字
+        answer = "<ref>sign</ref><box>None</box><ref>abCD</ref><box><1><2><3><4></box>"
+        boxes, _ = adapter.parse_answer(answer, "text", "text")
+        self.assertEqual(boxes, [{"box": [0.001, 0.002, 0.003, 0.004], "score": None, "text": "abCD"}])
+        # 块内有数字但个数不是 2 或 4 时仍然出错
+        with self.assertRaises(adapter.QueryError):
+            adapter.parse_answer("<ref>cat</ref><box><1><2><3></box><|im_end|>", "term", "cat")
+
+    def test_the_phrase_sent_to_the_model_is_not_the_original_text(self) -> None:
+        # ground_multi 的回答以发给模型的短语开头；watermark 查询发的是 "watermark or signature"
+        answer = "<ref>watermark or signature</ref><box><700><900><980><970></box><|im_end|>"
+        boxes, _ = adapter.parse_answer(answer, "watermark", "watermark")
+        self.assertEqual(boxes, [{"box": [0.7, 0.9, 0.98, 0.97], "score": None, "text": None}])
+        answer = "<ref>Watermark or  Signature</ref><box><1><2><3><4></box>"
+        boxes, _ = adapter.parse_answer(answer, "watermark", "watermark")
+        self.assertIsNone(boxes[0]["text"])
+        # detect_text 的 <ref> 是识别出的原文
+        answer = (
+            "<ref>测试文本</ref><box><100><120><400><180></box><ref>abCD</ref><box><500><600><700><650></box><|im_end|>"
+        )
+        boxes, _ = adapter.parse_answer(answer, "text", "text")
+        self.assertEqual([b["text"] for b in boxes], ["测试文本", "abCD"])
+
     def test_jpeg_size(self) -> None:
         self.assertEqual(adapter.jpeg_size(fake_jpeg(1280, 960)), (1280, 960))
         for bad in (b"", b"\x89PNG\r\n", b"\xff\xd8\xff\xd9"):
@@ -226,6 +259,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(by_id[qid]["status"], "error", qid)
             self.assertTrue(by_id[qid]["message"])
         self.assertEqual(by_id["q4"]["status"], "ok")
+
+    def test_nothing_found_is_empty(self) -> None:
+        queries = [q("q1", "lamp __none__"), q("q2", "watermark __none__", "watermark")]
+        status, resp = self.server.request("POST", "/locate", locate_body(queries))
+        self.assertEqual(status, 200)
+        check_locate(self, resp, ["q1", "q2"], 4)
+        self.assertEqual([r["status"] for r in resp["results"]], ["empty", "empty"])
 
     def test_invalid_requests_are_400(self) -> None:
         good = locate_body([q("q1", "cat")])

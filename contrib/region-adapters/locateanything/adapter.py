@@ -25,7 +25,7 @@ HTTP 服务、鉴权、请求校验与图像解码在共用的 ``../common/regio
 - ``--backend locateanything``：调用用户自行安装的 LocateAnything 推理代码与权重（延迟导入）。
 
 LocateAnything 输出的坐标是 ``[0, 1000]`` 的整数（``<box><x1><y1><x2><y2></box>`` 为框，
-``<box><x><y></box>`` 为点），适配器除以 1000 得到协议要求的归一化坐标。它不给出校准过的置信度，
+``<box><x><y></box>`` 为点），适配器除以 1000 得到协议要求的归一化坐标。它不给出分数，
 所以 ``score`` 恒为 null。协议的完整定义见 Descrit 仓库的 ``contracts/region-provider.yaml``。
 """
 
@@ -64,25 +64,47 @@ _BOX_BLOCK = re.compile(r"<box>(.*?)</box>", re.S)
 _INT = re.compile(r"-?\d+")
 #: 不是原文的特殊标记
 _SPECIAL = re.compile(r"</?(?:box|null|c|ref|s)>|<\d+>|<\|[^|>]*\|>")
+#: 表示没有找到的块内容（去掉空白、不区分大小写），如 ``<box>None</box>``
+_NOT_FOUND = ("", "none", "null")
+
+#: watermark 与 border 查询发给 ``ground_multi`` 的短语；term 与 custom 发查询文字
+_PHRASES = {"watermark": "watermark or signature", "border": "image border or frame"}
+
+
+def model_phrase(kind: str, text: str) -> Optional[str]:
+    """实际发给模型的短语；text 查询调用 ``detect_text``，不发短语，为 None。"""
+    if kind == "text":
+        return None
+    return _PHRASES.get(kind, text)
 
 
 def parse_answer(answer: str, kind: str, query_text: str) -> Tuple[List[Dict[str, Any]], List[List[float]]]:
     """把模型的原始回答解析为（框, 点）。坐标从 ``[0, 1000]`` 的整数除以 1000。
 
     - 四个整数的 ``<box>`` 块是框 ``[x_min, y_min, x_max, y_max]``，两个整数的是点 ``[x, y]``；
-    - 有 ``<box>`` 而没有对应的 ``</box>``（输出被截断），或块中的整数个数不是 2 或 4：``QueryError``；
-    - watermark 与 text 查询：框之前紧邻的、不是特殊标记的文字当作该框的原文（模型给出了才有），
-      与查询文字相同（不区分大小写）的不算原文；其它查询的 ``text`` 为 null。
+    - 内容（去掉空白后）为 ``None``、``null`` 或为空的块表示没有找到，不产生框也不出错；
+    - 有 ``<box>`` 而没有对应的 ``</box>``（输出被截断），或块中有整数但个数不是 2 或 4：``QueryError``；
+    - watermark 与 text 查询：框之前紧邻的、不是特殊标记的文字当作该框的原文（模型给出了才有）。
+      ``ground_multi`` 的回答以 ``<ref>发给模型的短语</ref>`` 开头，所以与发给模型的短语或查询文字相同
+      （不区分大小写）的不算原文；``detect_text`` 不发短语，它的 ``<ref>`` 是识别出的原文。
+      其它查询的 ``text`` 为 null。
     """
     if answer.count("<box>") != answer.count("</box>"):
         raise QueryError("model output is truncated (unbalanced <box> tags)")
+    echoes = [query_text]
+    phrase = model_phrase(kind, query_text)
+    if phrase is not None:
+        echoes.append(phrase)
     boxes: List[Dict[str, Any]] = []
     points: List[List[float]] = []
     last_end = 0
     for m in _BOX_BLOCK.finditer(answer):
+        if m.group(1).strip().casefold() in _NOT_FOUND:
+            last_end = m.end()
+            continue
         numbers = [int(v) for v in _INT.findall(m.group(1))]
         if len(numbers) == 4:
-            label = _label_before(answer[last_end : m.start()], query_text) if kind in TEXT_KINDS else None
+            label = _label_before(answer[last_end : m.start()], echoes) if kind in TEXT_KINDS else None
             boxes.append({"box": [n / 1000.0 for n in numbers], "score": None, "text": label})
         elif len(numbers) == 2:
             points.append([n / 1000.0 for n in numbers])
@@ -92,10 +114,10 @@ def parse_answer(answer: str, kind: str, query_text: str) -> Tuple[List[Dict[str
     return boxes, points
 
 
-def _label_before(segment: str, query_text: str) -> Optional[str]:
+def _label_before(segment: str, echoes: Sequence[str]) -> Optional[str]:
     text = _SPECIAL.sub(" ", segment)
     text = " ".join(text.split())
-    if not text or text.casefold() == query_text.strip().casefold():
+    if not text or text.casefold() in {" ".join(e.split()).casefold() for e in echoes}:
         return None
     return text[:MAX_BOX_TEXT]
 
@@ -121,7 +143,8 @@ class StubBackend(Backend):
     """确定性的桩：按查询文字的哈希生成 LocateAnything 格式的回答，不需要 torch 与模型。
 
     查询文字中的标记用于测试：``__error__`` 抛出异常；``__truncated__`` 给出被截断的回答；
-    ``__empty__`` 没有结果；``__points__`` 只有点；``__many__`` 给出 20 个框；``__bad__`` 给出无法解析的块。
+    ``__empty__`` 与 ``__none__``（``<box>None</box>``）没有结果；``__points__`` 只有点；``__many__`` 给出 20 个框；
+    ``__bad__`` 给出无法解析的块。
     text 与 watermark 查询的框前带一段原文（``@stub_text``）。
     """
 
@@ -135,6 +158,8 @@ class StubBackend(Backend):
             return "object<box><100><200><300>"
         if "__empty__" in text:
             return "<null>"
+        if "__none__" in text:
+            return f"<ref>{text}</ref><box>None</box><|im_end|>"
         if "__bad__" in text:
             return "<box><1><2><3></box>"
         if "__points__" in text:
@@ -195,12 +220,8 @@ class LocateAnythingBackend(Backend):
         w = self._worker
         if kind == "text":
             result = w.detect_text(img, **opts)
-        elif kind == "watermark":
-            result = w.ground_multi(img, "watermark or signature", **opts)
-        elif kind == "border":
-            result = w.ground_multi(img, "image border or frame", **opts)
         else:
-            result = w.ground_multi(img, text, **opts)
+            result = w.ground_multi(img, model_phrase(kind, text), **opts)
         answer = result.get("answer") if isinstance(result, dict) else result
         if not isinstance(answer, str):
             raise QueryError("model returned no text answer")
