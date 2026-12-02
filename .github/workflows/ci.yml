@@ -56,7 +56,8 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
-        run: cargo test --locked --workspace
+        # 不在第一个失败的测试二进制处停下，一次运行看到全部失败
+        run: cargo test --locked --workspace --no-fail-fast
 
   web:
     name: web

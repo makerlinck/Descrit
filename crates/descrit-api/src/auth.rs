@@ -405,13 +405,15 @@ mod tests {
 
     #[test]
     fn sessions_expire_when_idle_and_touch_refreshes() {
-        let s = Sessions::new(Duration::from_millis(200));
+        // 刷新间隔的总和超过 TTL（证明 touch 确实刷新了计时）；每次间隔离 TTL 留 600 ms 余量，
+        // 负载高的机器上 sleep 睡过头也不会误判过期
+        let s = Sessions::new(Duration::from_millis(1000));
         let id = s.create();
         for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(400));
             assert!(s.touch(&id), "TTL 内的请求刷新空闲计时");
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(1200));
         assert!(!s.alive(&id));
         assert!(!s.touch(&id), "过期后失效");
         assert!(!s.alive(&id), "过期的会话被删除");

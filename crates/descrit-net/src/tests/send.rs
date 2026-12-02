@@ -137,22 +137,28 @@ fn errors_and_logs_do_not_contain_headers_or_bodies() {
     };
     let logs = captured_logs();
     let client = local_client();
-    let request = |url: String| {
+    let request = |url: String, first_byte: Option<Duration>| {
         let mut r = Request::post(url, Policy::PublicHttps, b"SECRET-BODY".to_vec());
         r.headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer SECRET-TOKEN"),
         );
-        r.limits.first_byte = Some(Duration::from_millis(300));
+        r.limits.first_byte = first_byte;
         r
     };
+    // 连接被拒绝的请求不设 first_byte：Windows 上连接本机未监听的端口要重试约 2 秒才失败，
+    // 而 first_byte 含建立连接，时限太短会先报超时
     let refused = client
-        .send(request(format!(
-            "http://127.0.0.1:{closed_port}/v1?key=SECRET-KEY"
-        )))
+        .send(request(
+            format!("http://127.0.0.1:{closed_port}/v1?key=SECRET-KEY"),
+            None,
+        ))
         .unwrap_err();
     let timeout = client
-        .send(request(server.url("/hang-redacted?key=SECRET-KEY")))
+        .send(request(
+            server.url("/hang-redacted?key=SECRET-KEY"),
+            Some(Duration::from_millis(300)),
+        ))
         .unwrap_err();
     assert!(matches!(refused, NetError::Connect(_)), "{refused}");
     assert!(
