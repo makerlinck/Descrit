@@ -1,5 +1,8 @@
 // 运行标注弹窗记在本机的模式与参数（localStorage，带版本）。只在打开弹窗时读一次；
 // 结构不符合（版本不同、字段缺失或取值不合法）时整体回到默认值。提供方记 id，不存在时由弹窗回到默认。
+// v2 在画面描述中加入按 LLM 提供方记住的提示词预设与版本；读到 v1 时迁移（没有记住的提示词，即内置预设），
+// 保存时写 v2 并删去 v1。
+import type { PromptRef } from "../../api/types";
 
 export type AnnotateMode = "full" | "tags" | "nl" | "items";
 export type FixedQuery = "watermark" | "text" | "border";
@@ -32,10 +35,12 @@ export interface DescriptionPrefs {
   otherGeneral: boolean;
   regions: boolean;
   maxTerms: number;
+  /** 各 LLM 提供方上次所选的提示词（version 为 null 时跟随最新）；没有记住的为内置预设 */
+  prompts: Record<string, PromptRef>;
 }
 
 export interface AnnotatePrefs {
-  v: 1;
+  v: 2;
   mode: AnnotateMode;
   /** 完整采集中各步是否勾选 */
   steps: { tagger: boolean; region: boolean; description: boolean };
@@ -44,13 +49,18 @@ export interface AnnotatePrefs {
   description: DescriptionPrefs;
 }
 
-export const ANNOTATE_PREFS_KEY = "descrit.annotateDialog.v1";
-/** 之前的版本只记住模型 */
+export const ANNOTATE_PREFS_KEY = "descrit.annotateDialog.v2";
+/** v1：没有提示词 */
+export const ANNOTATE_PREFS_V1_KEY = "descrit.annotateDialog.v1";
+/** 更早的版本只记住模型 */
 const LEGACY_MODEL_KEY = "descrit.annotateModel";
+/** 记住的提示词最多这么多个提供方 */
+const MAX_REMEMBERED_PROMPTS = 64;
+const PRESET_ID = /^(builtin:[a-z][a-z0-9._]*|[0-9A-HJKMNP-TV-Z]{26})$/;
 
 export function defaultAnnotatePrefs(): AnnotatePrefs {
   return {
-    v: 1,
+    v: 2,
     mode: "tags",
     steps: { tagger: true, region: true, description: true },
     tagger: { modelId: null, kinds: ["tags", "rating"], general: null, character: null },
@@ -62,6 +72,7 @@ export function defaultAnnotatePrefs(): AnnotatePrefs {
       otherGeneral: false,
       regions: true,
       maxTerms: 48,
+      prompts: {},
     },
   };
 }
@@ -89,8 +100,36 @@ export function normalizeQuery(raw: string): string | null {
   return v;
 }
 
-function parse(raw: unknown): AnnotatePrefs | null {
-  if (!isObj(raw) || raw.v !== 1) return null;
+/** 记住的提示词：不合法的条目逐条丢弃（不影响其它参数） */
+function parsePrompts(raw: unknown): Record<string, PromptRef> {
+  const out: Record<string, PromptRef> = {};
+  if (!isObj(raw)) return out;
+  // 越靠后越近（recentPrompts）：超过上限时保留最近的
+  for (const [provider, v] of Object.entries(raw).slice(-MAX_REMEMBERED_PROMPTS)) {
+    if (!isId(provider) || !isObj(v)) continue;
+    if (typeof v.preset !== "string" || !PRESET_ID.test(v.preset)) continue;
+    if (v.version !== null && !isInt(v.version, 1, Number.MAX_SAFE_INTEGER)) continue;
+    out[provider] = { preset: v.preset, version: v.version };
+  }
+  return out;
+}
+
+/**
+ * 记住的提示词按最近使用排序（越靠后越近）：当前的提供方移到最后，超过上限时去掉最早的
+ */
+export function recentPrompts(
+  prompts: Readonly<Record<string, PromptRef>>,
+  current: string | null,
+): Record<string, PromptRef> {
+  const entries = Object.entries(prompts).filter(([k]) => k !== current);
+  const mine = current === null ? undefined : prompts[current];
+  if (current !== null && mine) entries.push([current, mine]);
+  return Object.fromEntries(entries.slice(-MAX_REMEMBERED_PROMPTS));
+}
+
+/** v1 与 v2 的结构相同，只是 v2 的画面描述多了 prompts */
+function parse(raw: unknown, version: 1 | 2): AnnotatePrefs | null {
+  if (!isObj(raw) || raw.v !== version) return null;
   const { mode, steps, tagger, region, description } = raw;
   if (!ANNOTATE_MODES.includes(mode as AnnotateMode)) return null;
   if (!isObj(steps) || !isBool(steps.tagger) || !isBool(steps.region)) return null;
@@ -111,7 +150,7 @@ function parse(raw: unknown): AnnotatePrefs | null {
   if (!isBool(d.character) || !isBool(d.localizable) || !isBool(d.otherGeneral)) return null;
   if (!isBool(d.regions) || !isInt(d.maxTerms, 0, 128)) return null;
   return {
-    v: 1,
+    v: 2,
     mode: mode as AnnotateMode,
     steps: { tagger: steps.tagger, region: steps.region, description: steps.description },
     tagger: {
@@ -134,6 +173,7 @@ function parse(raw: unknown): AnnotatePrefs | null {
       otherGeneral: d.otherGeneral,
       regions: d.regions,
       maxTerms: d.maxTerms,
+      prompts: version === 2 ? parsePrompts(d.prompts) : {},
     },
   };
 }
@@ -141,7 +181,9 @@ function parse(raw: unknown): AnnotatePrefs | null {
 export function loadAnnotatePrefs(): AnnotatePrefs {
   try {
     const raw = localStorage.getItem(ANNOTATE_PREFS_KEY);
-    if (raw !== null) return parse(JSON.parse(raw)) ?? defaultAnnotatePrefs();
+    if (raw !== null) return parse(JSON.parse(raw), 2) ?? defaultAnnotatePrefs();
+    const v1 = localStorage.getItem(ANNOTATE_PREFS_V1_KEY);
+    if (v1 !== null) return parse(JSON.parse(v1), 1) ?? defaultAnnotatePrefs();
     const prefs = defaultAnnotatePrefs();
     const legacy = localStorage.getItem(LEGACY_MODEL_KEY);
     if (legacy && isId(legacy)) prefs.tagger.modelId = legacy;
@@ -154,6 +196,7 @@ export function loadAnnotatePrefs(): AnnotatePrefs {
 export function saveAnnotatePrefs(prefs: AnnotatePrefs) {
   try {
     localStorage.setItem(ANNOTATE_PREFS_KEY, JSON.stringify(prefs));
+    localStorage.removeItem(ANNOTATE_PREFS_V1_KEY);
   } catch {
     // 存储不可用（隐私模式、配额）时不记住
   }

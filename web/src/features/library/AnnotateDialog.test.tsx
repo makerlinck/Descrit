@@ -5,12 +5,12 @@ import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { annotationKeys } from "../../api/annotation";
-import type { AnnotateRequest, Job } from "../../api/types";
+import type { AnnotateRequest, Job, PromptRef } from "../../api/types";
 import { t } from "../../i18n/zh";
 import { server } from "../../mocks/node";
 import { ui } from "../../shell/uiStore";
 import { recordRequests, renderApp } from "../../test/renderApp";
-import { ANNOTATE_PREFS_KEY, defaultAnnotatePrefs } from "./annotatePrefs";
+import { ANNOTATE_PREFS_KEY, ANNOTATE_PREFS_V1_KEY, defaultAnnotatePrefs } from "./annotatePrefs";
 
 const HUB = "llm:hub-remote/aster-chat-70b";
 const VLM = "llm:vlm-local/vision-7b";
@@ -32,9 +32,12 @@ async function selectTwo() {
   };
 }
 
-/** 选两张图并打开弹窗；等到表单出现（数据加载完） */
-async function openDialog(opts: Parameters<typeof renderApp>[1] = {}) {
-  const r = renderApp("/library", { seedJobs: false, ...opts });
+/** 选两张图并打开弹窗；等到表单出现（数据加载完）。setup 在渲染之前执行（mock 的处理在那时才装好） */
+async function openDialog(
+  opts: Parameters<typeof renderApp>[1] = {},
+  setup?: Parameters<typeof renderApp>[2],
+) {
+  const r = renderApp("/library", { seedJobs: false, ...opts }, setup);
   const { user, ids } = await selectTwo();
   const bar = screen.getByRole("toolbar", { name: t.selection.batchLabel });
   const trigger = within(bar).getByRole("button", { name: t.selection.runAnnotate });
@@ -138,7 +141,7 @@ describe("运行标注 · 画面词条", () => {
     });
     const stored = JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null");
     expect(stored).toMatchObject({
-      v: 1,
+      v: 2,
       mode: "tags",
       tagger: { modelId: "wd-vit-tagger-v3", kinds: ["tags"], general: 0.5, character: 0.85 },
     });
@@ -605,7 +608,7 @@ describe("运行标注 · 弹窗", () => {
     // 其它版本的值（结构相同）不读
     localStorage.setItem(
       ANNOTATE_PREFS_KEY,
-      JSON.stringify({ ...defaultAnnotatePrefs(), v: 2, mode: "nl" }),
+      JSON.stringify({ ...defaultAnnotatePrefs(), v: 3, mode: "nl" }),
     );
     const first = await openDialog({ seedRemote: true });
     expect(tab(first.dialog, "tags")).toHaveAttribute("aria-selected", "true");
@@ -664,5 +667,234 @@ describe("运行标注 · 弹窗", () => {
     );
     await expectSettings("autofill");
     act(() => ui.closeSettings());
+  });
+});
+
+describe("运行标注 · 画面描述的提示词", () => {
+  const BUILTIN = "builtin:acquire.description";
+  const presetSelect = (dialog: HTMLElement) =>
+    within(dialog).getByRole("combobox", {
+      name: t.annotateDialog.promptPreset,
+    }) as HTMLSelectElement;
+  const versionSelect = (dialog: HTMLElement) =>
+    within(dialog).getByRole("combobox", {
+      name: t.annotateDialog.promptVersion,
+    }) as HTMLSelectElement;
+  const descriptionRun = (rec: ReturnType<typeof recordRequests>) =>
+    (rec.requests.find((r) => r.path === "/api/annotate")?.body as AnnotateRequest | undefined)
+      ?.runs[0];
+
+  it("默认为内置预设、跟随最新（提交时省略）；选择预设与固定的版本后提交带 prompt，并按提供方记住", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+    });
+    const { db, dialog, user } = await openDialog({ seedRemote: true });
+    const user1 = db.prompts.list(null).find((p) => !p.builtin);
+    if (!user1) throw new Error("no seeded preset");
+    expect(presetSelect(dialog).value).toBe(BUILTIN);
+    // 内置预设只有一个版本：版本不可选
+    expect(versionSelect(dialog)).toBeDisabled();
+    expect(
+      within(presetSelect(dialog))
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual([t.annotateDialog.promptBuiltin("默认"), "详细描述"]);
+
+    await user.selectOptions(presetSelect(dialog), user1.preset_id);
+    expect(versionSelect(dialog)).toBeEnabled();
+    expect(
+      within(versionSelect(dialog))
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual([t.annotateDialog.promptLatest(3), "v3", "v2", "v1"]);
+    await user.selectOptions(versionSelect(dialog), "2");
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    expect(descriptionRun(rec)).toMatchObject({
+      type: "description",
+      provider: HUB,
+      prompt: { preset: user1.preset_id, version: 2 },
+    });
+    expect(
+      JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null").description.prompts,
+    ).toEqual({ [HUB]: { preset: user1.preset_id, version: 2 } });
+  });
+
+  it("换提供方时换成该提供方记住的提示词；记住的预设已不存在时回到内置预设，提交时省略 prompt", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = VLM;
+      p.description.prompts = {
+        [VLM]: { preset: "01JZZZZZZZZZZZZZZZZZZZZZZZ", version: 1 },
+        [HUB]: { preset: BUILTIN, version: null },
+      };
+    });
+    const { db, dialog, user } = await openDialog({ seedRemote: true });
+    const seeded = db.prompts.list(null).find((p) => !p.builtin);
+    if (!seeded) throw new Error("no seeded preset");
+    expect(presetSelect(dialog).value).toBe(BUILTIN);
+    await user.selectOptions(presetSelect(dialog), seeded.preset_id);
+    expect(versionSelect(dialog).value).toBe("");
+
+    // 换到 HUB：它记住的是内置预设
+    const picker = within(dialog).getByRole("combobox", { name: t.annotateDialog.provider });
+    await user.click(picker);
+    await user.click(
+      within(within(dialog).getByRole("listbox")).getByRole("option", { name: /aster\/chat-70b/ }),
+    );
+    expect(presetSelect(dialog).value).toBe(BUILTIN);
+    // 换回 VLM：刚才的选择
+    await user.click(picker);
+    await user.click(
+      within(within(dialog).getByRole("listbox")).getByRole("option", { name: /vision-7b/ }),
+    );
+    expect(presetSelect(dialog).value).toBe(seeded.preset_id);
+
+    // 所选的预设在别处被删除：回到内置预设，提交时省略 prompt
+    act(() => db.prompts.delete(seeded.preset_id));
+    await waitFor(() => expect(presetSelect(dialog).value).toBe(BUILTIN));
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const run = descriptionRun(rec);
+    expect(run).toMatchObject({ type: "description", provider: VLM });
+    expect(run && "prompt" in run).toBe(false);
+  });
+
+  it("本机记住的值从 v1 迁移：参数保留，提示词为内置预设；保存时写 v2 并删去 v1", async () => {
+    const v1 = { ...defaultAnnotatePrefs(), v: 1, mode: "nl" } as Record<string, unknown>;
+    const { prompts: _prompts, ...description } = defaultAnnotatePrefs().description;
+    v1.description = { ...description, maxTerms: 12 };
+    localStorage.setItem(ANNOTATE_PREFS_V1_KEY, JSON.stringify(v1));
+    const { dialog } = await openDialog({ seedRemote: true });
+    expect(tab(dialog, "nl")).toHaveAttribute("aria-selected", "true");
+    expect(within(dialog).getByRole("spinbutton", { name: t.annotateDialog.maxTerms })).toHaveValue(
+      12,
+    );
+    expect(presetSelect(dialog).value).toBe(BUILTIN);
+    await waitFor(() => expect(localStorage.getItem(ANNOTATE_PREFS_V1_KEY)).toBeNull());
+    expect(JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null")).toMatchObject({
+      v: 2,
+      mode: "nl",
+      description: { maxTerms: 12, prompts: {} },
+    });
+  });
+
+  it("「管理」打开设置 · LLM 提示词并定位到所选的预设；提交时预设刚被删除（400）：提示、刷新列表并回到内置预设", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+    });
+    const { db, dialog, user } = await openDialog({ seedRemote: true });
+    const seeded = db.prompts.list(null).find((p) => !p.builtin);
+    if (!seeded) throw new Error("no seeded preset");
+    await user.selectOptions(presetSelect(dialog), seeded.preset_id);
+    await user.click(
+      within(dialog).getByRole("button", { name: t.annotateDialog.managePromptsLabel }),
+    );
+    const settings = await screen.findByRole("dialog", { name: t.settings.sections.prompts });
+    const item = await within(settings).findByRole("button", { name: /详细描述/ });
+    expect(item).toHaveAttribute("aria-current", "true");
+    act(() => ui.closeSettings());
+
+    // 提交的同时预设被删除（列表还没刷新）：服务端 400 指向 runs[0].prompt
+    server.use(
+      http.post(
+        "*/api/annotate",
+        () => {
+          db.prompts.delete(seeded.preset_id);
+        },
+        { once: true },
+      ),
+    );
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.promptGone);
+    expect(screen.getByRole("dialog", { name: t.annotateDialog.title(2) })).toBeInTheDocument();
+    // 列表刷新：预设已不在，选择回到内置预设
+    await waitFor(() =>
+      expect(
+        within(presetSelect(dialog))
+          .getAllByRole("option")
+          .map((o) => (o as HTMLOptionElement).value),
+      ).toEqual([BUILTIN]),
+    );
+    expect(presetSelect(dialog).value).toBe(BUILTIN);
+    // 再次提交：省略 prompt
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const runs = rec.requests
+      .filter((r) => r.path === "/api/annotate")
+      .map((r) => (r.body as AnnotateRequest).runs[0]);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toMatchObject({ prompt: { preset: seeded.preset_id, version: null } });
+    expect(runs[1] && "prompt" in runs[1]).toBe(false);
+  });
+
+  it("提示词预设读取失败：弹窗照常可用，画面描述只提供内置预设并说明；其它模式不受影响；记住的选择不清除", async () => {
+    const remembered = { preset: "01JZZZZZZZZZZZZZZZZZZZZZZZ", version: 2 };
+    storePrefs((p) => {
+      p.mode = "tags";
+      p.description.provider = VLM;
+      p.description.prompts = { [VLM]: remembered };
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true }, () =>
+      server.use(
+        http.get("*/api/prompts", () =>
+          HttpResponse.json({ error: { code: "internal", message: "boom" } }, { status: 500 }),
+        ),
+      ),
+    );
+    // 画面词条：与平常一样
+    expect(tab(dialog, "tags")).toHaveAttribute("aria-selected", "true");
+    expect(within(dialog).queryByText(t.annotateDialog.promptsLoadFailed)).toBeNull();
+    expect(runButton(dialog)).toBeEnabled();
+
+    // 画面描述：只有内置预设，提示词一行说明读取失败
+    await user.click(tab(dialog, "nl"));
+    expect(
+      within(presetSelect(dialog))
+        .getAllByRole("option")
+        .map((o) => [(o as HTMLOptionElement).value, o.textContent]),
+    ).toEqual([[BUILTIN, t.annotateDialog.promptBuiltin("默认")]]);
+    expect(within(dialog).getByText(t.annotateDialog.promptsLoadFailed)).toBeInTheDocument();
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const run = descriptionRun(rec);
+    expect(run).toMatchObject({ type: "description", provider: VLM });
+    expect(run && "prompt" in run).toBe(false);
+    expect(
+      JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null").description.prompts,
+    ).toEqual({ [VLM]: remembered });
+  });
+
+  it("记住的提示词超过上限时保留最近使用的提供方", async () => {
+    const old = (i: number) => `llm:old-${i}/m`;
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = VLM;
+      const prompts: Record<string, PromptRef> = {};
+      for (let i = 0; i < 64; i++) prompts[old(i)] = { preset: BUILTIN, version: null };
+      prompts[HUB] = { preset: BUILTIN, version: null };
+      p.description.prompts = prompts;
+    });
+    const { db, dialog, user } = await openDialog({ seedRemote: true });
+    const seeded = db.prompts.list(null).find((p) => !p.builtin);
+    if (!seeded) throw new Error("no seeded preset");
+    await user.selectOptions(presetSelect(dialog), seeded.preset_id);
+    await waitFor(() => {
+      const saved = Object.keys(
+        JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null").description.prompts,
+      );
+      expect(saved).toHaveLength(64);
+      expect(saved.slice(-2)).toEqual([HUB, VLM]);
+      expect(saved).not.toContain(old(0));
+      expect(saved).not.toContain(old(1));
+    });
   });
 });

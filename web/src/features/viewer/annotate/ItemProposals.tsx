@@ -1,10 +1,10 @@
 // 区域条目提议：每个提议一张虚线卡片，逐条接受或拒绝；行为虚线（标签、查询文字、score、OCR 原文），
 // 悬停或聚焦一行时画布上对应的虚线框加粗。卡片底部是信号：未定位的词条、丢弃的框、出错与未发送的查询。
-import { Check, X } from "lucide-react";
+import { Check, ScrollText, X } from "lucide-react";
 import { useId } from "react";
 import { useAnnotators } from "../../../api/annotation";
 import type { ItemsProposal, TermBrief } from "../../../api/types";
-import { cx } from "../../../components/ui";
+import { cx, IconButton } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import { annotatorLabel } from "../../../lib/annotators";
 import { useDisplayName } from "../../../lib/displayName";
@@ -23,6 +23,7 @@ export function ItemProposalCard({
   onAccept,
   onReject,
   onHighlight,
+  onCalls,
 }: {
   provider: string;
   proposal: ItemsProposal | null;
@@ -33,6 +34,8 @@ export function ItemProposalCard({
   onAccept: (e: ItemEntry) => void;
   onReject: (e: ItemEntry) => void;
   onHighlight: (id: string | null) => void;
+  /** 打开产生这条提议的调用记录 */
+  onCalls?: () => void;
 }) {
   const ids = useId();
   const annotators = useAnnotators();
@@ -48,6 +51,16 @@ export function ItemProposalCard({
           {t.itemProposal.title}
         </h4>
         <span className={s.proposalProvider}>{annotatorLabel(a ?? { provider, model: null })}</span>
+        {onCalls ? (
+          <IconButton
+            size="sm"
+            label={t.itemProposal.calls}
+            className={s.proposalCalls}
+            onClick={onCalls}
+          >
+            <ScrollText />
+          </IconButton>
+        ) : null}
       </header>
       {entries.length > 0 ? (
         <ul className={s.itemList} aria-labelledby={`${ids}-title`}>

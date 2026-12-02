@@ -590,6 +590,9 @@ export const zh = {
     promptPreset: "提示词预设",
     promptVersion: "提示词版本",
     promptBuiltin: (name: string) => `${name}（内置）`,
+    /** 预设列表读取失败时内置预设的名称（与服务端内置预设的名称一致） */
+    promptBuiltinName: "默认",
+    promptsLoadFailed: "提示词预设读取失败，只能使用内置预设",
     promptLatest: (version: number) => `最新（v${version}）`,
     promptVersionOption: (version: number) => `v${version}`,
     managePrompts: "管理",

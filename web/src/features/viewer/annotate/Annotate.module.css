@@ -756,6 +756,32 @@
   font-size: var(--font-size-xs);
 }
 
+.proposalCalls {
+  margin-left: auto;
+}
+
+/* 提议的 NL 生成时所用的提示词 */
+.proposalPrompt {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.proposalPromptLabel {
+  color: var(--text-tertiary);
+}
+
+.proposalPromptLabel::after {
+  content: "：";
+}
+
+.proposalPromptValue {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .gateRow {
   display: flex;
   flex-wrap: wrap;

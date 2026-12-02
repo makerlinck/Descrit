@@ -3,7 +3,8 @@
 // - 提供方只来自 /api/annotators（是否可用、是否缺少凭据），WD14 模型来自 /api/models；结果的去向按 /api/settings 的自动填充推算；
 // - 依赖的数据都加载完之后才建立表单：模式与参数在打开时由本机记住的值得出（annotatePrefs），之后只随用户的操作变化；
 //   记住的提供方不存在时回到第一个可用的；
-// - 提交时的 409（模型、LLM 或区域提供方不可用）在弹窗内显示并给出设置的入口，直到换了提供方，或刷新后的列表显示它可用。
+// - 提交时的 409（模型、LLM 或区域提供方不可用）在弹窗内显示并给出设置的入口，直到换了提供方，或刷新后的列表显示它可用；
+// - 画面描述的提示词：预设与版本（跟随最新或固定的版本），按 LLM 提供方记住上次的选择；记住的预设已不存在时回到内置预设。
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -42,11 +43,15 @@ import {
   useModels,
   useSettings,
 } from "../../api/annotation";
+import { ApiRequestError } from "../../api/client";
+import { promptKeys, usePromptPresets } from "../../api/prompts";
 import type {
   Annotator,
   AnnotatorRun,
   Settings as AppSettings,
   Model,
+  PromptPresetSummary,
+  PromptRef,
   Selection,
 } from "../../api/types";
 import { showToast } from "../../components/toast";
@@ -56,6 +61,7 @@ import { t } from "../../i18n/zh";
 import { annotatorLabel, llmProviderName, regionProviderName } from "../../lib/annotators";
 import { formatCount } from "../../lib/format";
 import { modLabel } from "../../lib/keys";
+import { DESCRIPTION_PURPOSE, promptForRun, resolvePromptChoice } from "../../lib/prompts";
 import { type SettingsSection, ui } from "../../shell/uiStore";
 import s from "./AnnotateDialog.module.css";
 import {
@@ -75,6 +81,7 @@ import {
   loadAnnotatePrefs,
   MAX_CUSTOM_QUERIES,
   normalizeQuery,
+  recentPrompts,
   saveAnnotatePrefs,
   type TaggerKind,
 } from "./annotatePrefs";
@@ -201,6 +208,7 @@ function AnnotateDialogBody({
   const models = useModels();
   const annotators = useAnnotators();
   const settings = useSettings();
+  const presets = usePromptPresets();
   // 只在打开时读一次
   const [prefs] = useState(loadAnnotatePrefs);
   // 表单在数据加载完之后才出现：之前焦点先放在弹窗上，表单出现时移到选中的模式
@@ -239,7 +247,11 @@ function AnnotateDialogBody({
             </IconButton>
           </div>
         </header>
-        {models.data && annotators.data && settings.data ? (
+        {/* 提示词预设读取失败（第一次失败即可，重试在后台继续）不挡住弹窗：只提供内置预设 */}
+        {models.data &&
+        annotators.data &&
+        settings.data &&
+        (presets.data !== undefined || presets.failureCount > 0) ? (
           <AnnotateForm
             prefs={prefs}
             selection={selection}
@@ -250,6 +262,7 @@ function AnnotateDialogBody({
             annotators={annotators.data}
             annotatorsUpdatedAt={annotators.dataUpdatedAt}
             settings={settings.data}
+            presets={presets.data ?? null}
             onClose={onClose}
           />
         ) : (
@@ -280,6 +293,7 @@ function AnnotateForm({
   annotators,
   annotatorsUpdatedAt,
   settings,
+  presets,
   onClose,
 }: {
   prefs: AnnotatePrefs;
@@ -291,6 +305,8 @@ function AnnotateForm({
   annotators: Annotator[];
   annotatorsUpdatedAt: number;
   settings: AppSettings;
+  /** null：读取失败（只提供内置预设，记住的选择不清除） */
+  presets: PromptPresetSummary[] | null;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -308,6 +324,11 @@ function AnnotateForm({
     () => annotators.filter((a) => a.provider.startsWith("llm:")),
     [annotators],
   );
+  const descPresets = useMemo(
+    () => (presets ?? []).filter((p) => p.purpose === DESCRIPTION_PURPOSE),
+    [presets],
+  );
+  const presetsFailed = presets === null;
 
   // 打开时由记住的值与数据得出；之后只随用户的操作变化
   const [mode, setMode] = useState<AnnotateMode>(prefs.mode);
@@ -337,6 +358,18 @@ function AnnotateForm({
     description: true,
   });
   const [conflict, setConflict] = useState<AnnotateConflict | null>(null);
+  /** 各 LLM 提供方所选的提示词（用户的选择）；当前的选择按刷新后的预设列表核对（已删除的回到内置预设） */
+  const [promptMap, setPromptMap] = useState<Record<string, PromptRef>>(
+    () => prefs.description.prompts,
+  );
+  const promptChoice = resolvePromptChoice(
+    desc.provider ? promptMap[desc.provider] : null,
+    descPresets,
+  );
+  const choosePrompt = (choice: PromptRef) => {
+    const provider = desc.provider;
+    if (provider) setPromptMap((m) => ({ ...m, [provider]: choice }));
+  };
 
   // 选中的提供方或模型在刷新后的列表中已不存在：回到第一个可用的（只在列表变化时修正）
   useEffect(() => {
@@ -363,10 +396,18 @@ function AnnotateForm({
     }));
   }, [wd14, tagger.modelId]);
 
-  // 记住模式与参数
+  // 记住模式与参数（提示词只记仍存在的预设；列表读取失败时原样保留）
   useEffect(() => {
+    const kept: Record<string, PromptRef> = {};
+    for (const [provider, choice] of Object.entries(promptMap)) {
+      if (presetsFailed) kept[provider] = choice;
+      else if (descPresets.some((p) => p.preset_id === choice.preset)) {
+        kept[provider] = resolvePromptChoice(choice, descPresets);
+      }
+    }
+    const prompts = recentPrompts(kept, desc.provider);
     saveAnnotatePrefs({
-      v: 1,
+      v: 2,
       mode,
       steps,
       tagger: {
@@ -389,9 +430,10 @@ function AnnotateForm({
         otherGeneral: desc.otherGeneral,
         regions: desc.regions,
         maxTerms: parseCount(desc.maxTerms, 0, 128) ?? 48,
+        prompts,
       },
     });
-  }, [mode, steps, tagger, region, desc]);
+  }, [mode, steps, tagger, region, desc, promptMap, descPresets, presetsFailed]);
 
   // ---------- 可用性 ----------
 
@@ -473,6 +515,7 @@ function AnnotateForm({
               regions: desc.regions,
             },
             max_reference_terms: maxTerms,
+            ...(promptForRun(promptChoice) ? { prompt: promptForRun(promptChoice) } : {}),
           }
         : null,
   };
@@ -503,6 +546,13 @@ function AnnotateForm({
           onClose();
         },
         onError: (e) => {
+          // 所选的提示词预设或版本在提交前已被删除：刷新列表（选择回到内置预设）
+          const path = e instanceof ApiRequestError ? e.details?.path : undefined;
+          if (typeof path === "string" && /^runs\[\d+\]\.prompt/.test(path)) {
+            showToast({ kind: "error", title: t.annotateDialog.promptGone });
+            void qc.invalidateQueries({ queryKey: promptKeys.list });
+            return;
+          }
           const c = annotateConflict(e, (code) => sent[code]);
           if (!c) {
             showToast({ kind: "error", title: annotateErrorText(e) });
@@ -919,6 +969,70 @@ function AnnotateForm({
     );
   };
 
+  /** 提示词：预设、版本（最新或固定的 vN）与「管理」（设置 · LLM 提示词，定位到所选的预设） */
+  const promptControl = (off: boolean) => {
+    const sel = descPresets.find((p) => p.preset_id === promptChoice.preset);
+    const latest = sel?.latest.version ?? 1;
+    return (
+      <span className={cx(s.inline, s.wrap)}>
+        <select
+          className={cx(u.select, s.promptSelect)}
+          aria-label={t.annotateDialog.promptPreset}
+          value={promptChoice.preset}
+          disabled={off}
+          onChange={(e) => choosePrompt({ preset: e.target.value, version: null })}
+        >
+          {descPresets.map((p) => (
+            <option key={p.preset_id} value={p.preset_id}>
+              {p.builtin ? t.annotateDialog.promptBuiltin(p.name) : p.name}
+            </option>
+          ))}
+          {/* 列表没有内置预设（读取失败）：仍可以用它 */}
+          {sel ? null : (
+            <option value={promptChoice.preset}>
+              {t.annotateDialog.promptBuiltin(t.annotateDialog.promptBuiltinName)}
+            </option>
+          )}
+        </select>
+        <select
+          className={cx(u.select, s.versionSelect)}
+          aria-label={t.annotateDialog.promptVersion}
+          value={promptChoice.version === null ? "" : String(promptChoice.version)}
+          // 内置预设只有一个版本，随程序更新
+          disabled={off || !sel || sel.builtin}
+          onChange={(e) =>
+            choosePrompt({
+              preset: promptChoice.preset,
+              version: e.target.value === "" ? null : Number(e.target.value),
+            })
+          }
+        >
+          <option value="">{t.annotateDialog.promptLatest(latest)}</option>
+          {Array.from({ length: latest }, (_, i) => latest - i).map((v) => (
+            <option key={v} value={String(v)}>
+              {t.annotateDialog.promptVersionOption(v)}
+            </option>
+          ))}
+        </select>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Settings />}
+          aria-label={t.annotateDialog.managePromptsLabel}
+          onClick={() => ui.openSettings("prompts", promptChoice.preset)}
+        >
+          {t.annotateDialog.managePrompts}
+        </Button>
+        {presetsFailed ? (
+          <span className={cx(s.problem, s.problemMuted)} role="note">
+            <CircleAlert aria-hidden="true" />
+            {t.annotateDialog.promptsLoadFailed}
+          </span>
+        ) : null}
+      </span>
+    );
+  };
+
   const descFields = (compact: boolean) => {
     const off = avail.description.state === "none";
     const flag = (key: "character" | "localizable" | "otherGeneral") => (
@@ -938,6 +1052,9 @@ function AnnotateForm({
             {providerControl("description", false)}
           </Row>
         )}
+        <Row compact={compact} label={t.annotateDialog.prompt} labelId={`${ids}-prompt-label`}>
+          {promptControl(off)}
+        </Row>
         <Row compact={compact} label={t.annotateDialog.termRefs} group>
           <span className={s.checks}>
             {flag("character")}

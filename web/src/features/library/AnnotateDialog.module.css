@@ -195,8 +195,23 @@
   gap: var(--space-3);
 }
 
+.wrap {
+  flex-wrap: wrap;
+}
+
 .modelSelect {
   min-width: 300px;
+  font-family: var(--font-mono);
+}
+
+/* 提示词：预设名可能较长，版本只是 vN */
+.promptSelect {
+  min-width: 200px;
+  max-width: 280px;
+}
+
+.versionSelect {
+  min-width: 96px;
   font-family: var(--font-mono);
 }
 

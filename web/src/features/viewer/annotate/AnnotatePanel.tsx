@@ -28,6 +28,7 @@ import {
 } from "../../../lib/draft";
 import { modLabel } from "../../../lib/keys";
 import { lookTerm } from "../../../lib/termCache";
+import { ui } from "../../../shell/uiStore";
 import s from "./Annotate.module.css";
 import { ItemList, RatingControl } from "./AnnotateSections";
 import { type ItemEntry, ItemProposalCard } from "./ItemProposals";
@@ -288,6 +289,17 @@ export function AnnotatePanel({
             terms={terms}
             onAccept={() => onDraft((d) => acceptEntry(d, e))}
             onReject={() => onDraft((d) => rejectEntry(d, e))}
+            onCalls={
+              e.provider.startsWith("llm:")
+                ? () =>
+                    ui.openCalls({
+                      kind: "proposal",
+                      assetId: baseline.asset_id,
+                      proposalId: e.proposalId,
+                      step: "description",
+                    })
+                : undefined
+            }
           />
         ))}
         <NlEditor
@@ -364,6 +376,17 @@ export function AnnotatePanel({
               entries={entries}
               terms={terms}
               highlightId={highlightId}
+              onCalls={
+                entries[0]?.provider.startsWith("region:")
+                  ? () =>
+                      ui.openCalls({
+                        kind: "proposal",
+                        assetId: baseline.asset_id,
+                        proposalId,
+                        step: "region",
+                      })
+                  : undefined
+              }
               onAccept={(e) => {
                 onHighlightItem(null);
                 onDraft((d) => acceptEntry(d, e));

@@ -4,7 +4,7 @@
 //   model 实线、surface 点线、human 双线，不只靠颜色区分；
 // - 输入法组合期间按组合开始前的文字与链接平移（草稿中的文字与链接始终一致），但不记撤销步；
 //   组合结束时把整个组合记为一步，撤销回到组合开始前。
-import { Bot, Check, Link2, Trash2, Type, Undo2, User, X } from "lucide-react";
+import { Bot, Check, Link2, ScrollText, Trash2, Type, Undo2, User, X } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -25,7 +25,7 @@ import type {
   NlProposal,
   TermBrief,
 } from "../../../api/types";
-import { Button, cx, uiStyles as u } from "../../../components/ui";
+import { Button, cx, IconButton, uiStyles as u } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import { annotatorLabel } from "../../../lib/annotators";
 import { wordDiff } from "../../../lib/conflictDiff";
@@ -34,6 +34,7 @@ import type { DraftEntry } from "../../../lib/draft";
 import { formatCount } from "../../../lib/format";
 import { modLabel } from "../../../lib/keys";
 import { addLink, type LinkNode, linkTree, shiftLinks, trimSpan } from "../../../lib/nlLinks";
+import { shortSha } from "../../../lib/prompts";
 import { lookTerm } from "../../../lib/termCache";
 import s from "./Annotate.module.css";
 
@@ -545,6 +546,7 @@ export function NlProposalCard({
   terms,
   onAccept,
   onReject,
+  onCalls,
 }: {
   entry: DraftEntry & { kind: "nl" };
   proposal: NlProposal | null;
@@ -553,6 +555,8 @@ export function NlProposalCard({
   terms: ReadonlyMap<string, TermBrief>;
   onAccept: () => void;
   onReject: () => void;
+  /** 打开产生这条提议的调用记录（远程提供方的提议） */
+  onCalls?: () => void;
 }) {
   const ids = useId();
   const annotators = useAnnotators();
@@ -560,6 +564,8 @@ export function NlProposalCard({
   const a = annotators.data?.find((x) => x.provider === entry.provider);
   const provider = annotatorLabel(a ?? { provider: entry.provider, model: null });
   const sig = proposal?.signals ?? null;
+  // 生成时所用的提示词：预设已被删除（名称为 null）时以正文哈希的前 8 位代替名称；旧的提议没有这个字段
+  const prompt = proposal?.prompt;
   const failed = sig?.gate.checks.filter((c) => !c.passed) ?? [];
   const drop = sig?.links_dropped;
   const dropTotal = drop ? drop.unaligned + drop.unresolved + drop.crossing : 0;
@@ -585,7 +591,28 @@ export function NlProposalCard({
           {t.nlProposal.title}
         </h4>
         <span className={s.proposalProvider}>{provider}</span>
+        {onCalls ? (
+          <IconButton
+            size="sm"
+            label={t.nlProposal.calls}
+            className={s.proposalCalls}
+            onClick={onCalls}
+          >
+            <ScrollText />
+          </IconButton>
+        ) : null}
       </header>
+      {prompt ? (
+        <div className={s.proposalPrompt} data-prompt={prompt.preset}>
+          <span className={s.proposalPromptLabel}>{t.nlProposal.prompt}</span>
+          <span
+            className={s.proposalPromptValue}
+            title={`${prompt.sha256} · ${prompt.prompt_version}`}
+          >
+            {t.nlProposal.promptLabel(prompt.name ?? shortSha(prompt.sha256), prompt.version)}
+          </span>
+        </div>
+      ) : null}
       {sig ? (
         <div className={s.gateRow}>
           <span id={`${ids}-gate`} className={s.gateLabel}>
