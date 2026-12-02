@@ -6,6 +6,16 @@ Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[wo
 
 ## [Unreleased]
 
+### 新增（联调反馈）
+
+- 标注模式中选中一个区域条目（或高亮一个区域提议）时，暗化框外的画面；暗化程度按主题分别设置（`--overlay-dim`）。
+- `contrib/region-adapters/grounding-dino/`：Grounding DINO 的区域提供方参考适配器（transformers 4.57.1，开放词汇检测，框带模型给出的分数；不读文字，读原文请用 LocateAnything）。两个适配器共用协议层 `contrib/region-adapters/common/region_server.py`。
+
+### 修正（联调反馈）
+
+- LocateAnything 适配器：模型没有找到时的回答 `<box>None</box>` 不再被当作查询出错（为 `empty`）；`ground_multi` 回显的查询短语不再被当作水印的原文。
+- 契约：区域条目的分数不要求校准，只用于显示，不参与筛选或自动接受。
+
 ### 新增（M4 · 采集）
 
 - 远程提供方：设置中新增 LLM 提供方（OpenAI 兼容与 Anthropic 两种协议；一个提供方下可以获取模型列表、启用多个模型并分别设置结构化输出方式、图像长边、最大输出 token 与 revision，可逐个测试）与区域提供方（新协议 `descrit.region.v1`，见 `contracts/region-provider.yaml`）。每个提供方一个先进先出的并发上限；可重试的状态自动退避重试，遵从 `Retry-After`（上限 30 秒）与 Anthropic 的 `x-should-retry`。
