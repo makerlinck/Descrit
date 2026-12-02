@@ -45,12 +45,15 @@ impl fmt::Display for Secret {
 pub type Cancel = Arc<AtomicBool>;
 
 /// 并发上限的归属：同一 `key` 的请求共用一个先进先出的信号量，许可数为 `permits`。
-/// `permits` 与登记的不同时（修改了提供方的并发数），从下一个请求起使用新的信号量，在途的请求不受影响。
+/// 请求的 `version` 新于登记的、且 `permits` 不同时（修改了提供方的并发数），从这个请求起使用新的信号量，
+/// 在途的请求不受影响；`version` 不比登记的新时沿用登记的信号量（较早的配置快照不会把它改回去）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Limiter {
     /// 如 `llm:<提供方名>`、`region:<提供方名>`
     pub key: String,
     pub permits: u32,
+    /// 配置的版本，越新越大（提供方的 updated_at，毫秒）
+    pub version: i64,
 }
 
 /// 一个 LLM 端点（提供方的连接参数）。

@@ -9,10 +9,16 @@ mod fs;
 mod issue;
 mod media;
 mod reference;
+mod remote;
 mod schema;
+mod secrets;
 mod sqlite;
 
 pub use fs::{FsCas, FsFiles, FsStaging, canonicalize};
 pub use media::ImageThumbnailer;
 pub use schema::{DB_FILE, LOCK_FILE, OpenError, SCHEMA_VERSION};
+pub use secrets::{
+    FileSecrets, KeySource, SECRET_KEY_ENV, SECRET_KEY_FILE, SECRETS_FILE, SecretKey,
+    SecretsOpenError, open_data_dir_secrets,
+};
 pub use sqlite::SqliteStore;

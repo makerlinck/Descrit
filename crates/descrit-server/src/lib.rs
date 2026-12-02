@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use descrit_api::{ApiConfig, ApiState};
 use descrit_runtime::{
     DEFAULT_SESSION_IDLE_MINUTES, FetchSettings, FileConfig, MlSettings, Runtime, RuntimeOptions,
-    SESSION_IDLE_MINUTES, SchedulerConfig, SchedulerHandle, default_data_dir,
+    SESSION_IDLE_MINUTES, SchedulerConfig, SchedulerHandle, SecretKeyConfig, default_data_dir,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -121,6 +121,8 @@ pub struct Settings {
     /// 出站网络（代理）与自动获取的来源
     pub fetch: FetchSettings,
     pub models: Option<ModelsOverride>,
+    /// 凭据文件的密钥（环境变量 DESCRIT_SECRET_KEY 优先于配置文件的 secret_key_file）
+    pub secret_key: SecretKeyConfig,
 }
 
 impl Settings {
@@ -180,6 +182,7 @@ impl Settings {
         let fetch = FetchSettings::resolve(&file.net, &file.fetch, hf_endpoint.as_deref())?;
         Ok(Self {
             fetch,
+            secret_key: SecretKeyConfig::from_env(file.secret_key_file.clone()),
             session_idle: Duration::from_secs(idle * 60),
             session_sweep: descrit_api::DEFAULT_SESSION_SWEEP,
             ml,
@@ -322,6 +325,7 @@ fn runtime_options(settings: &Settings) -> RuntimeOptions {
         ml: settings.ml.clone(),
         fetch: settings.fetch.clone(),
         models: settings.models.as_ref().map(|m| m.0.clone()),
+        secret_key: settings.secret_key.clone(),
     }
 }
 

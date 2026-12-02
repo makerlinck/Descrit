@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use descrit_domain::{
     AssetId, AutofillSettings, BaselineDocument, EntryOp, EntryValue, EquivalenceGroupId,
-    NlVerdict, ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating, RatingScores,
-    ReferenceCategory, ReferenceSize, ReviewState, RevisionAction, TermCategory, TermId, Timestamp,
-    VocabularyId, near_key, traits_from_column,
+    NlGateSettings, NlVerdict, ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating,
+    RatingScores, ReferenceCategory, ReferenceSize, ReviewState, RevisionAction, TermCategory,
+    TermId, Timestamp, VocabularyId, near_key, traits_from_column,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -28,6 +28,8 @@ pub const REVISION_PAGE_MAX: u32 = 200;
 pub const PROPOSAL_LIST_MAX: usize = 100;
 /// `settings` 表中自动填充来源的键（与 app 一致）。
 const AUTOFILL_KEY: &str = "autofill";
+/// `settings` 表中 NL 门槛的键（与 descrit-app 的 `NL_GATE_KEY` 相同）。
+const NL_GATE_KEY: &str = "nl_gate";
 
 fn conversion(msg: impl std::fmt::Display) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -46,11 +48,12 @@ fn category(s: &str) -> rusqlite::Result<TermCategory> {
 }
 
 /// `TermBrief` 的列（词条表别名为 `t`）。
-pub(crate) const BRIEF: &str = "t.term_id, t.name, t.category, t.traits, t.deprecated";
+pub(crate) const BRIEF: &str =
+    "t.term_id, t.name, t.category, t.traits, t.deprecated, t.localizable";
 /// `BRIEF` 的列数。
-pub(crate) const BRIEF_LEN: usize = 5;
+pub(crate) const BRIEF_LEN: usize = 6;
 
-/// `BRIEF` 的五列。
+/// `BRIEF` 的六列。
 pub(crate) fn brief_from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<TermBrief> {
     let cat: String = r.get(at + 2)?;
     let traits: String = r.get(at + 3)?;
@@ -60,6 +63,7 @@ pub(crate) fn brief_from_row(r: &Row<'_>, at: usize) -> rusqlite::Result<TermBri
         category: category(&cat)?,
         traits: traits_from_column(&traits),
         deprecated: r.get(at + 4)?,
+        localizable: r.get(at + 5)?,
     })
 }
 
@@ -140,6 +144,7 @@ struct TermConditions<'a> {
     in_use: bool,
     include_deprecated: bool,
     categories: &'a [TermCategory],
+    localizable: Option<bool>,
 }
 
 impl TermConditions<'_> {
@@ -152,6 +157,13 @@ impl TermConditions<'_> {
         }
         if !self.include_deprecated {
             sql.push_str(" AND t.deprecated = 0");
+        }
+        if let Some(l) = self.localizable {
+            sql.push_str(if l {
+                " AND t.localizable = 1"
+            } else {
+                " AND t.localizable = 0"
+            });
         }
         sql
     }
@@ -225,7 +237,7 @@ impl Matches<'_> {
                 &filter_equivalent,
             ));
         }
-        sql.push_str(" ORDER BY 6 DESC, 2 ASC, 11 ASC, 7 ASC, 8 ASC");
+        sql.push_str(" ORDER BY 7 DESC, 2 ASC, 12 ASC, 8 ASC, 9 ASC");
         let mut st = conn.prepare_cached(&sql)?;
         let mut rows = st.query(params_from_iter(params.iter()))?;
         while self.out.len() < self.limit {
@@ -255,6 +267,7 @@ impl Matches<'_> {
                 category: brief.category,
                 traits: brief.traits,
                 deprecated: brief.deprecated,
+                localizable: brief.localizable,
                 entity: entity_ref(r, BRIEF_LEN + 6)?,
                 usage: r.get::<_, i64>(BRIEF_LEN)? as u64,
                 matched_alias: r.get(BRIEF_LEN + 1)?,
@@ -300,6 +313,8 @@ pub struct TermListQuery<'a> {
     pub sort: TermSort,
     pub include_deprecated: bool,
     pub categories: &'a [TermCategory],
+    /// 只返回 localizable 等于该值的词条
+    pub localizable: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<&'a str>,
 }
@@ -552,6 +567,7 @@ impl Queries {
             in_use: p.in_use,
             include_deprecated: p.include_deprecated,
             categories: p.categories,
+            localizable: p.localizable,
         };
         if let Some(q) = p.q {
             if p.contains.is_some() {
@@ -675,6 +691,7 @@ impl Queries {
                         category: b.category,
                         traits: b.traits,
                         deprecated: b.deprecated,
+                        localizable: b.localizable,
                         entity: entity_ref(r, BRIEF_LEN + 2)?,
                         usage: r.get::<_, i64>(BRIEF_LEN)? as u64,
                         matched_alias: r.get(BRIEF_LEN + 1)?,
@@ -704,7 +721,8 @@ impl Queries {
         self.with(|conn| {
             let row = conn
                 .prepare_cached(&format!(
-                    "SELECT {BRIEF}, t.usage_count, t.replaced_by, t.mirror_of, e.entity_id, e.kind, e.name
+                    "SELECT {BRIEF}, t.usage_count, t.replaced_by, t.mirror_of, e.entity_id, e.kind, e.name,
+                            t.localizable_manual
                      FROM terms t LEFT JOIN entities e ON e.entity_id = t.entity_id WHERE t.term_id = ?1"
                 ))?
                 .query_row([id.0], |r| {
@@ -714,10 +732,11 @@ impl Queries {
                         r.get::<_, Option<i64>>(BRIEF_LEN + 1)?,
                         r.get::<_, Option<i64>>(BRIEF_LEN + 2)?,
                         entity_ref(r, BRIEF_LEN + 3)?,
+                        r.get::<_, bool>(BRIEF_LEN + 6)?,
                     ))
                 })
                 .optional()?;
-            let Some((brief, usage, replaced_by, mirror_of, entity)) = row else {
+            let Some((brief, usage, replaced_by, mirror_of, entity, localizable_manual)) = row else {
                 return Ok(None);
             };
             let aliases = conn
@@ -756,6 +775,8 @@ impl Queries {
                 entity,
                 equivalence,
                 usage,
+                localizable: brief.localizable,
+                localizable_manual,
             }))
         })
     }
@@ -1021,15 +1042,21 @@ impl Queries {
     /// 服务端保存的设置；没有保存过时为默认值。
     pub fn settings(&self) -> QueryResult<SettingsView> {
         self.with(|conn| {
-            let json: Option<String> = conn
-                .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
-                .query_row([AUTOFILL_KEY], |r| r.get(0))
-                .optional()?;
-            let autofill = match json {
+            let read = |key: &str| -> QueryResult<Option<String>> {
+                Ok(conn
+                    .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+                    .query_row([key], |r| r.get(0))
+                    .optional()?)
+            };
+            let autofill = match read(AUTOFILL_KEY)? {
                 Some(j) => serde_json::from_str::<AutofillSettings>(&j).map_err(data_err)?,
                 None => AutofillSettings::default(),
             };
-            Ok(SettingsView { autofill })
+            let nl_gate = match read(NL_GATE_KEY)? {
+                Some(j) => serde_json::from_str::<NlGateSettings>(&j).map_err(data_err)?,
+                None => NlGateSettings::default(),
+            };
+            Ok(SettingsView { autofill, nl_gate })
         })
     }
 

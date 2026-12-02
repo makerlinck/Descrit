@@ -22,3 +22,7 @@ thiserror.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 whatlang.workspace = true
+
+[dev-dependencies]
+# 凭据的明文不进日志的测试：捕获日志输出
+tracing-subscriber.workspace = true

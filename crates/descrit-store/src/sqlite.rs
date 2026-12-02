@@ -908,6 +908,10 @@ impl Tx for SqliteTx<'_> {
         an::update_term(&self.conn, id, category, traits)
     }
 
+    fn set_term_localizable(&mut self, id: TermId, value: Option<bool>) -> StoreResult<()> {
+        an::set_term_localizable(&self.conn, id, value)
+    }
+
     fn term_aliases(&mut self, id: TermId) -> StoreResult<Vec<String>> {
         an::term_aliases(&self.conn, id)
     }
@@ -1263,6 +1267,44 @@ impl Tx for SqliteTx<'_> {
 
     fn set_setting(&mut self, key: &str, value_json: &str) -> StoreResult<()> {
         an::set_setting(&self.conn, key, value_json)
+    }
+
+    fn llm_providers(&mut self) -> StoreResult<Vec<descrit_app::LlmProviderRecord>> {
+        crate::remote::llm_providers(&self.conn)
+    }
+
+    fn llm_provider(&mut self, name: &str) -> StoreResult<Option<descrit_app::LlmProviderRecord>> {
+        crate::remote::llm_provider(&self.conn, name)
+    }
+
+    fn put_llm_provider(&mut self, provider: &descrit_app::LlmProviderRecord) -> StoreResult<()> {
+        crate::remote::put_llm_provider(&self.conn, provider)
+    }
+
+    fn delete_llm_provider(&mut self, name: &str) -> StoreResult<bool> {
+        crate::remote::delete_llm_provider(&self.conn, name)
+    }
+
+    fn region_providers(&mut self) -> StoreResult<Vec<descrit_app::RegionProviderRecord>> {
+        crate::remote::region_providers(&self.conn)
+    }
+
+    fn region_provider(
+        &mut self,
+        name: &str,
+    ) -> StoreResult<Option<descrit_app::RegionProviderRecord>> {
+        crate::remote::region_provider(&self.conn, name)
+    }
+
+    fn put_region_provider(
+        &mut self,
+        provider: &descrit_app::RegionProviderRecord,
+    ) -> StoreResult<()> {
+        crate::remote::put_region_provider(&self.conn, provider)
+    }
+
+    fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool> {
+        crate::remote::delete_region_provider(&self.conn, name)
     }
 }
 

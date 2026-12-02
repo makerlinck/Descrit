@@ -44,6 +44,10 @@ pub struct TermRecord {
     pub mirror_of: Option<TermId>,
     /// 本词条是其身份词条的实体
     pub entity: Option<EntityId>,
+    /// 可定位（画面中能框出来的东西）：人工设置的值，或默认规则的结果
+    pub localizable: bool,
+    /// localizable 是否由人设置（不随默认规则变化）
+    pub localizable_manual: bool,
 }
 
 impl TermRecord {
@@ -394,18 +398,22 @@ pub trait Tx: crate::DatasetTx {
     fn term_by_alias(&mut self, alias: &str) -> StoreResult<Option<TermRecord>>;
     /// 词条名或某个别名的近似键等于 `key` 的词条，以及命中的别名（通过词条名命中时为 None）。
     fn terms_by_near_key(&mut self, key: &str) -> StoreResult<Vec<(TermRecord, Option<String>)>>;
+    /// 新建词条；localizable 取默认规则（`descrit_domain::default_localizable`）的结果。
     fn insert_term(
         &mut self,
         name: &str,
         category: TermCategory,
         traits: &[TermTrait],
     ) -> StoreResult<TermId>;
+    /// 修改分类与特征；不是人工设置的 localizable 按默认规则重算。
     fn update_term(
         &mut self,
         id: TermId,
         category: TermCategory,
         traits: &[TermTrait],
     ) -> StoreResult<()>;
+    /// 设置可定位：`Some(v)` 为人工设置；None 回到默认规则（按当前分类与特征重算）。
+    fn set_term_localizable(&mut self, id: TermId, value: Option<bool>) -> StoreResult<()>;
     /// 词条的别名，按名称升序。
     fn term_aliases(&mut self, id: TermId) -> StoreResult<Vec<String>>;
     fn insert_alias(&mut self, alias: &str, term: TermId) -> StoreResult<()>;
@@ -624,6 +632,20 @@ pub trait Tx: crate::DatasetTx {
     // ---------- 设置 ----------
     fn setting(&mut self, key: &str) -> StoreResult<Option<String>>;
     fn set_setting(&mut self, key: &str, value_json: &str) -> StoreResult<()>;
+
+    // ---------- 远程提供方 ----------
+    /// 全部 LLM 提供方，按名称升序。
+    fn llm_providers(&mut self) -> StoreResult<Vec<crate::LlmProviderRecord>>;
+    fn llm_provider(&mut self, name: &str) -> StoreResult<Option<crate::LlmProviderRecord>>;
+    /// 新建或整体替换（按名称）。
+    fn put_llm_provider(&mut self, provider: &crate::LlmProviderRecord) -> StoreResult<()>;
+    /// 不存在时返回 false。
+    fn delete_llm_provider(&mut self, name: &str) -> StoreResult<bool>;
+    /// 全部区域提供方，按名称升序。
+    fn region_providers(&mut self) -> StoreResult<Vec<crate::RegionProviderRecord>>;
+    fn region_provider(&mut self, name: &str) -> StoreResult<Option<crate::RegionProviderRecord>>;
+    fn put_region_provider(&mut self, provider: &crate::RegionProviderRecord) -> StoreResult<()>;
+    fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool>;
 }
 
 /// 任务项的状态（`Tx::item_states`）。

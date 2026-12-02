@@ -17,6 +17,7 @@ descrit-app.workspace = true
 descrit-domain.workspace = true
 descrit-export.workspace = true
 descrit-jobs.workspace = true
+descrit-llm.workspace = true
 descrit-ml.workspace = true
 descrit-net.workspace = true
 descrit-query.workspace = true

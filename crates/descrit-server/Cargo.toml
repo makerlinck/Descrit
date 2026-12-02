@@ -26,6 +26,8 @@ tracing-subscriber.workspace = true
 # 假的推理端口（testing::FakeModels）：契约测试不依赖 ONNX Runtime
 descrit-app = { workspace = true, features = ["testing"] }
 descrit-domain.workspace = true
+# LLM 与区域提供方的 mock 服务器（只在本机，不访问任何真实服务）
+descrit-llm = { workspace = true, features = ["mock"] }
 descrit-ml.workspace = true
 # 测试用的 reqwest 客户端（预先配置 ring 加密后端，见 tests/common 的 `http_client`）
 descrit-net = { workspace = true, features = ["testing"] }

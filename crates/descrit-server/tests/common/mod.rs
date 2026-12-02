@@ -232,6 +232,7 @@ impl TestServer {
             ml: opts.ml,
             fetch: opts.fetch,
             models: opts.models.map(ModelsOverride),
+            secret_key: Default::default(),
         };
         let defaults = SchedulerConfig::default();
         let jobs = SchedulerConfig {

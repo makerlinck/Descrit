@@ -31,6 +31,8 @@ mod m2b_tests;
 mod m2b_unify_tests;
 #[cfg(test)]
 mod m3_tests;
+#[cfg(test)]
+mod providers_tests;
 mod media;
 pub mod ml;
 mod models;
@@ -39,6 +41,7 @@ mod patches;
 pub mod ports;
 mod profiles;
 mod proposals;
+mod providers;
 mod references;
 pub mod remote;
 mod seed;
@@ -49,6 +52,8 @@ mod settings;
 pub mod testing;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing_datasets;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing_remote;
 mod unify;
 mod vocabulary;
 
@@ -86,11 +91,15 @@ pub use ml::*;
 pub use models::{Annotator, ModelTest, ModelTestTag};
 pub use nl::nl_language;
 pub use ports::*;
+pub use providers::*;
 pub use references::{CsvOptions, ReferenceImport, ReferencePatch};
 pub use remote::*;
 pub use seed_datasets::DatasetSeedReport;
 pub use seed_review::{ReviewPlan, ReviewSeedReport};
-pub use settings::{AUTOFILL_KEY, AutofillPatch, read_autofill};
+pub use settings::{
+    AUTOFILL_KEY, AppSettings, AutofillPatch, NL_GATE_KEY, NlGatePatch, SettingsPatch,
+    read_autofill, read_nl_gate,
+};
 pub use unify::STEP_ASSETS as UNIFY_STEP_ASSETS;
 pub use vocabulary::{TermCreate, TermPatch};
 
@@ -123,6 +132,12 @@ pub enum Event {
     BuildsChanged(DatasetId, Vec<BuildId>),
     /// 这些 profile 新建、改名、保存了新版本或被删除（至多 100 个）
     ProfilesChanged(Vec<ProfileId>),
+    /// LLM 提供方新建、修改、删除，或它们的状态（problem、used_by）变化
+    LlmProvidersChanged,
+    /// 区域提供方新建、修改、删除，或它们的状态变化
+    RegionProvidersChanged,
+    /// 凭据新建、替换、删除，或引用它们的提供方变化
+    CredentialsChanged,
 }
 
 /// 带 ID 列表的事件每条至多 100 个（契约 `DatasetsChangedEvent` 等的 `maxItems`）。
@@ -285,6 +300,10 @@ pub enum ConflictDetails {
     CatalogState(CatalogState),
     /// 进行中的任务（同一清单项已有排队中或进行中的获取任务）
     Job(JobId),
+    /// 以它为自动填充主来源的类型（删除提供方或移除模型时）
+    UsedByKinds(Vec<descrit_domain::ProposalKind>),
+    /// 引用它的提供方（删除凭据时），按 type、name 排序
+    UsedByProviders(Vec<descrit_domain::ProviderRef>),
 }
 
 impl From<ConfigError> for AppError {
@@ -349,6 +368,14 @@ pub struct Ports {
     pub waker: Arc<dyn JobWaker>,
     /// 导出的写入端（服务器目录与 zip 流）
     pub exports: Arc<dyn ExportSinks>,
+    /// 远程 LLM（对话与列出模型）
+    pub llm: Arc<dyn LlmClient>,
+    /// 区域提供方（`/info` 与 `locate`）
+    pub region: Arc<dyn RegionClient>,
+    /// 凭据的存储
+    pub secrets: Arc<dyn Secrets>,
+    /// 提供方 base_url 的校验与规范化
+    pub endpoints: Arc<dyn EndpointPolicy>,
 }
 
 /// 用例集合。方法是同步的（内部有 SQLite 与文件 IO），异步调用方应放到阻塞线程中执行。
@@ -366,6 +393,8 @@ pub struct App {
     stopping: AtomicBool,
     /// 获取任务在下载过程中推送进度的最小间隔（毫秒）
     progress_interval_ms: AtomicU64,
+    /// 凭据与远程提供方的写入互斥（保存提供方时检查凭据存在、删除凭据时检查没有引用）
+    remote_writes: Mutex<()>,
 }
 
 impl App {
@@ -379,6 +408,7 @@ impl App {
             fetch_cancels: Mutex::new(std::collections::HashMap::new()),
             stopping: AtomicBool::new(false),
             progress_interval_ms: AtomicU64::new(250),
+            remote_writes: Mutex::new(()),
         }
     }
 

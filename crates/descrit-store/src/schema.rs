@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。schema 改变时递增，旧库直接删除重建。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// 数据库文件名（位于数据目录下）。
 pub const DB_FILE: &str = "descrit.sqlite";
@@ -135,6 +135,8 @@ CREATE TABLE terms (
   replaced_by  INTEGER REFERENCES terms(term_id),      -- 弃用后的替代词条
   mirror_of    INTEGER REFERENCES terms(term_id),      -- 左右镜像对（对称维护，M7 的派生使用）
   entity_id    TEXT REFERENCES entities(entity_id),    -- 本词条是其身份词条的实体
+  localizable  INTEGER NOT NULL DEFAULT 0 CHECK (localizable IN (0,1)),         -- 有效值：人工设置的，或默认规则的结果
+  localizable_manual INTEGER NOT NULL DEFAULT 0 CHECK (localizable_manual IN (0,1)),  -- 由人设置，不随默认规则变化
   CHECK (replaced_by IS NULL OR deprecated = 1),
   CHECK (replaced_by IS NULL OR replaced_by <> term_id),
   CHECK (mirror_of IS NULL OR mirror_of <> term_id)
@@ -308,8 +310,9 @@ CREATE TABLE baseline_items (
   asset_id  TEXT NOT NULL REFERENCES baselines(asset_id),
   item_id   TEXT NOT NULL,
   position  INTEGER NOT NULL,
-  label     TEXT NOT NULL CHECK (label IN ('object','watermark','censor','border','style')),
+  label     TEXT NOT NULL CHECK (label IN ('object','watermark','censor','border','style','text')),
   text      TEXT NOT NULL,
+  content   TEXT,                           -- 画面中文字的原文（只用于 watermark 与 text）
   bbox      TEXT NOT NULL,                  -- JSON [y_min, x_min, y_max, x_max]
   PRIMARY KEY (asset_id, item_id)
 ) WITHOUT ROWID;
@@ -757,6 +760,31 @@ CREATE TABLE settings (
   value_json  TEXT NOT NULL
 );
 
+-- ---------- 远程提供方（M4） ----------
+-- 凭据的明文不在数据库中（数据目录中的加密文件），这里只按名称引用
+CREATE TABLE llm_providers (
+  name             TEXT PRIMARY KEY,
+  protocol         TEXT NOT NULL CHECK (protocol IN ('openai','anthropic')),
+  base_url         TEXT NOT NULL,
+  credential       TEXT,
+  concurrency      INTEGER NOT NULL CHECK (concurrency BETWEEN 1 AND 32),
+  timeout_seconds  INTEGER NOT NULL CHECK (timeout_seconds BETWEEN 10 AND 600),
+  models_json      TEXT NOT NULL,           -- 已启用的模型（JSON 数组，按 key 升序）
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE region_providers (
+  name             TEXT PRIMARY KEY,
+  base_url         TEXT NOT NULL,
+  credential       TEXT,
+  concurrency      INTEGER NOT NULL CHECK (concurrency BETWEEN 1 AND 16),
+  timeout_seconds  INTEGER NOT NULL CHECK (timeout_seconds BETWEEN 5 AND 600),
+  max_image_edge   INTEGER NOT NULL CHECK (max_image_edge BETWEEN 256 AND 4096),
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+) WITHOUT ROWID;
+
 -- ---------- 计数的增量维护 ----------
 CREATE TRIGGER baseline_terms_usage_add AFTER INSERT ON baseline_terms BEGIN
   UPDATE terms SET usage_count = usage_count + 1 WHERE term_id = NEW.term_id;
@@ -863,6 +891,13 @@ pub fn open_writer(path: &Path) -> Result<Connection, OpenError> {
     configure(&conn)?;
     init_schema(&conn)?;
     check_baselines(&conn)?;
+    let n = crate::annotation::refresh_localizable(&conn)?;
+    if n > 0 {
+        tracing::info!(
+            terms = n,
+            "recomputed localizable terms for the current default rules"
+        );
+    }
     Ok(conn)
 }
 

@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use descrit_app::{App, Clock, Event, EventSink, ExportRoot, IdGen, ImportRoot, Ports};
-use descrit_domain::Timestamp;
+use descrit_app::{
+    App, Cancel, ChatReply, ChatRequest, Clock, EndpointPolicy, Event, EventSink, ExportRoot,
+    IdGen, ImportRoot, LlmClient, LlmEndpoint, ModelListing, Ports, RegionCall, RegionClient,
+    RegionEndpoint, RemoteError, RgbaImage, UnavailableKind,
+};
+use descrit_domain::{RegionInfo, RegionQuery, Timestamp};
 use descrit_jobs::{JobSignal, Scheduler};
 use descrit_query::Queries;
 use descrit_store::{DB_FILE, FsCas, FsFiles, FsStaging, ImageThumbnailer, OpenError, SqliteStore};
@@ -53,6 +57,8 @@ pub enum RuntimeError {
     Query(#[from] descrit_query::QueryError),
     #[error("invalid setting {name}: {message}")]
     Setting { name: &'static str, message: String },
+    #[error("credentials: {0}")]
+    Secrets(#[from] descrit_store::SecretsOpenError),
 }
 
 /// `session_idle_minutes` 的取值范围与默认值（12 小时）。
@@ -222,6 +228,35 @@ impl FetchSettings {
     }
 }
 
+/// 凭据文件（`<data>/secrets.bin`）的密钥从哪里取：环境变量 `DESCRIT_SECRET_KEY` 的值（base64 编码的 32 字节，
+/// 由宿主读取）优先，其次是配置的 `secret_key_file`；都没有时用 `<data>/secret.key`（不存在时生成）。
+#[derive(Clone, Default)]
+pub struct SecretKeyConfig {
+    pub env: Option<String>,
+    pub file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SecretKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKeyConfig")
+            .field("env", &self.env.as_ref().map(|_| "***"))
+            .field("file", &self.file)
+            .finish()
+    }
+}
+
+impl SecretKeyConfig {
+    /// 环境变量 `DESCRIT_SECRET_KEY` 与配置文件的 `secret_key_file`。
+    pub fn from_env(file: Option<PathBuf>) -> Self {
+        Self {
+            env: std::env::var(descrit_store::SECRET_KEY_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            file,
+        }
+    }
+}
+
 /// 打开数据目录时的选项。
 #[derive(Clone)]
 pub struct RuntimeOptions {
@@ -234,6 +269,8 @@ pub struct RuntimeOptions {
     pub fetch: FetchSettings,
     /// 测试注入点：替换推理端口（例如 `descrit_app::testing::FakeModels`），不需要 ONNX Runtime
     pub models: Option<Arc<dyn Models>>,
+    /// 凭据文件的密钥
+    pub secret_key: SecretKeyConfig,
 }
 
 /// 配置文件（TOML）。命令行参数优先于配置文件。
@@ -253,6 +290,8 @@ pub struct FileConfig {
     pub web_dir: Option<PathBuf>,
     /// 会话空闲过期（分钟），5..=43200，默认 720
     pub session_idle_minutes: Option<u64>,
+    /// 凭据文件的密钥文件（内容为 base64 编码的 32 字节）；环境变量 `DESCRIT_SECRET_KEY` 优先
+    pub secret_key_file: Option<PathBuf>,
     #[serde(default)]
     pub ml: MlFileConfig,
     #[serde(default)]
@@ -343,6 +382,7 @@ impl Runtime {
             ml: MlSettings::default(),
             fetch: FetchSettings::default(),
             models: None,
+            secret_key: SecretKeyConfig::default(),
         })
     }
 
@@ -407,10 +447,40 @@ impl Runtime {
         let staging = FsStaging::new(data_dir.join("tmp/uploads"))
             .map_err(fs_err(data_dir.join("tmp/uploads")))?;
         let thumbs = Arc::new(thumbs);
+        let net = open_net(&options.fetch);
         let models: Arc<dyn Models> = match options.models {
             Some(models) => models,
-            None => open_models(&options.ml, &options.fetch, &data_dir)?,
+            None => open_models(&options.ml, &options.fetch, &data_dir, net.clone())?,
         };
+        let (llm, region): (Arc<dyn LlmClient>, Arc<dyn RegionClient>) = match net {
+            Some(client) => {
+                let clients = descrit_llm::RemoteClients::new(client);
+                (clients.llm, clients.region)
+            }
+            None => (Arc::new(NoNetwork), Arc::new(NoNetwork)),
+        };
+        let (secrets, key_source) = descrit_store::open_data_dir_secrets(
+            options.secret_key.env.as_deref(),
+            options.secret_key.file.as_deref(),
+            &data_dir,
+        )?;
+        if let descrit_store::KeySource::DataDir {
+            path,
+            created: true,
+        } = &key_source
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "generated a key for the credentials file; keep it with the data directory (without it the saved credentials cannot be read), or configure DESCRIT_SECRET_KEY or secret_key_file"
+            );
+        }
+        if let Some((path, mode)) = key_source.loose_permissions() {
+            tracing::warn!(
+                path = %path.display(),
+                mode = %format!("{mode:o}"),
+                "the key file for the credentials file can be read by other users; restrict it to the owner (chmod 600)"
+            );
+        }
 
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let signal = JobSignal::new();
@@ -427,6 +497,10 @@ impl Runtime {
             events: Arc::new(BroadcastEvents(events.clone())),
             waker: Arc::new(signal.clone()),
             exports: Arc::new(descrit_export::FsExports),
+            llm,
+            region,
+            secrets: Arc::new(secrets),
+            endpoints: Arc::new(NetEndpoints),
         };
         Ok(Self {
             app: Arc::new(App::new(ports, roots, export_roots)),
@@ -461,12 +535,76 @@ impl Runtime {
     }
 }
 
-/// 推理端口：模型目录默认为 `<data>/models`（不存在时创建）。出站 HTTP 客户端无法创建时（例如系统的根证书
-/// 无法读取）记一条警告，服务照常运行，只是自动获取总是失败。
+/// 出站 HTTP 客户端（自动获取与远程推理共用）。无法创建时（例如系统的根证书无法读取）记一条警告，服务照常运行，
+/// 只是自动获取与远程推理总是失败。
+fn open_net(fetch: &FetchSettings) -> Option<descrit_net::Client> {
+    let net = descrit_net::NetConfig {
+        proxy: fetch.proxy.clone(),
+        ..descrit_net::NetConfig::new(format!("Descrit/{}", env!("CARGO_PKG_VERSION")))
+    };
+    match descrit_net::Client::new(net) {
+        Ok(client) => Some(client),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot create the HTTP client; fetching runtimes and models and remote annotation are unavailable");
+            None
+        }
+    }
+}
+
+/// 出站 HTTP 客户端无法创建时的远程推理端口：每个请求都是连接错误。
+struct NoNetwork;
+
+fn no_network() -> RemoteError {
+    RemoteError::Unavailable {
+        kind: UnavailableKind::Connect,
+        status: None,
+        message: "the HTTP client is unavailable".into(),
+    }
+}
+
+impl LlmClient for NoNetwork {
+    fn chat(&self, _: &LlmEndpoint, _: &ChatRequest, _: &Cancel) -> Result<ChatReply, RemoteError> {
+        Err(no_network())
+    }
+
+    fn list_models(&self, _: &LlmEndpoint, _: &Cancel) -> Result<Vec<ModelListing>, RemoteError> {
+        Err(no_network())
+    }
+}
+
+impl RegionClient for NoNetwork {
+    fn info(&self, _: &RegionEndpoint, _: &Cancel) -> Result<RegionInfo, RemoteError> {
+        Err(no_network())
+    }
+
+    fn locate(
+        &self,
+        _: &RegionEndpoint,
+        _: &RgbaImage,
+        _: u32,
+        _: &[RegionQuery],
+        _: u32,
+        _: &Cancel,
+    ) -> Result<RegionCall, RemoteError> {
+        Err(no_network())
+    }
+}
+
+/// 提供方 base_url 的规则与出站请求的防护一致（descrit-net）。
+struct NetEndpoints;
+
+impl EndpointPolicy for NetEndpoints {
+    fn base_url(&self, raw: &str) -> Result<String, String> {
+        descrit_net::validate_endpoint_base(raw)
+    }
+}
+
+/// 推理端口：模型目录默认为 `<data>/models`（不存在时创建）。没有出站 HTTP 客户端时自动获取总是失败。
 fn open_models(
     ml: &MlSettings,
     fetch: &FetchSettings,
     data_dir: &Path,
+    net: Option<descrit_net::Client>,
 ) -> Result<Arc<dyn Models>, RuntimeError> {
     let models_dir = ml
         .models_dir
@@ -491,16 +629,9 @@ fn open_models(
         nuget_sources: fetch.nuget_sources.clone(),
         huggingface_endpoints: fetch.huggingface_endpoints.clone(),
     });
-    let net = descrit_net::NetConfig {
-        proxy: fetch.proxy.clone(),
-        ..descrit_net::NetConfig::new(format!("Descrit/{}", env!("CARGO_PKG_VERSION")))
-    };
-    let models = match descrit_net::Client::new(net) {
-        Ok(client) => models.with_net(client),
-        Err(e) => {
-            tracing::warn!(error = %e, "cannot create the HTTP client; fetching runtimes and models is unavailable");
-            models
-        }
+    let models = match net {
+        Some(client) => models.with_net(client),
+        None => models,
     };
     Ok(Arc::new(models))
 }

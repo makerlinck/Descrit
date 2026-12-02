@@ -583,6 +583,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "whatlang",
 ]
@@ -700,6 +701,7 @@ dependencies = [
  "descrit-domain",
  "descrit-export",
  "descrit-jobs",
+ "descrit-llm",
  "descrit-ml",
  "descrit-net",
  "descrit-query",
@@ -723,6 +725,7 @@ dependencies = [
  "descrit-api",
  "descrit-app",
  "descrit-domain",
+ "descrit-llm",
  "descrit-ml",
  "descrit-net",
  "descrit-runtime",
@@ -747,11 +750,13 @@ dependencies = [
 name = "descrit-store"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "descrit-app",
  "descrit-domain",
  "dunce",
  "image",
  "kamadak-exif",
+ "ring",
  "rusqlite",
  "same-file",
  "serde",

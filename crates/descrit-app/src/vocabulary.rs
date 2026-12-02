@@ -262,6 +262,8 @@ pub struct TermPatch {
     pub replaced_by: Option<Option<TermId>>,
     /// `Some(None)` 为 null（清除双方的镜像）
     pub mirror_of: Option<Option<TermId>>,
+    /// `Some(Some(v))` 为人工设置；`Some(None)` 回到默认规则
+    pub localizable: Option<Option<bool>>,
 }
 
 fn invalid_at(path: String, message: impl Into<String>) -> AppError {
@@ -374,6 +376,9 @@ impl App {
                 patch.category.unwrap_or(term.category),
                 patch.traits.as_deref().unwrap_or(&term.traits),
             )?;
+        }
+        if let Some(localizable) = patch.localizable {
+            tx.set_term_localizable(id, localizable)?;
         }
         for alias in &patch.remove_aliases {
             tx.delete_alias(alias, id)?;

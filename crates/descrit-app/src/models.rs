@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use descrit_domain::{
     AssetId, ExecutionProvider, MediaType, PROVIDER_WD14, ProposalKind, Rating, RatingScores,
+    RemoteProviderProblem, llm_provider_id, region_provider_id,
 };
 
 use crate::{
@@ -13,10 +14,15 @@ use crate::{
 /// 标注提供方（契约 `Annotator`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Annotator {
-    pub provider: &'static str,
+    pub provider: String,
+    /// 可以作为自动填充主来源的类型
     pub kinds: Vec<ProposalKind>,
-    /// builtin:wd14 在推理运行库可用且至少有一个可用模型时为 true
+    /// builtin:wd14 在推理运行库可用且至少有一个可用模型时为 true；llm:* 与 region:* 在没有引用凭据、或引用的凭据
+    /// 存在时为 true（不表示服务连得上）
     pub available: bool,
+    pub problem: Option<RemoteProviderProblem>,
+    /// llm:* 为上游的模型 id；其余为 None
+    pub model: Option<String>,
 }
 
 /// 测试推理的一个标签。
@@ -70,18 +76,55 @@ fn synthetic_image() -> RgbaImage {
 
 impl App {
     /// 标注提供方及其可用性。
-    pub fn annotators(&self) -> Vec<Annotator> {
+    /// 标注提供方：builtin:wd14，各 LLM 提供方的各个模型（`llm:<提供方>/<key>`，按 id 升序），各区域提供方
+    /// （`region:<名称>`，按 id 升序）。
+    pub fn annotators(&self) -> AppResult<Vec<Annotator>> {
         let registry = self.ports.models.registry();
         let available = registry.runtime.available()
             && registry
                 .models
                 .iter()
                 .any(|m| registry.problem(m).is_none());
-        vec![Annotator {
-            provider: PROVIDER_WD14,
+        let mut out = vec![Annotator {
+            provider: PROVIDER_WD14.to_string(),
             kinds: vec![ProposalKind::Tags, ProposalKind::Rating],
             available,
-        }]
+            problem: None,
+            model: None,
+        }];
+        let mut tx = self.ports.store.begin()?;
+        let llm = tx.llm_providers()?;
+        let region = tx.region_providers()?;
+        drop(tx);
+        let mut models = Vec::new();
+        for p in llm {
+            let problem = self.problem_of(p.credential.as_deref())?;
+            for m in p.models {
+                models.push(Annotator {
+                    provider: llm_provider_id(&p.name, &m.key),
+                    kinds: vec![ProposalKind::Nl],
+                    available: problem.is_none(),
+                    problem,
+                    model: Some(m.model),
+                });
+            }
+        }
+        models.sort_by(|a, b| a.provider.cmp(&b.provider));
+        out.extend(models);
+        let mut regions = Vec::new();
+        for p in region {
+            let problem = self.problem_of(p.credential.as_deref())?;
+            regions.push(Annotator {
+                provider: region_provider_id(&p.name),
+                kinds: vec![ProposalKind::Items],
+                available: problem.is_none(),
+                problem,
+                model: None,
+            });
+        }
+        regions.sort_by(|a, b| a.provider.cmp(&b.provider));
+        out.extend(regions);
+        Ok(out)
     }
 
     /// 最近一次扫描的模型注册表。

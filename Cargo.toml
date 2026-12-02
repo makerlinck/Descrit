@@ -23,7 +23,7 @@ descrit-llm = { path = "crates/descrit-llm" }
 
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
-# 远程推理（descrit-llm）：图像以标准 base64 传输
+# 远程推理（descrit-llm）：图像以标准 base64 传输；凭据的密钥（descrit-store）以 base64 配置
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive", "env"] }
 csv = "1.4"
@@ -41,6 +41,8 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 kamadak-exif = "0.6"
 # 动态加载 ONNX Runtime：构建期不下载、不链接原生库（不启用 download-binaries / copy-dylibs / TLS）
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std", "tracing"] }
+# 凭据文件的加密（descrit-store）：ChaCha20-Poly1305 与系统随机数；与 rustls 用同一个加密库
+ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled"] }
 # TLS（descrit-net）：只用 ring 作加密后端（不用 aws-lc，Windows MSVC 上不需要 cmake / NASM），不用 OpenSSL / native-tls
 rustls = { version = "0.23.27", default-features = false, features = ["ring", "std", "tls12", "logging"] }

@@ -72,6 +72,8 @@ pub struct MemState {
     pub revisions: BTreeMap<(AssetId, u64), RevisionRecord>,
     pub proposals: BTreeMap<ProposalId, Proposal>,
     pub settings: BTreeMap<String, String>,
+    pub llm_providers: BTreeMap<String, crate::LlmProviderRecord>,
+    pub region_providers: BTreeMap<String, crate::RegionProviderRecord>,
     pub vocabularies: BTreeMap<VocabularyId, ReferenceVocabularyRecord>,
     pub reference_terms: BTreeMap<ReferenceTermId, ReferenceTermRecord>,
     /// 上一个分配的 reference_term_id（与 SQLite 的 AUTOINCREMENT 一样不复用）
@@ -247,6 +249,8 @@ impl Tx for MemTx {
         g.revisions = s.revisions;
         g.proposals = s.proposals;
         g.settings = s.settings;
+        g.llm_providers = s.llm_providers;
+        g.region_providers = s.region_providers;
         g.vocabularies = s.vocabularies;
         g.reference_terms = s.reference_terms;
         g.last_reference_term = s.last_reference_term;
@@ -676,6 +680,7 @@ impl Tx for MemTx {
         let mut traits = traits.to_vec();
         traits.sort();
         traits.dedup();
+        let localizable = descrit_domain::default_localizable(name, category, &traits);
         self.s.terms.insert(
             id,
             TermRecord {
@@ -687,6 +692,8 @@ impl Tx for MemTx {
                 replaced_by: None,
                 mirror_of: None,
                 entity: None,
+                localizable,
+                localizable_manual: false,
             },
         );
         Ok(id)
@@ -704,6 +711,26 @@ impl Tx for MemTx {
             traits.sort();
             traits.dedup();
             t.traits = traits;
+            if !t.localizable_manual {
+                t.localizable = descrit_domain::default_localizable(&t.name, t.category, &t.traits);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_term_localizable(&mut self, id: TermId, value: Option<bool>) -> StoreResult<()> {
+        if let Some(t) = self.s.terms.get_mut(&id) {
+            match value {
+                Some(v) => {
+                    t.localizable = v;
+                    t.localizable_manual = true;
+                }
+                None => {
+                    t.localizable =
+                        descrit_domain::default_localizable(&t.name, t.category, &t.traits);
+                    t.localizable_manual = false;
+                }
+            }
         }
         Ok(())
     }
@@ -1731,6 +1758,44 @@ impl Tx for MemTx {
             .insert(key.to_string(), value_json.to_string());
         Ok(())
     }
+
+    fn llm_providers(&mut self) -> StoreResult<Vec<crate::LlmProviderRecord>> {
+        Ok(self.s.llm_providers.values().cloned().collect())
+    }
+
+    fn llm_provider(&mut self, name: &str) -> StoreResult<Option<crate::LlmProviderRecord>> {
+        Ok(self.s.llm_providers.get(name).cloned())
+    }
+
+    fn put_llm_provider(&mut self, provider: &crate::LlmProviderRecord) -> StoreResult<()> {
+        self.s
+            .llm_providers
+            .insert(provider.name.clone(), provider.clone());
+        Ok(())
+    }
+
+    fn delete_llm_provider(&mut self, name: &str) -> StoreResult<bool> {
+        Ok(self.s.llm_providers.remove(name).is_some())
+    }
+
+    fn region_providers(&mut self) -> StoreResult<Vec<crate::RegionProviderRecord>> {
+        Ok(self.s.region_providers.values().cloned().collect())
+    }
+
+    fn region_provider(&mut self, name: &str) -> StoreResult<Option<crate::RegionProviderRecord>> {
+        Ok(self.s.region_providers.get(name).cloned())
+    }
+
+    fn put_region_provider(&mut self, provider: &crate::RegionProviderRecord) -> StoreResult<()> {
+        self.s
+            .region_providers
+            .insert(provider.name.clone(), provider.clone());
+        Ok(())
+    }
+
+    fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool> {
+        Ok(self.s.region_providers.remove(name).is_some())
+    }
 }
 
 impl MemTx {
@@ -2700,6 +2765,8 @@ impl TaggerSession for FakeSession {
 pub struct Harness {
     pub app: Arc<App>,
     pub models: Arc<FakeModels>,
+    /// 远程 LLM、区域提供方与凭据
+    pub remote: crate::testing_remote::RemotePorts,
     /// 导出写出的文件（路径 → 内容）
     pub exports: crate::testing_datasets::MemExports,
     shared: Shared,
@@ -2726,6 +2793,7 @@ impl Harness {
         let events = Arc::new(RecEvents::default());
         let waker = Arc::new(CountWaker::default());
         let exports = crate::testing_datasets::MemExports::default();
+        let remote = crate::testing_remote::RemotePorts::default();
         let ports = Ports {
             store: Arc::new(MemStore(shared.clone())),
             cas: Arc::new(MemCas(shared.clone(), AtomicU64::new(0))),
@@ -2739,6 +2807,10 @@ impl Harness {
             events: events.clone(),
             waker: waker.clone(),
             exports: Arc::new(exports.clone()),
+            llm: remote.llm.clone(),
+            region: remote.region.clone(),
+            secrets: remote.secrets.clone(),
+            endpoints: Arc::new(crate::testing_remote::SimpleEndpoints),
         };
         let roots = vec![ImportRoot {
             path: PathBuf::from("/roots"),
@@ -2752,6 +2824,7 @@ impl Harness {
             app: Arc::new(App::new(ports, roots, export_roots)),
             exports,
             models,
+            remote,
             shared,
             clock,
             events,

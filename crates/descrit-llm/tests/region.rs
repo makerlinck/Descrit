@@ -310,6 +310,7 @@ fn region_concurrency_is_limited() {
     ep.limiter = Some(Limiter {
         key: "region:slow".into(),
         permits: 1,
+        version: 0,
     });
     let handles: Vec<_> = (0..3)
         .map(|_| {

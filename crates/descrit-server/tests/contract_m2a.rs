@@ -647,7 +647,7 @@ async fn annotate_models_and_settings_without_runtime() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         a["items"][0],
-        json!({"provider": "builtin:wd14", "kinds": ["tags", "rating"], "available": false})
+        json!({"provider": "builtin:wd14", "kinds": ["tags", "rating"], "available": false, "problem": null, "model": null})
     );
     // 模型目录中放一个没有运行库的模型：注册了，但不可用 → 409 model_unavailable
     let dir = s.data_dir.join("models/wd-test");

@@ -6,9 +6,10 @@ use descrit_app::{
     BaselineRecord, BaselineWrite, RevisionRecord, StoreError, StoreResult, TermRecord,
 };
 use descrit_domain::{
-    AssetId, AssetStatus, BatchId, Deprecation, EntityId, Proposal, ProposalEntry, ProposalId,
-    ProposalKind, ProposalStatus, Rating, ReferenceSize, ReviewState, RevisionAction, TAGS_PREVIEW,
-    TermCategory, TermId, TermTrait, Timestamp, near_key, traits_from_column, traits_to_column,
+    AssetId, AssetStatus, BatchId, Deprecation, EntityId, LOCALIZABLE_RULES_VERSION, Proposal,
+    ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating, ReferenceSize, ReviewState,
+    RevisionAction, TAGS_PREVIEW, TermCategory, TermId, TermTrait, Timestamp, default_localizable,
+    near_key, traits_from_column, traits_to_column,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -35,9 +36,9 @@ fn ts(t: Timestamp) -> String {
 // ---------- 词表 ----------
 
 /// `TermRecord` 的列（词条表别名为 `t`）。
-pub(crate) const TERM_COLUMNS: &str = "t.term_id, t.name, t.category, t.traits, t.deprecated, t.replaced_by, t.mirror_of, t.entity_id";
+pub(crate) const TERM_COLUMNS: &str = "t.term_id, t.name, t.category, t.traits, t.deprecated, t.replaced_by, t.mirror_of, t.entity_id, t.localizable, t.localizable_manual";
 /// `TERM_COLUMNS` 的列数。
-const TERM_COLUMNS_LEN: usize = 8;
+const TERM_COLUMNS_LEN: usize = 10;
 
 pub(crate) fn term_from_row(row: &Row<'_>) -> rusqlite::Result<TermRecord> {
     let category: String = row.get(2)?;
@@ -55,6 +56,8 @@ pub(crate) fn term_from_row(row: &Row<'_>) -> rusqlite::Result<TermRecord> {
             .get::<_, Option<String>>(7)?
             .map(|e| EntityId::parse(&e).map_err(conversion))
             .transpose()?,
+        localizable: row.get(8)?,
+        localizable_manual: row.get(9)?,
     })
 }
 
@@ -176,14 +179,15 @@ pub fn insert_term(
     traits: &[TermTrait],
 ) -> StoreResult<TermId> {
     conn.prepare_cached(
-        "INSERT INTO terms (name, near_key, category, traits) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO terms (name, near_key, category, traits, localizable) VALUES (?1, ?2, ?3, ?4, ?5)",
     )
     .and_then(|mut st| {
         st.execute(params![
             name,
             near_key(name),
             category.as_str(),
-            traits_to_column(traits)
+            traits_to_column(traits),
+            default_localizable(name, category, traits)
         ])
     })
     .map_err(db)?;
@@ -196,10 +200,87 @@ pub fn update_term(
     category: TermCategory,
     traits: &[TermTrait],
 ) -> StoreResult<()> {
-    conn.prepare_cached("UPDATE terms SET category = ?2, traits = ?3 WHERE term_id = ?1")
-        .and_then(|mut st| st.execute(params![id.0, category.as_str(), traits_to_column(traits)]))
+    let name: Option<String> = conn
+        .prepare_cached("SELECT name FROM terms WHERE term_id = ?1")
+        .and_then(|mut st| st.query_row([id.0], |r| r.get(0)).optional())
         .map_err(db)?;
+    let Some(name) = name else { return Ok(()) };
+    // 不是人工设置的可定位随分类与特征按默认规则重算
+    conn.prepare_cached(
+        "UPDATE terms SET category = ?2, traits = ?3,
+           localizable = CASE WHEN localizable_manual = 1 THEN localizable ELSE ?4 END
+         WHERE term_id = ?1",
+    )
+    .and_then(|mut st| {
+        st.execute(params![
+            id.0,
+            category.as_str(),
+            traits_to_column(traits),
+            default_localizable(&name, category, traits)
+        ])
+    })
+    .map_err(db)?;
     Ok(())
+}
+
+/// 设置可定位：`Some(v)` 为人工设置；None 回到默认规则（立即按当前分类与特征重算）。
+pub fn set_term_localizable(conn: &Connection, id: TermId, value: Option<bool>) -> StoreResult<()> {
+    let Some(t) = term(conn, id)? else {
+        return Ok(());
+    };
+    let (localizable, manual) = match value {
+        Some(v) => (v, true),
+        None => (default_localizable(&t.name, t.category, &t.traits), false),
+    };
+    conn.prepare_cached(
+        "UPDATE terms SET localizable = ?2, localizable_manual = ?3 WHERE term_id = ?1",
+    )
+    .and_then(|mut st| st.execute(params![id.0, localizable, manual]))
+    .map_err(db)?;
+    Ok(())
+}
+
+/// `settings` 中记录默认规则版本的键。
+pub const LOCALIZABLE_RULES_KEY: &str = "localizable_rules_version";
+
+/// 默认规则的版本与记录的不同时（含第一次打开），按当前规则重算全部非人工设置的词条，并记下版本。
+/// 返回重算的词条数（版本相同时为 0）。
+pub fn refresh_localizable(conn: &Connection) -> rusqlite::Result<u64> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [LOCALIZABLE_RULES_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let current = LOCALIZABLE_RULES_VERSION.to_string();
+    if stored.as_deref() == Some(current.as_str()) {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let rows: Vec<(i64, String, String, String)> = tx
+        .prepare("SELECT term_id, name, category, traits FROM terms WHERE localizable_manual = 0")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut changed = 0u64;
+    {
+        let mut update = tx.prepare(
+            "UPDATE terms SET localizable = ?2 WHERE term_id = ?1 AND localizable <> ?2",
+        )?;
+        for (id, name, category, traits) in &rows {
+            let category = TermCategory::parse(category)
+                .ok_or_else(|| conversion(format!("term category {category}")))?;
+            let value = default_localizable(name, category, &traits_from_column(traits));
+            changed += update.execute(params![id, value])? as u64;
+        }
+    }
+    tx.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![LOCALIZABLE_RULES_KEY, current],
+    )?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 pub fn term_aliases(conn: &Connection, id: TermId) -> StoreResult<Vec<String>> {
@@ -533,7 +614,8 @@ pub fn write_baseline(conn: &Connection, w: &BaselineWrite) -> StoreResult<()> {
     }
     let mut items = conn
         .prepare_cached(
-            "INSERT INTO baseline_items (asset_id, item_id, position, label, text, bbox) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO baseline_items (asset_id, item_id, position, label, text, content, bbox)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(db)?;
     let mut terms = conn
@@ -548,6 +630,7 @@ pub fn write_baseline(conn: &Connection, w: &BaselineWrite) -> StoreResult<()> {
                 i as i64,
                 item.label.as_str(),
                 item.text,
+                item.content,
                 bbox
             ])
             .map_err(db)?;
@@ -1159,5 +1242,80 @@ mod tests {
             vec![group("active", "verified", false, false, 1)]
         );
         assert_eq!((usage(&path, hair), usage(&path, girl)), (1, 0));
+    }
+
+    /// 可定位：新建时取默认规则；分类变化时重算非人工设置的；人工设置之后不变；null 回到默认规则。
+    /// 默认规则的版本变化时（打开数据库时）重算全部非人工设置的词条。
+    #[test]
+    fn localizable_default_manual_and_rules_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let saber;
+        let other;
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let mut tx = store.begin().unwrap();
+            saber = tx
+                .insert_term("saber", TermCategory::Character, &[])
+                .unwrap();
+            other = tx.insert_term("night", TermCategory::Meta, &[]).unwrap();
+            fn get(tx: &mut dyn descrit_app::Tx, id: TermId) -> (bool, bool) {
+                let t = tx.term(id).unwrap().unwrap();
+                (t.localizable, t.localizable_manual)
+            }
+            assert_eq!(get(tx.as_mut(), saber), (true, false));
+            assert_eq!(get(tx.as_mut(), other), (false, false));
+            tx.update_term(saber, TermCategory::Copyright, &[]).unwrap();
+            assert_eq!(get(tx.as_mut(), saber), (false, false));
+            tx.set_term_localizable(saber, Some(true)).unwrap();
+            assert_eq!(get(tx.as_mut(), saber), (true, true));
+            tx.update_term(saber, TermCategory::Meta, &[]).unwrap();
+            assert_eq!(
+                get(tx.as_mut(), saber),
+                (true, true),
+                "人工设置的不随分类变化"
+            );
+            tx.set_term_localizable(saber, None).unwrap();
+            assert_eq!(get(tx.as_mut(), saber), (false, false));
+            tx.set_term_localizable(saber, Some(false)).unwrap();
+            tx.update_term(saber, TermCategory::Character, &[]).unwrap();
+            assert_eq!(get(tx.as_mut(), saber), (false, true));
+            tx.commit().unwrap();
+        }
+        // 模拟旧版本的规则留下的值：记录的版本不同时，重新打开数据库会重算非人工设置的词条
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE terms SET localizable = 1 WHERE term_id = ?1",
+                [other.0],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE settings SET value_json = '0' WHERE key = ?1",
+                [LOCALIZABLE_RULES_KEY],
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let mut tx = store.begin().unwrap();
+        let other_term = tx.term(other).unwrap().unwrap();
+        assert!(!other_term.localizable, "按当前规则重算");
+        let saber_term = tx.term(saber).unwrap().unwrap();
+        assert_eq!(
+            (saber_term.localizable, saber_term.localizable_manual),
+            (false, true)
+        );
+        drop(tx);
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(refresh_localizable(&conn).unwrap(), 0, "版本相同时不重算");
+        let version: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [LOCALIZABLE_RULES_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, LOCALIZABLE_RULES_VERSION.to_string());
     }
 }

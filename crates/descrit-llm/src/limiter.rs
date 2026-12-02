@@ -1,8 +1,9 @@
 //! 每个提供方的并发上限：同一 `Limiter::key` 的请求共用一个先进先出的信号量。
 //!
 //! - 许可按到达的顺序发放；排队时每 25 ms 检查一次取消标记，取消的请求离开队列，不占许可；
-//! - 登记的许可数与请求中的 `permits` 不同（修改了提供方的并发数）时，从这个请求起改用新的信号量；
-//!   持有旧信号量许可的在途请求不受影响，结束时把许可还给旧的信号量；
+//! - 请求中的 `version` 新于登记的版本、且 `permits` 与登记的不同（修改了提供方的并发数）时，从这个请求
+//!   起改用新的信号量；持有旧信号量许可的在途请求不受影响，结束时把许可还给旧的信号量。`version` 不比
+//!   登记的新时沿用登记的信号量：开始得早的任务带着较早的配置快照，不会把许可数改回去；
 //! - `permits` 为 0 时按 1 处理。
 
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +21,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 信号量表（LLM 与区域客户端共用一张）。
 #[derive(Default)]
 pub(crate) struct Limiters {
-    map: Mutex<HashMap<String, Arc<Fifo>>>,
+    /// key → (登记的配置版本, 信号量)
+    map: Mutex<HashMap<String, (i64, Arc<Fifo>)>>,
 }
 
 impl Limiters {
@@ -35,11 +37,19 @@ impl Limiters {
     fn semaphore(&self, limiter: &Limiter) -> Arc<Fifo> {
         let permits = limiter.permits.max(1);
         let mut map = lock(&self.map);
-        if let Some(s) = map.get(&limiter.key).filter(|s| s.permits == permits) {
+        if let Some((version, s)) = map.get_mut(&limiter.key) {
+            if limiter.version <= *version {
+                return s.clone();
+            }
+            *version = limiter.version;
+            if s.permits == permits {
+                return s.clone();
+            }
+            *s = Arc::new(Fifo::new(permits));
             return s.clone();
         }
         let s = Arc::new(Fifo::new(permits));
-        map.insert(limiter.key.clone(), s.clone());
+        map.insert(limiter.key.clone(), (limiter.version, s.clone()));
         s
     }
 }
@@ -230,6 +240,7 @@ mod tests {
         let one = Limiter {
             key: "llm:a".into(),
             permits: 1,
+            version: 1,
         };
         let held = limiters.acquire(&one, &never).unwrap();
         let old = limiters.semaphore(&one);
@@ -237,6 +248,7 @@ mod tests {
         let two = Limiter {
             key: "llm:a".into(),
             permits: 2,
+            version: 2,
         };
         let a = limiters.acquire(&two, &never).unwrap();
         let b = limiters.acquire(&two, &never).unwrap();
@@ -248,10 +260,28 @@ mod tests {
         assert_eq!(lock(&new.state).available, 0);
         drop((a, b));
         assert_eq!(lock(&new.state).available, 2);
+        // 较早的配置快照（开始得早的任务）沿用登记的信号量，不改回 1
+        assert!(Arc::ptr_eq(&limiters.semaphore(&one), &new));
+        assert_eq!(limiters.semaphore(&one).permits, 2);
+        // 版本更新而许可数不变：沿用同一个信号量
+        let same = Limiter {
+            version: 3,
+            ..two.clone()
+        };
+        assert!(Arc::ptr_eq(&limiters.semaphore(&same), &new));
+        // 之后再改回 1（更新的版本）才换
+        let back = Limiter {
+            permits: 1,
+            version: 4,
+            ..two.clone()
+        };
+        assert_eq!(limiters.semaphore(&back).permits, 1);
+        assert_eq!(limiters.semaphore(&same).permits, 1, "版本 3 不能改回 2");
         // 其它 key 互不影响；0 按 1 处理
         let zero = Limiter {
             key: "region:b".into(),
             permits: 0,
+            version: 0,
         };
         let _z = limiters.acquire(&zero, &never).unwrap();
         assert_eq!(limiters.semaphore(&zero).permits, 1);

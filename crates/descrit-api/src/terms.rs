@@ -82,6 +82,7 @@ pub async fn list(State(s): State<ApiState>, RawQuery(raw): RawQuery) -> ApiResu
     let mut include_deprecated = false;
     let mut sort = TermSort::default();
     let mut categories = Vec::new();
+    let mut localizable = None;
     let mut limit = None;
     let mut cursor = None;
     for (k, v) in query_pairs(raw.as_deref())? {
@@ -90,6 +91,7 @@ pub async fn list(State(s): State<ApiState>, RawQuery(raw): RawQuery) -> ApiResu
             "contains" => contains = Some(text_param("contains", v)?),
             "in_use" => in_use = boolean("in_use", &v)?,
             "include_deprecated" => include_deprecated = boolean("include_deprecated", &v)?,
+            "localizable" => localizable = Some(boolean("localizable", &v)?),
             "sort" => {
                 sort = TermSort::parse(&v)
                     .ok_or_else(|| ApiError::invalid(format!("invalid sort {v}")))?
@@ -126,6 +128,7 @@ pub async fn list(State(s): State<ApiState>, RawQuery(raw): RawQuery) -> ApiResu
             sort,
             include_deprecated,
             categories: &categories,
+            localizable,
             limit,
             cursor: cursor.as_deref(),
         })?))
@@ -229,6 +232,8 @@ pub struct TermPatchBody {
     replaced_by: Option<Option<i64>>,
     #[serde(default, deserialize_with = "double_option")]
     mirror_of: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    localizable: Option<Option<bool>>,
 }
 
 /// 区分「没有这个字段」（None）与「字段为 null」（Some(None)）。
@@ -262,6 +267,7 @@ pub async fn patch_one(
         && body.deprecated.is_none()
         && body.replaced_by.is_none()
         && body.mirror_of.is_none()
+        && body.localizable.is_none()
     {
         return Err(ApiError::invalid("patch must contain at least one field"));
     }
@@ -305,6 +311,7 @@ pub async fn patch_one(
                 deprecated: body.deprecated,
                 replaced_by,
                 mirror_of,
+                localizable: body.localizable,
             },
         )?;
         term_view(&s, id)

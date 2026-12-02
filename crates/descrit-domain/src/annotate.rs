@@ -9,16 +9,16 @@ pub const PROVIDER_WD14: &str = "builtin:wd14";
 /// 人工提交的修订的 actor。
 pub const ACTOR_HUMAN: &str = "human";
 
-/// 契约 `ProviderId`：`^(builtin|plugin|source):[A-Za-z0-9._@:-]+$`。
+/// 契约 `ProviderId`：`^(builtin|plugin|source|llm|region):[A-Za-z0-9._@:/-]+$`。
 pub fn valid_provider_id(s: &str) -> bool {
     let Some((ns, rest)) = s.split_once(':') else {
         return false;
     };
-    matches!(ns, "builtin" | "plugin" | "source")
+    matches!(ns, "builtin" | "plugin" | "source" | "llm" | "region")
         && !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'))
+        && rest.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'/' | b'-')
+        })
 }
 
 /// 契约 `ModelId`（模型目录名）：`^[a-z0-9][a-z0-9._-]{0,63}$`。
@@ -187,6 +187,8 @@ mod tests {
             "plugin:x@1.0",
             "source:01ABC",
             "plugin:a:b-c_d.e",
+            "llm:openai/gpt-4o",
+            "region:la",
         ] {
             assert!(valid_provider_id(ok), "{ok}");
         }

@@ -17,6 +17,7 @@ mod issues;
 mod jobs;
 mod media;
 mod profiles;
+mod providers;
 mod references;
 mod review_batches;
 mod system;
@@ -216,6 +217,39 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/settings",
             get(annotate::get_settings).patch(annotate::patch_settings),
+        )
+        .route("/api/llm/providers", get(providers::list_llm))
+        .route(
+            "/api/llm/providers/models",
+            post(providers::list_models)
+                .put(providers::put_reserved)
+                .delete(providers::delete_reserved),
+        )
+        .route(
+            "/api/llm/providers/test",
+            post(providers::test_llm)
+                .put(providers::put_reserved)
+                .delete(providers::delete_reserved),
+        )
+        .route(
+            "/api/llm/providers/{name}",
+            put(providers::put_llm).delete(providers::delete_llm),
+        )
+        .route("/api/region/providers", get(providers::list_region))
+        .route(
+            "/api/region/providers/test",
+            post(providers::test_region)
+                .put(providers::put_reserved)
+                .delete(providers::delete_reserved),
+        )
+        .route(
+            "/api/region/providers/{name}",
+            put(providers::put_region).delete(providers::delete_region),
+        )
+        .route("/api/credentials", get(providers::list_credentials))
+        .route(
+            "/api/credentials/{name}",
+            put(providers::put_credential).delete(providers::delete_credential),
         )
         .route(
             "/api/reference-vocabularies",

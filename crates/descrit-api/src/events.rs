@@ -62,6 +62,12 @@ enum WireEvent {
     },
     #[serde(rename = "profiles.changed")]
     ProfilesChanged { profile_ids: Vec<ProfileId> },
+    #[serde(rename = "llm_providers.changed")]
+    LlmProvidersChanged,
+    #[serde(rename = "region_providers.changed")]
+    RegionProvidersChanged,
+    #[serde(rename = "credentials.changed")]
+    CredentialsChanged,
 }
 
 pub async fn subscribe(
@@ -111,6 +117,9 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
             build_ids,
         },
         Event::ProfilesChanged(profile_ids) => WireEvent::ProfilesChanged { profile_ids },
+        Event::LlmProvidersChanged => WireEvent::LlmProvidersChanged,
+        Event::RegionProvidersChanged => WireEvent::RegionProvidersChanged,
+        Event::CredentialsChanged => WireEvent::CredentialsChanged,
     }))
 }
 

@@ -231,7 +231,7 @@ pub struct ParsedDescription {
 }
 
 /// 去掉开头的 BOM、首尾空白、一个 `<think>…</think>` 块与一层代码围栏。
-fn strip_wrappers(raw: &str) -> &str {
+pub(crate) fn strip_wrappers(raw: &str) -> &str {
     let mut s = raw.trim_start_matches('\u{feff}').trim();
     if let Some(rest) = s.strip_prefix("<think>")
         && let Some(end) = rest.find("</think>")
@@ -252,7 +252,7 @@ fn strip_wrappers(raw: &str) -> &str {
 
 /// 解析出第一个 JSON 对象：整段解析；不以 `{` 开头或整段解析失败时，取第一个 `{` 到最后一个 `}` 之间的内容；
 /// 仍然失败时取开头的第一个 JSON 值（忽略其后的文字）。
-fn json_object(s: &str) -> Option<Map<String, Value>> {
+pub(crate) fn json_object(s: &str) -> Option<Map<String, Value>> {
     let whole = || serde_json::from_str::<Value>(s).ok();
     let braces = || {
         let (a, b) = (s.find('{')?, s.rfind('}')?);

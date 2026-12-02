@@ -6,12 +6,12 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use descrit_app::{
-    AnnotateRequest, AutofillPatch, ManifestSource, ModelRegistry, RunRequest, TagCategory,
-    catalog_items,
+    AnnotateRequest, AutofillPatch, ManifestSource, ModelRegistry, NlGatePatch, RunRequest,
+    SettingsPatch, TagCategory, catalog_items,
 };
 use descrit_domain::{
     AssetId, ExecutionProvider, JobId, ModelProblem, PROVIDER_WD14, ProposalKind, Rating,
-    RatingScores, VocabularyId,
+    RatingScores, RemoteProviderProblem, VocabularyId,
 };
 use descrit_query::{JobView, SettingsView};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -23,9 +23,11 @@ use crate::{ApiState, blocking};
 
 #[derive(Serialize)]
 pub struct AnnotatorView {
-    provider: &'static str,
+    provider: String,
     kinds: Vec<ProposalKind>,
     available: bool,
+    problem: Option<RemoteProviderProblem>,
+    model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -38,12 +40,14 @@ pub async fn annotators(State(s): State<ApiState>) -> ApiResult<Json<AnnotatorLi
         Ok(Json(AnnotatorList {
             items: s
                 .app
-                .annotators()
+                .annotators()?
                 .into_iter()
                 .map(|a| AnnotatorView {
                     provider: a.provider,
                     kinds: a.kinds,
                     available: a.available,
+                    problem: a.problem,
+                    model: a.model,
                 })
                 .collect(),
         }))
@@ -377,36 +381,86 @@ pub struct AutofillPatchBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NlGatePatchBody {
+    #[serde(default)]
+    min_chars: Option<i64>,
+    #[serde(default)]
+    max_chars: Option<i64>,
+    #[serde(default)]
+    max_unaligned_ratio: Option<f64>,
+    #[serde(default)]
+    min_reference_coverage: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsPatchBody {
     #[serde(default)]
     autofill: Option<AutofillPatchBody>,
+    #[serde(default)]
+    nl_gate: Option<NlGatePatchBody>,
+}
+
+/// 门槛的字数：负数或过大时 400（范围由 `NlGateSettings::validate` 检查）。
+fn gate_chars(v: Option<i64>, field: &str) -> ApiResult<Option<u32>> {
+    v.map(|v| {
+        u32::try_from(v)
+            .map_err(|_| ApiError::invalid_at(format!("nl_gate.{field}"), "out of range"))
+    })
+    .transpose()
 }
 
 pub async fn patch_settings(
     State(s): State<ApiState>,
     ApiJson(body): ApiJson<SettingsPatchBody>,
 ) -> ApiResult<Json<SettingsView>> {
-    let Some(autofill) = body.autofill else {
+    if body.autofill.is_none() && body.nl_gate.is_none() {
         return Err(ApiError::invalid("patch must contain at least one field"));
-    };
-    if autofill.tags.is_none()
-        && autofill.rating.is_none()
-        && autofill.nl.is_none()
-        && autofill.items.is_none()
-    {
-        return Err(ApiError::invalid_at(
-            "autofill",
-            "patch must contain at least one field",
-        ));
     }
+    let autofill = match body.autofill {
+        Some(a) => {
+            if a.tags.is_none() && a.rating.is_none() && a.nl.is_none() && a.items.is_none() {
+                return Err(ApiError::invalid_at(
+                    "autofill",
+                    "patch must contain at least one field",
+                ));
+            }
+            Some(AutofillPatch {
+                tags: a.tags,
+                rating: a.rating,
+                nl: a.nl,
+                items: a.items,
+            })
+        }
+        None => None,
+    };
+    let nl_gate = match body.nl_gate {
+        Some(g) => {
+            if g.min_chars.is_none()
+                && g.max_chars.is_none()
+                && g.max_unaligned_ratio.is_none()
+                && g.min_reference_coverage.is_none()
+            {
+                return Err(ApiError::invalid_at(
+                    "nl_gate",
+                    "patch must contain at least one field",
+                ));
+            }
+            Some(NlGatePatch {
+                min_chars: gate_chars(g.min_chars, "min_chars")?,
+                max_chars: gate_chars(g.max_chars, "max_chars")?,
+                max_unaligned_ratio: g.max_unaligned_ratio,
+                min_reference_coverage: g.min_reference_coverage,
+            })
+        }
+        None => None,
+    };
     blocking(move || {
-        let autofill = s.app.patch_settings(AutofillPatch {
-            tags: autofill.tags,
-            rating: autofill.rating,
-            nl: autofill.nl,
-            items: autofill.items,
-        })?;
-        Ok(Json(SettingsView { autofill }))
+        let settings = s.app.update_settings(SettingsPatch { autofill, nl_gate })?;
+        Ok(Json(SettingsView {
+            autofill: settings.autofill,
+            nl_gate: settings.nl_gate,
+        }))
     })
     .await
 }

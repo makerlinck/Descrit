@@ -672,6 +672,7 @@ fn queued_requests_respond_to_cancel() {
     ep.limiter = Some(Limiter {
         key: "llm:queued".into(),
         permits: 1,
+        version: 0,
     });
     let holder_cancel = cancel();
     let holder = {
@@ -715,6 +716,7 @@ fn concurrency_is_limited_per_provider() {
         ep.limiter = Some(Limiter {
             key: "llm:limited".into(),
             permits,
+            version: 0,
         });
         let handles: Vec<_> = (0..4)
             .map(|_| {

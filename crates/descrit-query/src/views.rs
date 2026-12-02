@@ -4,10 +4,10 @@ use descrit_domain::{
     AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent, BatchId,
     BatchOutcome, BatchStatus, BatchVerdict, CollectionId, CollectionKind, EntityId, EntityKind,
     EntryOp, EntryResolution, EquivalenceGroupId, IssueId, IssueStatus, ItemStatus, JobError,
-    JobId, JobKind, JobResult, JobStatus, MediaType, NlVerdict, Promotion, ProposalId,
-    ProposalStatus, Rating, RatingScores, ReferenceCategory, ReferenceFormat, ReferenceSize,
-    ReferenceTermId, ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId,
-    TermTrait, Timestamp, VocabularyId,
+    JobId, JobKind, JobResult, JobStatus, MediaType, NlGateSettings, NlVerdict, Promotion,
+    ProposalId, ProposalStatus, Rating, RatingScores, ReferenceCategory, ReferenceFormat,
+    ReferenceSize, ReferenceTermId, ResourceClass, ReviewState, RevisionAction, SourceId,
+    TermCategory, TermId, TermTrait, Timestamp, VocabularyId,
 };
 use serde::Serialize;
 
@@ -169,6 +169,7 @@ pub struct TermBrief {
     pub category: TermCategory,
     pub traits: Vec<TermTrait>,
     pub deprecated: bool,
+    pub localizable: bool,
 }
 
 /// 契约 `EntityRef`。
@@ -449,6 +450,10 @@ pub struct TermView {
     pub equivalence: Option<EquivalenceGroupView>,
     /// 当前基准中含有该词条的资源数（含回收站）
     pub usage: u64,
+    /// 可定位（画面中能框出来的东西）
+    pub localizable: bool,
+    /// localizable 是否由人设置
+    pub localizable_manual: bool,
 }
 
 /// 契约 `TermMatch`。
@@ -459,6 +464,7 @@ pub struct TermMatch {
     pub category: TermCategory,
     pub traits: Vec<TermTrait>,
     pub deprecated: bool,
+    pub localizable: bool,
     pub entity: Option<EntityRef>,
     pub usage: u64,
     /// 通过别名命中时为该别名
@@ -620,6 +626,7 @@ pub struct ProposalList {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SettingsView {
     pub autofill: AutofillSettings,
+    pub nl_gate: NlGateSettings,
 }
 
 // ---------- 参考词库与等价（M2b） ----------
