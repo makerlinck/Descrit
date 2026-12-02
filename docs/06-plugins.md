@@ -142,6 +142,11 @@ interface OutputDir {
 
 SAM、Grounding DINO、各类 VLM 这样需要 Python 生态的模型，由用户自己运行成 HTTP 服务，Descrit 通过 Annotator 插件去调用。Descrit 本体**不安装也不管理** Python 环境。以后可以另外发布一个可选的官方模型服务包，但它独立于 Descrit 本体发布。
 
+两类常见的外部模型不需要插件：
+
+- **视觉 LLM**：按 OpenAI 兼容或 Anthropic 协议直接调用（本地服务或远程 API），见 05 §6；
+- **开放词汇的定位与文字识别模型**：用户把模型包成实现区域提供方协议 `descrit.region.v1`（`contracts/region-provider.yaml`）的 HTTP 服务，在设置中添加为区域提供方。
+
 ## 7. 设置界面
 
 v1 不允许插件注入界面组件。插件的配置界面由核心根据 `config_schema`（JSON Schema）自动渲染成表单；导入参数表单由 `params_schema` 渲染。
@@ -151,5 +156,5 @@ v1 不允许插件注入界面组件。插件的配置界面由核心根据 `con
 | 扩展点 | 内置实现 |
 | --- | --- |
 | Importer | 本地目录（支持递归和 sidecar 文本文件）、URL 列表 |
-| Annotator | WD14（原生 ort）、通用 OpenAI 兼容 VLM（可配置 prompt） |
-| Exporter | 文件夹（图片 + 同名 caption 文件，形式随产物格式）、JSONL（M3）。MOSS JSON 是输出格式（`json_shape: moss.v1`，M4），由文件夹导出器写成同名 `.json`，不是单独的导出器 |
+| Annotator | WD14（原生 ort）；视觉 LLM 的画面描述（OpenAI 兼容与 Anthropic 协议，提示词随 Descrit 版本固定）；区域提供方（`descrit.region.v1` 协议） |
+| Exporter | 文件夹（图片 + 同名 caption 文件，形式随产物格式）、JSONL（M3）。MOSS JSON 是输出格式（`json_shape: moss.v1`，M5），由文件夹导出器写成同名 `.json`，不是单独的导出器 |

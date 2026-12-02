@@ -26,10 +26,13 @@ Cargo.toml            Cargo workspace（版本号唯一来源：[workspace.packa
 rust-toolchain.toml
 crates/               Rust crates，分层与依赖规则见 docs/05-architecture.md §2
 web/                  前端（React + TypeScript + Vite）
-contracts/            前后端契约，规则见 contracts/README.md
+contracts/            前后端契约与外部协议，规则见 contracts/README.md
 docs/                 设计文档
 design/               品牌与视觉稿
+contrib/              参考适配器等附带内容（如区域提供方的适配脚本）
 ```
+
+`contrib/` 中的内容不属于任何构建产物，**不随发行版分发**：它们是独立的进程或脚本，各自写明依赖与许可（例如适配的模型权重可能有自己的许可限制），由用户自行安装与运行。
 
 ## 检查命令
 
@@ -38,6 +41,7 @@ design/               品牌与视觉稿
 ```bash
 # 契约
 uvx --from openapi-spec-validator openapi-spec-validator contracts/openapi.yaml
+uvx --from openapi-spec-validator openapi-spec-validator contracts/region-provider.yaml
 
 # 后端（--locked：Cargo.lock 必须已与各 Cargo.toml 同步并入库）
 cargo fmt --all --check
@@ -67,7 +71,8 @@ GitHub Actions（`.github/workflows/ci.yml`）在推送到 `main` 与每个 PR �
 9. **测试**：
    - domain 写纯单元测试；app 用端口的内存实现测试；store 与 query 用 SQLite 内存库测试；
    - api 的集成测试用契约 schema 校验响应；
-   - 前端的组件测试使用 MSW，mock 数据必须符合契约。
+   - 前端的组件测试使用 MSW，mock 数据必须符合契约；
+   - **LLM 与区域提供方只用 mock 测试**：测试与 CI 不连接任何真实的 LLM 或区域服务，也不下载或运行这类模型。后端用 `descrit-llm` 的 mock 服务（监听 127.0.0.1，走与生产相同的 HTTP 路径），前端用 MSW；真实提供方的联调由人在本机进行。
 
 ## Git 流程
 

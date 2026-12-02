@@ -133,7 +133,7 @@ CREATE TABLE terms (
   usage_count  INTEGER NOT NULL DEFAULT 0,    -- 当前基准中含该词条的资源数（含回收站），由触发器维护
   deprecated   INTEGER NOT NULL DEFAULT 0 CHECK (deprecated IN (0,1)),
   replaced_by  INTEGER REFERENCES terms(term_id),      -- 弃用后的替代词条
-  mirror_of    INTEGER REFERENCES terms(term_id),      -- 左右镜像对（对称维护，M5 的派生使用）
+  mirror_of    INTEGER REFERENCES terms(term_id),      -- 左右镜像对（对称维护，M7 的派生使用）
   entity_id    TEXT REFERENCES entities(entity_id),    -- 本词条是其身份词条的实体
   CHECK (replaced_by IS NULL OR deprecated = 1),
   CHECK (replaced_by IS NULL OR replaced_by <> term_id),

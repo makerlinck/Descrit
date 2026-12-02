@@ -38,24 +38,30 @@ Target ──1:N── Patch（按 asset × target）
   "reference_size": {"width": 1024, "height": 768},
   "bbox_coord_space": "abs_centralized",
   "bbox_format": "yxyx",
-  "tags": ["1girl", "silver_hair", "red_dress", "standing", "rain"],
+  "tags": ["1girl", "long_hair", "silver_hair", "red_dress", "standing", "rain"],
   "nl": "A girl with long silver hair in a red dress stands in the rain on a city street at night.",
+  "nl_links": [
+    {"span": [12, 28], "terms": ["long_hair"], "item": null, "origin": "model"},
+    {"span": [17, 28], "terms": ["silver_hair"], "item": null, "origin": "model"},
+    {"span": [34, 43], "terms": ["red_dress"], "item": "it_01", "origin": "surface"}
+  ],
   "rating": "general",
   "items": [
     {
       "id": "it_01",
       "label": "object",
       "text": "A girl with long silver hair wearing a red dress.",
+      "content": null,
       "bbox": [-300, -180, 384, 160],
-      "entity": "char:alice",
       "terms": ["1girl", "silver_hair", "red_dress"]
     },
     {
       "id": "it_02",
       "label": "watermark",
       "text": "Artist signature in the lower-right corner.",
+      "content": "@artist",
       "bbox": [300, 380, 360, 500],
-      "attrs": {"method": "text", "content": "@artist"}
+      "terms": []
     }
   ]
 }
@@ -66,9 +72,13 @@ Target ──1:N── Patch（按 asset × target）
 - `tags` 存词条名（原样，已解析别名），顺序即人工排序；提交的内容中既不是词条也不是别名的名称，提交时自动建为 `unknown` 分类的词条；
 - `nl` 只存英文，这是唯一一份最精确的权威描述，其它语言由编译器翻译产出（03 §5.1）。写入时做语言检测（§2.1）：自动来源的非英文结果直接判为无效，人工编辑时给出提示；
 - `items[].terms` 必须是 `tags` 的子集，这是 Grounding 的约束；
-- `items[].id` 跨修订保持稳定，用于 diff、派生继承和修补定位；
+- `items[].id` 跨修订保持稳定，用于 diff、派生继承和修补定位。人工新建的条目由客户端生成 id；区域提供方提出的条目由服务端按内容确定性地生成（§3.4），接受时沿用；
+- `items[].label` 为 `object`（物体或人物）、`watermark`（水印或署名）、`censor`（遮挡）、`border`（边框）、`style`（风格）、`text`（画面中的其它文字，如招牌、对白、标题）；
+- `items[].text` 是英文描述，可以为空；`items[].content` 是画面中文字的原文（任何语言，原样，≤500 字符），只用于 `watermark` 与 `text`，其它条目为 null。读出文字、判断它是不是署名、认定作者是三回事：原文是证据，放在 `content`；描述放在 `text`；
+- 条目与实体的关联（如某个框是哪个角色）、按 label 的附加属性（如 border 的取值、style 的风格列表）以后再加，目前条目只有上面这些字段；
 - bbox 必须是有限数、正面积、落在 `reference_size` 内；
 - `style` / `border` 这类全局条目使用整图 bbox；
+- `nl_links` 是 NL 中的片段与它所表达的词条、区域条目之间的链接（§2.2），必填，可以为空；
 - 内容为空（无 tags、无 NL、无 items、无 rating）的文档归一为"空基准"，状态为 `empty`。
 
 ### 2.1 NL 语言检测
@@ -90,6 +100,31 @@ Target ──1:N── Patch（按 asset × target）
    - 其余 → `undetermined`。
 
 人工提交非英文 NL 不拒绝，只由界面提示。
+
+### 2.2 NL 的片段链接
+
+`nl_links` 的每一条是 `{span, terms, item, origin}`：
+
+- `span` 为 `[start, end)`，NL 中的半开区间，以 **UTF-16 码元**计（与浏览器中字符串的下标一致，编辑器可以直接使用选区的下标）；
+- `terms` 是这个片段所表达的词条，`item` 是它所指的区域条目（或 null）；
+- `origin`：`model`（描述模型给出、经对齐找到原文位置）、`surface`（按词条的表面形式在 NL 中匹配补上）、`human`（人工添加）。
+
+校验（规范化时进行，违反时提交返回 400，并指出出错的链接）：
+
+- `nl` 为 null 时 `nl_links` 必须为空；
+- 规范化去掉 NL 开头的空白时，所有区间按去掉的长度前移；之后必须满足 `0 ≤ start < end ≤ NL 的 UTF-16 长度`，且不切开代理对；
+- 每条至少有一个词条或一个条目；`terms` 按与 `tags` 相同的规则解析、去重之后至多 16 个，并且是 `tags` 的子集；`item` 必须是 `items` 中的 id；
+- 区间互不相同（同一区间的链接合并为一条）；任意两条要么不相交，要么一条包含另一条，不允许部分交叉；
+- 至多 300 条；规范化之后按 `(start 升序, end 降序)` 排序。
+
+级联：自动动作改写 `tags` 或 `items` 时，链接随之调整。
+
+- 自动填充整体替换 `tags` 或 `items` 之后：链接中已不在 `tags` 中的词条删去，指向已不存在条目的 `item` 置为 null，两者都空的链接删去；
+- 「统一资源库中的词条记录」改写词条名时，链接中的名称一并改写。
+
+这是「`tags` 替换后，条目中不再属于 `tags` 的关联词条一并去掉」（02 §4.2）的推广。人工提交不做级联：编辑器在保存前自己去掉失效的部分（编辑 NL 时，区间随插入与删除平移，与改动处相交的链接丢弃）。
+
+链接只表达「这段文字说的是这个词条或这个区域」，不改变编译的输入：tags 格式的产物与指纹都不受它影响。链接到实体（`entity`）以后随实体删除时的处理一起加入。
 
 ## 3. 核心表
 
@@ -147,7 +182,9 @@ CREATE TABLE terms (                        -- 资源库词表
   traits        TEXT NOT NULL DEFAULT '',   -- 逗号分隔：framing（构图类）、directional（方向性）、quality（画质类）、verbatim（渲染时不做字符转换）
   mirror_of     INTEGER REFERENCES terms(term_id),     -- 左右镜像对，供翻转派生互换（对称维护）
   deprecated    INTEGER NOT NULL DEFAULT 0,            -- 已弃用：不再推荐使用，已有基准不变
-  replaced_by   INTEGER REFERENCES terms(term_id)      -- 弃用后的替代词条（可选）
+  replaced_by   INTEGER REFERENCES terms(term_id),     -- 弃用后的替代词条（可选）
+  localizable        INTEGER NOT NULL DEFAULT 0,       -- 可定位（有效值），见下方「可定位」
+  localizable_manual INTEGER NOT NULL DEFAULT 0        -- 可定位是否由人设置
 );
 CREATE TABLE term_aliases (
   alias    TEXT PRIMARY KEY,
@@ -251,6 +288,13 @@ CREATE TABLE equivalence_members (
 - 实体的 kind 决定它的身份词条的分类：character ↔ character、copyright ↔ copyright、artist ↔ artist、object ↔ general。一个词条至多是一个实体的身份词条；
 - 固有属性可以是任意分类的词条，但不能是本实体的身份词条。
 
+可定位：
+
+- 词条指的是画面中能框出来的东西时为**可定位**。区域提供方的「可定位词条」查询、画面描述的参考词条（以及要求覆盖的显著词条）都按它筛选，查询时直接按这一列，不在 SQL 中重现规则；
+- 默认规则（带版本号）：`character` 为是；`general` 在名称去掉末尾的 `_(限定词)` 之后，最后一个词在内置的英文**对象中心词表**中、且没有 framing、directional、quality 特征时为是；其它分类为否。对象中心词表约 300 个词，覆盖服装、配饰、物品、动物、载具、食物、武器、家具、植物、建筑等，不收身体部位与发色、瞳色这类属性词：`red_umbrella`、`school_uniform` 为是，`long_hair`、`smile`、`looking_at_viewer` 为否；
+- 新建词条、或分类与特征改变时，对非人工设置的词条重算；规则的版本变化后（记在设置的 `localizable_rules_version` 中），启动时重算全部非人工设置的词条；
+- 人可以逐个设为是或否（`localizable_manual = 1`，之后不随默认规则变化），也可以回到默认。
+
 ### 3.3 基准
 
 ```sql
@@ -276,13 +320,13 @@ CREATE TABLE baseline_terms (
 );
 
 CREATE TABLE baseline_items (
-  item_id     TEXT NOT NULL,
   asset_id    TEXT NOT NULL REFERENCES baselines(asset_id),
-  label       TEXT NOT NULL CHECK (label IN ('object','watermark','censor','border','style')),
-  text        TEXT NOT NULL,
+  item_id     TEXT NOT NULL,
+  position    INTEGER NOT NULL,             -- 在文档中的顺序
+  label       TEXT NOT NULL CHECK (label IN ('object','watermark','censor','border','style','text')),
+  text        TEXT NOT NULL,                -- 英文描述
+  content     TEXT,                         -- 文字的原文，只用于 watermark 与 text
   bbox        TEXT NOT NULL,                -- JSON [y_min, x_min, y_max, x_max]
-  entity_id   TEXT REFERENCES entities(entity_id),
-  attrs_json  TEXT,                         -- watermark.method/content、border.value、style.styles 等
   PRIMARY KEY (asset_id, item_id)
 );
 
@@ -321,6 +365,8 @@ CREATE VIRTUAL TABLE baseline_fts USING fts5(
 );
 ```
 
+`nl_links` 不建投影表，只存在基准文档里（读取基准本来就读文档）。
+
 所有基准写入都只能经过一个服务入口：
 
 ```text
@@ -337,11 +383,11 @@ baseline.commit(asset_id, expected_revision, change, action, actor) -> new_revis
 CREATE TABLE proposals (
   proposal_id   TEXT PRIMARY KEY,
   asset_id      TEXT NOT NULL REFERENCES assets(asset_id),
-  provider      TEXT NOT NULL,              -- 'builtin:wd14' / 'plugin:<id>' / 'source:<source_id>'；替代按 (asset_id, provider, kind)
-  provider_version TEXT NOT NULL,           -- 'wd-vit-tagger-v3@<模型sha 前 12 位>' / '<ver>#<hash>'
-  params_hash   TEXT NOT NULL,              -- 阈值、prompt 版本等
+  provider      TEXT NOT NULL,              -- 'builtin:wd14' / 'llm:<提供方>/<模型 key>' / 'region:<提供方>' / 'plugin:<id>' / 'source:<source_id>'；替代按 (asset_id, provider, kind)
+  provider_version TEXT NOT NULL,           -- 'wd-vit-tagger-v3@<模型sha 前 12 位>' / '<模型>@<revision 或 ->' / '<ver>#<hash>'
+  params_hash   TEXT NOT NULL,              -- 阈值、prompt 版本、查询配置等
   kind          TEXT NOT NULL CHECK (kind IN ('tags','nl','items','rating')),
-  payload_json  TEXT NOT NULL,              -- 提供方输出：tags 带置信度；items 带 bbox
+  payload_json  TEXT NOT NULL,              -- 提供方输出与运行元数据：tags 带置信度；nl 与 items 带信号、发送的图像尺寸、用量与耗时
   entries_json  TEXT NOT NULL,              -- 相对 base_revision 的条目（add / remove / set ……），各自带处理结果
   open_entries  INTEGER NOT NULL,           -- 尚未处理的条目数
   base_revision INTEGER,                    -- 生成时对应的基准修订
@@ -362,6 +408,20 @@ CREATE TABLE measurements (
 ```
 
 提议按**条目**处理（例如单个词条的加入或删除），每个条目的结果为 open / accepted / rejected / applied，规则见 02 §4。提议状态由条目推出：还有未处理的条目为 `pending`；全部处理完、至少接受一条为 `accepted`，否则为 `rejected`。`applied` 表示被自动填入了草稿；`superseded` 表示同一提供方、同一类型的新结果替代了它，或基准被回退、清空。
+
+各类提议的条目：
+
+| 类型 | 提供方 | 条目 | 「满足」（人工保存时记为接受） |
+| --- | --- | --- | --- |
+| `tags` | WD14 | `add:<tag>`，带置信度 | tag 在基准 tags 中 |
+| `tags` | LLM | `remove:<tag>`：与画面矛盾的参考词条，置信度为 null，带理由 | tag 不在基准 tags 中 |
+| `rating` | WD14 | 一个 `set`，带置信度 | 基准 rating 等于该值 |
+| `nl` | LLM | 一个 `set:<NL 的 SHA-256 前 16 位十六进制>`，内容为 NL 与它的链接 | 基准 NL 等于条目的 NL；或保存时显式接受（接受之后又编辑过） |
+| `items` | 区域提供方 | 每个区域一个 `add:<item_id>`，内容为完整的条目，另带查询与分数（没有校准过的置信度时为 null） | 基准 items 中有这个 id（接受后调整过 bbox 也算） |
+
+- 区域条目的 id 是确定性的：`"it_" + base36(sha256(provider_version | label | 查询文字 | 按 1/200 量化的 bbox))` 的前 12 位，与基准中内容不同的条目同名时追加序号重新生成。同一模型与参数再次运行时，被拒绝过的框得到同一个 id，所以不再提出；
+- NL 与区域条目的提议中，链接与条目的词条可以不在当前基准中（例如同一次运行中仍在待审的词条）；接受时按草稿中的 tags 与 items 过滤；
+- `nl` 与 `items` 提议的 payload 还带信号：丢弃的链接数、门槛的逐项结果、没有定位到的词条、丢弃的框等，只用于显示与是否自动填入的判断（02 §4.2）。
 
 ### 3.5 集合、数据集成员与快照
 
@@ -414,7 +474,7 @@ CREATE TABLE snapshot_entries (
 - 词条：包含 / 排除，按蕴含关系展开（搜 `long_hair` 也命中 `very_long_hair`）；
 - 审核状态、是否 protected、所属抽检批次；
 - 分级、来源站点、导入时间、是否派生；
-- 区域条目：是否有某类条目，是否关联某个实体；
+- 区域条目：是否有某类条目（按关联的实体筛选随条目与实体的关联一起加入）；
 - NL 与条目文本全文检索（FTS5）；
 - 度量区间，例如美学分大于 0.7；
 - 是否有未处理的 issue、是否有待审提议；

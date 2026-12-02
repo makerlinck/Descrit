@@ -2,7 +2,7 @@
 //! 文件、文件名与 caption 文件的内容。写到哪里（服务器目录或 zip 流）由导出端口 `ExportSink` 决定。
 //!
 //! caption 文件的形式随产物格式：文本格式（M3 的 `tags`，以后的 `nl`、`mixed`）写文本文件，扩展名为
-//! `caption_extension`；结构化格式（M4 的 `json`）写 `<asset_id>.json`，不受 `caption_extension` 影响。M3 只实现
+//! `caption_extension`；结构化格式（M5 的 `json`）写 `<asset_id>.json`，不受 `caption_extension` 影响。M3 只实现
 //! 文本一支，但布局函数按格式区分。
 
 use serde::Serialize;
@@ -15,7 +15,7 @@ pub const JSONL_FILE: &str = "metadata.jsonl";
 /// 产物的格式决定 caption 文件的形式。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CaptionForm {
-    /// 文本文件（tags；M4 的 nl、mixed）
+    /// 文本文件（tags；M5 的 nl、mixed）
     Text,
 }
 
@@ -95,7 +95,7 @@ struct JsonlLine<'a> {
 }
 
 /// `metadata.jsonl` 的一行（含末尾的换行）：`{"file_name": "<asset_id>.<扩展名>", "text": "<caption>"}`。
-/// 结构化格式（M4）以对象写入 text。
+/// 结构化格式（M5）以对象写入 text。
 pub fn jsonl_line(item: &ExportItem<'_>) -> String {
     let file_name = image_file_name(item.asset_id, item.media);
     let mut line = match item.form {

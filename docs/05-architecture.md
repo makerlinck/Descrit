@@ -11,7 +11,8 @@
 | 数据库 | SQLite（WAL）+ FTS5 | rusqlite：单写连接 + 读连接池；1.0 前只有一份当前 schema，不写迁移（见 README §7） |
 | 向量检索 | sqlite-vec（可选） | 相似图检索、近重复检测 |
 | 原生推理 | ort（ONNX Runtime） | WD14、嵌入模型；执行提供方在运行时选择 CUDA / DirectML / CoreML / CPU |
-| LLM / VLM | HTTP 客户端 | OpenAI 兼容协议为主，另支持 Anthropic、Gemini；本地服务或远程 API 由用户配置 |
+| LLM / VLM | HTTP 客户端 | OpenAI 兼容与 Anthropic 两种协议（Gemini 等走它们的 OpenAI 兼容端点）；本地服务或远程 API 由用户配置 |
+| 区域定位 | HTTP 客户端 | 外部的区域提供方，协议 `descrit.region.v1`（`contracts/region-provider.yaml`）；模型由用户自己运行 |
 | 插件 | rquickjs（QuickJS） | 见 06 |
 | Python | 不内置 | 只作为外部 HTTP 服务，由插件适配 |
 
@@ -28,7 +29,7 @@
 | 读侧 | `descrit-query` | 只读查询：资源库筛选、全文检索、计数与统计、各种列表；直接查 SQLite，返回视图数据 | domain（只用其中的类型） |
 | 适配器 | `descrit-store` | SQLite 仓储（实现存储端口）、schema 初始化、CAS、缩略图 | app、domain |
 | | `descrit-ml` | ort 推理：WD14、嵌入（实现标注端口、嵌入端口）；运行库与模型的自动获取 | app、domain、net |
-| | `descrit-llm` | LLM HTTP 客户端（实现文本端口、视觉端口） | app、domain、net |
+| | `descrit-llm` | 远程推理：LLM 文本与视觉、区域定位（实现 `LlmClient`、`RegionClient`）；两者共用传输重试、每个提供方的并发上限、图像编码与凭据注入 | app、domain、net |
 | | `descrit-plugins` | QuickJS 宿主：把插件包装成导入、标注、规则、导出端口 | app、domain |
 | | `descrit-jobs` | 持久任务队列与调度器（实现任务端口，执行时调用用例） | app、domain |
 | | `descrit-export` | 导出端口 `ExportSink` 的两种实现：写服务器目录（先写临时名再重命名）与 zip 流（M3） | app、domain |
@@ -56,7 +57,7 @@ descrit-server / descrit-desktop
 3. **端口按能力切分，让不变量在类型层面成立**：
    - 标注提供方（包括插件）只拿得到 `ProposalSink`，没有写基准的能力（I1、I6）；
    - 写基准只有 `BaselineCommitter` 一个入口，由审核相关的用例使用；
-   - 编译中的非确定步骤（NL 删除、翻译）通过 `LlmText` 端口调用，结果经缓存端口持久化（I4）；
+   - 远程推理只通过 `LlmClient`、`RegionClient` 两个端口：端口只传消息与图像，不认识「描述」「删除」这些用途，提示词、解析、对齐与门槛都在 domain 与 app 中。采集（画面描述）不缓存输出；编译中的非确定步骤（NL 删除、翻译）复用 `LlmClient::chat`，结果经缓存端口持久化（I4）；
 4. **时间与 ID 也是端口**（`Clock`、`IdGen`）：测试和编译重放可以得到确定的结果；
 5. **事务**：用例通过存储端口的事务句柄完成一次写入，一个用例对应一个事务；不引入通用仓储或工作单元框架；
 6. **不做的样板**：领域类型可以直接序列化；只有 HTTP 的数据形状确实和领域类型不同时，才在 `descrit-api` 里写单独的结构。
@@ -66,8 +67,8 @@ descrit-server / descrit-desktop
 | 类别 | 端口 |
 | --- | --- |
 | 存储 | 资源、基准（含 `BaselineCommitter`）、提议（`ProposalSink`）、词表与实体、集合与快照、数据集与构建、产物缓存、事务句柄 |
-| 内容 | `Cas`（读写原始字节）、`Thumbnailer` |
-| 外部能力 | `Annotator`、`Importer`、`ExportSink`（导出布局是 domain 的纯函数，端口只负责把文件写到目录或 zip 流）、`RuleEngine`、`LlmText`、`Embedder` |
+| 内容 | `Cas`（读写原始字节）、`Thumbnailer`、`ImageDecoder`（`decode` 给本地推理；`decode_scaled` 按 EXIF 校正、只缩小到给定长边，给远程提供方） |
+| 外部能力 | `Annotator`、`Importer`、`ExportSink`（导出布局是 domain 的纯函数，端口只负责把文件写到目录或 zip 流）、`RuleEngine`、`LlmClient`（对话与列出模型）、`RegionClient`（`/info` 与 `locate`）、`Secrets`（凭据的读写，只写不读出到接口）、`Embedder` |
 | 运行 | `JobQueue`、`EventBus`（推送前端）、`Clock`、`IdGen` |
 
 ### 2.4 测试分层
@@ -91,8 +92,8 @@ descrit-server / descrit-desktop
 └───────┬───────────────────────────┬──────────────┘
         │ 出站 HTTP（经 net_guard）  │ 出站 HTTP
 ┌───────▼─────────────┐   ┌─────────▼──────────────────┐
-│ 站点 / 外部模型服务   │   │ LLM / VLM 服务               │
-│ （插件适配，含 Python）│   │ llama.cpp / Ollama / vLLM / API │
+│ 站点 / 外部模型服务   │   │ LLM 与区域提供方              │
+│ （插件适配，含 Python）│   │ llama.cpp / vLLM / API / 区域适配器 │
 └─────────────────────┘   └────────────────────────────┘
 ```
 
@@ -115,13 +116,17 @@ descrit-server / descrit-desktop
   runtime/managed/<版本目录>/       自动获取安装的 ONNX Runtime（§6.2）
   runtime/managed/.staging/<job_id>/  获取运行库时的下载中间文件
   plugins/<plugin_id>@<version>/manifest.json, main.js
+  secrets.bin                     加密的凭据（§7）
+  secret.key                      自动生成的凭据密钥（没有用环境变量或配置提供密钥时，§7）
 ```
 
 - **导入**：v1 统一复制进 CAS，保证资源不可变。后续可以在同一文件系统上改用硬链接；
 - **导出**：图片一律**复制**，不用硬链接：编辑导出的文件不能改动 CAS（I5）。服务器目录导出只写到导出根目录之内（`<data>/exports/` 与配置的 `export_roots`），目标目录必须不存在或为空；也可以以 zip 流式下载，不在服务器上落盘；
 - **编译产物、修补与基准文档**存在 `blobs` 表里，不单独落盘；
 - **备份**：SQLite 在线备份 API + CAS 目录。CAS 只追加，适合用 rsync 做增量备份；
-- **数据交换**：只有一种格式，即基准包（JSONL 格式的基准与来源，可选附带资源文件），用于在实例之间搬运数据。1.0 前只保证同一版本之间可用。
+- **数据交换**：只有一种格式，即基准包（JSONL 格式的基准与来源，可选附带资源文件），用于在实例之间搬运数据。1.0 前只保证同一版本之间可用；
+- **schema 版本**：数据库的 `PRAGMA user_version`，当前为 7（M4：词条的可定位、区域条目的 `text` 标签与原文、LLM 与区域提供方的配置表）。版本不一致时拒绝启动；1.0 前不写迁移，需要重建数据目录；
+- **凭据**：`secrets.bin` 与 `secret.key` 见 §7，不进 SQLite。
 
 ## 5. 任务系统
 
@@ -148,12 +153,37 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
 );
 ```
 
-- **资源类并发上限**：`gpu` 为 1，模型常驻、按 LRU 卸载；`cpu` 为核数 − 1；`net` 为 2（自动获取，§6.2）；`llm` 按提供方配置的并发数。
-  各资源类分别排队（任务的 `queue_position` 是在同类排队任务中的位置）；
-- **取消**：核心任务每处理完一项就检查一次取消标记；插件靠 QuickJS 中断处理器；正在进行的出站 HTTP 直接中止（下载每收到一块检查一次）；
-- **关闭**：正在进行的下载被中止（不等下载完成），任务保持 `running`，下次启动续跑；
+- **资源类并发上限**：`gpu` 为 1，模型常驻、按 LRU 卸载；`cpu` 为核数 − 1；`net` 为 2（自动获取，§6.2；只有区域定位的标注任务）；`llm` 为 2（含画面描述的标注任务）。
+  槽位限制的是同时执行的任务数；发往远程提供方的请求数另由每个提供方的并发上限控制（§6.3）。各资源类分别排队（任务的 `queue_position` 是在同类排队任务中的位置）；
+- **标注任务**：资源类按其中的 run 决定：有画面描述时为 `llm`，否则有区域定位时为 `net`，否则按执行提供方为 `gpu` 或 `cpu`。同一时间只有一个标注任务在执行（预取与运行上下文是单例），所以很长的 LLM 任务会让新的 WD14 任务排队；
+- **取消**：核心任务每处理完一项就检查一次取消标记；插件靠 QuickJS 中断处理器；正在进行的出站 HTTP 直接中止（下载每收到一块检查一次；远程推理的在途请求在 1 秒内中止，这些项不写入结果）；
+- **关闭**：正在进行的下载与远程请求被中止（不等完成），任务保持 `running`，下次启动续跑；
 - **崩溃恢复**：重启时把 `running` 状态的任务改回 `queued`。由于 `job_items` 逐项记录，而写基准又经过 revision 校验，重跑不会重复写入；
 - **实时事件**：任务进度、基准变更、新开 issue 都通过 WebSocket 推送给前端。
+
+### 5.1 远程提供方的任务
+
+LLM 与区域提供方（§6.3）的调用都在标注任务中，由调度器的工作线程同步阻塞地调用端口（`descrit-net` 是阻塞接口、自带运行时，app 中不引入 async）。
+
+- **批**：只有 WD14 的任务逐项处理，带预取。含远程步骤的任务一次处理一批资源，批大小为 2 × 最小的提供方并发数，限制在 2–16：
+  1. 一个短的读事务取出这一批的媒体、基准快照与参考所需的词条信息；
+  2. 不碰数据库：本线程依次跑 WD14，然后每个资源一个线程，依次为解码、区域定位、构造参考、画面描述（必要时追问修复一次）、解析、对齐与补链、门槛的输入；
+  3. 每个资源一个写事务：重读基准与设置，按类型决定直接填入还是提议，合并为一个 `auto_fill` 修订，任务项结果在同一个事务中提交；
+- **一项之内全有或全无**：任何一步失败，这个资源整体失败，什么都不写（WD14 的结果也不写），错误信息写明失败的是哪一步；重试时整项重做，去重使重做不产生重复的提议；
+- **传输重试**：连接错误、超时与可重试的状态（OpenAI 兼容与区域为 429、500、502、503、504，Anthropic 为 429、500、529）至多重试 2 次，间隔 1 秒、4 秒，遵从 `Retry-After`（上限 30 秒）；401、403 为鉴权失败，404 为不存在，其余 4xx 为拒绝，都不重试。每个请求的首字节、读取空闲与总时长都取提供方的超时，响应体至多 4 MiB；
+- **并发**：每个提供方一个先进先出的信号量，许可数为它的并发数，该提供方的全部任务共用；修改并发数从下一个请求起生效。暂不做每分钟请求数的限流，靠并发数与 429；
+- **熔断**（按任务、按提供方计）：
+
+| 条件 | 结果 |
+| --- | --- |
+| 连续 5 项无法连接、超时或 5xx（已经过传输重试） | 任务整体失败，`llm_unavailable` 或 `region_unavailable`；在途请求取消，这些项保持 pending |
+| 1 次鉴权失败或 404 | 同上，立即触发 |
+| 连续 10 项输出无效（修复之后仍然无效） | 任务整体失败，`provider_output_invalid`（多半是模型或结构化输出的配置不对） |
+| 模型拒绝回答，或其它 4xx | 只有该项失败（`provider_refused`，不可重试），不计入 |
+
+- **取消与重试**：取消时在途请求在 1 秒内中止，这些项不写结果；被取消的标注任务可以重试，继续处理剩下的项（远程调用要花时间和费用，不必重新选择资源再跑）；
+- **幂等**：一个资源的结果、提议与修订在同一个写事务中提交；进程在收到回复之后、提交之前退出时，这次调用作废，续跑时重新调用（至少调用一次，至多写入一次）。提供方的配置与凭据、区域提供方的 `/info` 在每次开始执行时读取，重启续跑时重新读取；
+- **不缓存**：LLM 与区域提供方的输出不缓存：采集是取样，缓存会让「重跑」得到同一个样本。编译中 NL 删除的缓存是另一回事（03 §8）。
 
 ## 6. 推理与 LLM
 
@@ -172,9 +202,9 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
   - 运行库在进程内只加载一次（ort 的全局状态；Windows 上已加载的动态库被锁定，不能替换或删除）：已加载的运行库在进程内不会更换，新安装的托管运行库只在运行库仍不可用时立即生效（重新扫描时），否则在下次启动时生效；
   - 找不到或无法加载时，服务照常运行，只是推理不可用；
   - CUDA / DirectML / CoreML 执行提供方放在非默认的 `gpu` 编译特性后面，默认构建只有 CPU；
-- **LLM 提供方配置**：base_url、协议、模型、凭据引用、并发数、超时；
-- **LLM 用途**：VLM 标注（产出英文提议）、NL 删除与翻译（纯文本小模型即可）、可选的一致性检查；
-- **提供方指纹**：模型 id + 服务端返回的模型 digest（能拿到时）+ prompt 版本 + 参数，用于编译缓存（03 §8）。
+- **远程提供方**：LLM 提供方与区域提供方的配置、协议与图像传输见 §6.3，任务中的调用见 §5.1；
+- **LLM 用途**：画面描述（看图写英文 NL 与片段链接，M4）、NL 删除与翻译（纯文本小模型即可，M5）、可选的一致性检查；
+- **远程提供方的指纹**：`provider_version` 为 `<模型>@<revision>`：LLM 的 revision 由用户填写（如快照日期），区域提供方的由 `/info` 报告，没有时为 `-`。远程服务一般拿不到权重的哈希，换了权重而没有改 revision 时指纹不变。`params_hash` 是提示词版本、结构化输出方式、图像长边、最大输出 token、参考或查询的配置的规范化 JSON 的 SHA-256；资源自己的输入（tags、items）不进 `params_hash`。用于提议的去重，以及编译缓存（03 §8）。
 
 ### 6.1 模型目录与 manifest
 
@@ -275,17 +305,71 @@ huggingface_endpoints = ["https://huggingface.co"]
   - 模型：安装位置不存在为 `not_installed`；是模型目录、`manifest.json` 中 `files.model.sha256` 等于清单中的值（manifest 不合法时也尽量读出这个值）时，模型为 `files_missing`、`file_rejected`、`manifest_invalid`、`tags_invalid` 或 `checksum_mismatch` 为 `damaged`，否则为 `installed`；其余（手动放置的模型目录、符号链接、文件）为 `present`，不覆盖，不能获取。
 - **出站防护**见 §7。真实下载的测试默认跳过：设置 `DESCRIT_TEST_REAL_FETCH=1` 时获取真实的运行库与 `wd-vit-tagger-v3`（可以用 `HF_ENDPOINT` 与代理环境变量），之后测试推理。
 
+### 6.3 远程提供方
+
+在设置中配置，保存在数据库中（凭据只按名称引用，明文在 §7 的加密文件中）：
+
+```sql
+CREATE TABLE llm_providers (
+  name         TEXT PRIMARY KEY,          -- 创建后不能改：它是标注提供方 id 的一部分
+  config_json  TEXT NOT NULL,             -- 协议、base_url、凭据名、并发数、超时、已启用的模型及其参数
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE TABLE region_providers (
+  name         TEXT PRIMARY KEY,
+  config_json  TEXT NOT NULL,             -- base_url、凭据名、并发数、超时、图像长边
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+```
+
+- **LLM 提供方**是一个端点：协议（`openai` 或 `anthropic`）、base_url、凭据、并发数（1–32，默认 2）、超时（10–600 秒，默认 120）。其下是**已启用的模型**（至多 64 个，只保存启用的），每个模型有上游的模型 id、模型 key（提供方内唯一，创建后不能改；省略时由模型 id 推导）与自己的参数：结构化输出方式（`json_schema`、`json_object`、`none`）、最大输出 token（默认 4096）、图像长边（默认 1568，高分辨率模型可以调到 2576）、revision。
+  - 每个启用的模型是一个标注提供方 `llm:<提供方>/<模型 key>`：自动填充、提议的替代与去重都按它，不同模型的提议互不替代；
+  - 同一提供方的模型共用连接参数、凭据与并发上限（服务的限流通常按端点或 key 计）；
+  - 设置中可以列出端点上的模型（同步调用，不保存）再勾选启用，端点不支持列出时手动添加；每个模型可以单独测试（带内置测试图的一次请求，报告图像输入与 JSON 输出是否可用）；
+- **区域提供方**：base_url、凭据、并发数（1–16，默认 2）、超时（5–600 秒，默认 60）、图像长边（默认 1280）。一个端点一个模型，由服务自己在 `/info` 中报告；标注提供方为 `region:<名称>`；
+- base_url 按 `ConfiguredEndpoint` 访问（§7）：可以是 http、loopback 与私网地址。被自动填充引用的提供方与模型不能删除，被提供方引用的凭据不能删除。
+
+**两种 LLM 协议**：
+
+| | OpenAI 兼容 | Anthropic |
+| --- | --- | --- |
+| 端点 | `POST {base}/chat/completions`、`GET {base}/models` | `POST {base}/v1/messages`、`GET {base}/v1/models`（base 不含 `/v1`） |
+| 鉴权 | `Authorization: Bearer <凭据>`；没有凭据时不发 | `x-api-key: <凭据>`，`anthropic-version` 为代码中的常量 |
+| 图像 | `image_url` 块，data URL，不发 `detail` | `image` 块（base64），图像在文字之前 |
+| 结构化输出 | `json_schema` → `response_format` 的 json_schema（strict）；`json_object` → `{type: json_object}`；`none` 不发 | `json_schema` → 结构化输出；`none` 只靠提示词；不支持 `json_object`（保存时 400） |
+| 长度 | `max_tokens`，不流式 | `max_tokens`（必填） |
+| 不发送 | `temperature`、`seed`、`top_p` | `temperature`、`top_p`、`top_k`、assistant 预填（新版本 API 与新模型会拒绝） |
+| 截断 / 拒绝 | `finish_reason = length` / `message.refusal` 非空或 `finish_reason = content_filter` | `stop_reason = max_tokens` / `stop_reason = refusal` |
+| 内容 | `choices[0].message.content` | 拼接所有 `text` 块（忽略 thinking 块） |
+
+两边共用一份输出 schema，写成两者都接受的子集：每个对象写 `additionalProperties: false`，不用长度与数值约束，解析之后再校验。回复的解析是宽容的（去掉开头的 think 块与代码围栏，取第一个 `{` 到最后一个 `}`，未知字段忽略）；无效时追问修复一次。提示词、修复模板、输出 schema、解析的宽容度与参考的选择规则都带版本号（`prompt_version`），任何一项改变都换新的版本号。
+
+**画面描述**：模型看图写 1–4 句英文描述；随图以文字给出参考词条（角色、可定位、其它一般词条，按勾选与数量上限）与参考区域（基准与本次区域定位的条目，坐标为相对于发送图像的 0–1000 整数），要求提到它们时沿用给出的写法，并对每个这样的短语给出 `{text, terms, region}`。Descrit 在 NL 中确定性地对齐这些短语，得到 `nl_links`（01 §2.2）：按返回顺序单调查找原文（原样 → 逐字符简单小写 → 空白规范化），引用按名称或别名解析，交叉的丢弃；再按词条的表面形式补上模型没有标出的链接（`origin: surface`）。丢弃的数量是自动填入门槛的输入（02 §4.2）。
+
+**区域协议** `descrit.region.v1`（完整定义见 `contracts/region-provider.yaml`）：`GET /info` 报告协议、模型、revision 与一次至多的查询数；`POST /locate` 带一张图片与一组查询（固定查询 watermark、text、border，自定义查询，本资源的可定位词条，按这个顺序截断到 `max_queries`），返回每个查询的状态、框（相对于发送图像归一化的 `[x_min, y_min, x_max, y_max]`）、点与识别出的文字。每张图片只调用一次 `locate`。框按原图尺寸换算为基准坐标（abs_centralized，yxyx）：`[y_min·H − H/2, x_min·W − W/2, y_max·H − H/2, x_max·W − W/2]`，保留两位小数；越界、退化与过小的框丢弃并计数；同一查询中 IoU ≥ 0.9 的框只留第一个，每张图片至多 64 个条目。分数可以为 null：不伪造置信度。
+
+**图像传输**：
+
+1. 每个资源只解码一次（`ImageDecoder::decode_scaled`：按 EXIF 校正，只缩小，长边取本任务各远程 run 的图像长边上限的最大值），区域与描述共用，各步再缩小到自己的上限；不同资源之间不缓存。WD14 仍走原来的路径，结果与单独运行时完全一致；
+2. 透明区域合成到白底，编码为 JPEG：先用质量 90；超过 3.5 MiB（base64 后约 4.7 MB，低于常见网关 5 MB 的单图上限）时依次改用 80、70；仍然超过时每次把长边乘以 0.8 再编码；
+3. 实际发送的宽、高与字节数记进提议。内存上限约为批大小 × 长边² × 4 字节（批 16、长边 2576 时约 420 MB）。
+
 ## 7. 安全
 
 - **访问控制**：桌面形态使用每次启动随机生成的 token；服务器形态使用配置的 token。所有 API 都校验 token，防止本机其它网页通过 DNS rebinding 访问；
 - **出站请求防护**（`descrit-net`，所有出站 HTTP 都经过它）：每个请求带一个策略：
   - `PublicHttps`（下载公开内容，如 §6.2 的获取）：只允许 https；目标为字面 IP 或 `localhost` 时拒绝；域名经自定义解析器解析，过滤掉非公网地址（loopback、私网、链路本地、CGNAT、`192.0.0.0/24`、文档地址 `2001:db8::/32`、唯一本地、组播、未指定、IPv4 映射与转换的 IPv6、本地使用的 NAT64 等）后**只连接剩下的地址**（不是先检查再让 HTTP 库自己解析，防 DNS rebinding）；重定向至多 5 次，每一跳按同一策略重新检查。基准测试网段 `198.18.0.0/15` 不拦截：Clash 等代理软件的 fake-ip 模式把域名解析到这个网段再由本机透明代理接管，拦截它会让这类环境中的下载全部失败，而它不会路由到内网服务；
-  - `ConfiguredEndpoint`（用户配置的服务端点，如 M4 的本地或内网 LLM 服务）：只允许这个 origin（可以是 http、loopback、私网），仍拦截链路本地（含云元数据地址）、组播与未指定地址，不跟随跨 origin 的重定向；
+  - `ConfiguredEndpoint`（用户配置的服务端点：LLM 提供方与区域提供方，可以是本地或内网的服务）：只允许这个 origin（可以是 http、loopback、私网），仍拦截链路本地（含云元数据地址）、组播与未指定地址，不跟随跨 origin 的重定向；
   - 经代理的请求由代理解析目标，只能检查主机名与字面 IP；`socks5://` 代理由本机解析目标，同样经上面的解析器过滤；代理本身的地址不受过滤；
   - 响应体长度以预期的长度为上限（超出立即中止，不写入超出的部分）；连接超时 15 秒，读空闲超时 60 秒；
   - TLS 只用 rustls（加密后端为 ring），根证书来自操作系统的信任库，不用 OpenSSL / native-tls；
   - 测试中的本地 http 服务器只能经 Rust 的测试接口放行，没有对应的配置项；
-- **凭据**：桌面形态存系统钥匙串（keyring crate），服务器形态存加密文件。插件只能按名字引用凭据，由核心注入请求，插件读不到明文；
+- **凭据**：两种形态都存在加密文件 `<data>/secrets.bin` 中（权限 0600；版本字节 + nonce + ChaCha20-Poly1305 加密的 JSON；先写临时文件、fsync，再重命名），不进 SQLite；系统钥匙串以后再加。
+  - 密钥按优先级取自：环境变量 `DESCRIT_SECRET_KEY`（base64 编码的 32 字节）；配置项 `secret_key_file`；自动生成的 `<data>/secret.key`（0600）。用自动生成的密钥时启动记一条警告：密钥与数据在同一目录，服务器形态建议用前两种；
+  - 无法解密时拒绝启动，给出明确的错误（与 schema 版本不一致时相同）：静默丢弃会丢掉其它凭据；
+  - 只写：接口不返回明文，日志与错误信息中不出现。提供方与插件都只能按名字引用凭据，由核心注入请求，读不到明文；
 - **日志**：不记录密钥；URL 先脱敏再记录（去掉 userinfo、查询串与片段，例如 CDN 重定向地址中的签名参数），代理 URL 中的凭据同样不记录。
 
 ## 8. 平台验证（M0 的准入条件）
