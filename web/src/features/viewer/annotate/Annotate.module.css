@@ -630,6 +630,101 @@
   gap: var(--space-3);
 }
 
+/* ---------- 区域条目提议的行 ---------- */
+
+.itemRowProposed {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-1);
+  height: auto;
+  min-height: 30px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border-strong);
+  border-left: 2px dashed var(--item-color);
+}
+
+.itemRowHighlighted {
+  background: var(--bg-hover);
+}
+
+.itemProposedLine {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.itemSwatchProposed {
+  border-style: dashed;
+}
+
+.itemProposedLabel {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.itemQuery {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-en);
+}
+
+.itemScore {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+
+/* OCR 原文：原样显示（任何语言、保留换行），过长时在行内滚动 */
+.itemContent {
+  display: block;
+  max-height: 96px;
+  overflow: auto;
+  padding-left: calc(10px + var(--space-4));
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.itemProposalAction {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.itemProposalAction svg {
+  width: 14px;
+  height: 14px;
+}
+
+.itemProposalAction:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.itemProposalAction:focus-visible {
+  outline: 2px solid var(--focus-ring);
+}
+
+.itemProposalReject:hover {
+  color: var(--diff-remove);
+}
+
 /* ---------- 提议卡片（NL 与区域条目） ---------- */
 
 .proposalCard {
@@ -1069,6 +1164,18 @@
   stroke: var(--accent-default);
   stroke-width: 2;
   fill: rgb(78 141 245 / 0.06);
+}
+
+/* 区域条目提议：虚线，不响应指针 */
+.itemProposed .itemRect {
+  stroke-dasharray: 6 4;
+  pointer-events: none;
+  cursor: default;
+}
+
+.itemProposedOn .itemRect {
+  stroke-width: 3;
+  fill: rgb(78 141 245 / 0.12);
 }
 
 .itemHighlighted .itemRect {

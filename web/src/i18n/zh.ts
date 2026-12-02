@@ -251,6 +251,8 @@ export const zh = {
   },
 
   jobs: {
+    goSettings: "去设置",
+    goSettingsLabel: (section: string) => `去设置 · ${section}`,
     kind: {
       import: "导入",
       trash_purge: "清空回收站",
@@ -736,6 +738,19 @@ export const zh = {
     itemMissing: "条目已删除",
     dropped: (count: number) => `${n(count)} 条链接已失效`,
     undo: "撤销",
+  },
+
+  itemProposal: {
+    title: "区域条目提议",
+    rowName: (label: string, query: string) => `${label}「${query}」`,
+    score: (v: number) => v.toFixed(2),
+    content: "原文",
+    accept: (name: string) => `接受 ${name}`,
+    reject: (name: string) => `拒绝 ${name}`,
+    notLocated: (names: string) => `未定位：${names}`,
+    droppedBoxes: (count: number) => `丢弃的框 ${n(count)}`,
+    erroredQueries: (count: number) => `出错的查询 ${n(count)}`,
+    truncatedQueries: (count: number) => `未发送的查询 ${n(count)}`,
   },
 
   nlProposal: {
@@ -1757,6 +1772,12 @@ export const zh = {
     },
     sortLabel: "排序",
     inUse: "只看使用中",
+    localizable: "可定位",
+    localizableFilter: { all: "可定位：全部", yes: "可定位", no: "不可定位" },
+    localizableDefault: "默认",
+    localizableDefaultIs: (v: boolean) => `默认（${v ? "是" : "否"}）`,
+    yes: "是",
+    no: "否",
     showDeprecated: "显示已弃用",
     listLabel: "词条列表",
     deprecatedBadge: "弃",

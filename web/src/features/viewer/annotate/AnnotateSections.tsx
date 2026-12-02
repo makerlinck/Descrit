@@ -1,6 +1,6 @@
 // 标注模式面板的其余各区：区域条目列表、分级（含 rating 提议）。NL 区见 NlSection。
 import { Check, SquareDashed, Trash2, X } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef } from "react";
 import {
   type BaselineItem,
   ITEM_LABELS,
@@ -102,6 +102,7 @@ export function ItemList({
   onDraw,
   drawing,
   onEscape,
+  children,
 }: {
   items: readonly BaselineItem[];
   selectedId: string | null;
@@ -112,6 +113,8 @@ export function ItemList({
   onDraw: () => void;
   drawing: boolean;
   onEscape: () => void;
+  /** 列表下方的内容（区域条目提议） */
+  children?: ReactNode;
 }) {
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
@@ -162,6 +165,7 @@ export function ItemList({
           />
         ))}
       </ul>
+      {children}
     </section>
   );
 }

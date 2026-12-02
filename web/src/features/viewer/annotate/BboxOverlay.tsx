@@ -39,6 +39,8 @@ export interface OverlayHandle {
   focus: () => void;
 }
 
+const NO_ITEMS: readonly BaselineItem[] = [];
+
 export function BboxOverlay({
   items,
   size,
@@ -46,6 +48,7 @@ export function BboxOverlay({
   tool,
   selectedId,
   highlightId = null,
+  proposed = NO_ITEMS,
   hidden,
   onSelect,
   onChangeBox,
@@ -57,8 +60,10 @@ export function BboxOverlay({
   scale: number;
   tool: AnnotateTool;
   selectedId: string | null;
-  /** 从别处指向的条目（例如悬停的片段链接）：加粗显示 */
+  /** 从别处指向的条目（例如悬停的片段链接或提议行）：加粗显示 */
   highlightId?: string | null;
+  /** 待审的区域条目提议：虚线框，不能选中或拖动 */
+  proposed?: readonly BaselineItem[];
   hidden: boolean;
   onSelect: (id: string | null) => void;
   onChangeBox: (id: string, box: Box, coalesce?: string) => void;
@@ -198,6 +203,28 @@ export function BboxOverlay({
       onPointerCancel={() => setDrag(null)}
       onKeyDown={onKeyDown}
     >
+      {proposed.map((it) => {
+        const [y0 = 0, x0 = 0, y1 = 0, x1 = 0] = it.bbox;
+        const on = it.id === highlightId;
+        return (
+          <g
+            key={`p:${it.id}`}
+            className={cx(s.item, s.itemProposed, on && s.itemProposedOn)}
+            data-label={it.label}
+            data-proposed={it.id}
+            data-highlighted={on || undefined}
+          >
+            <rect
+              className={s.itemRect}
+              x={x0}
+              y={y0}
+              width={x1 - x0}
+              height={y1 - y0}
+              vectorEffect="non-scaling-stroke"
+            />
+          </g>
+        );
+      })}
       {items.map((it) => {
         const [y0, x0, y1, x1] = shown(it);
         const isSel = it.id === selectedId;

@@ -35,11 +35,13 @@ import { Button, cx, ProgressBar } from "../../components/ui";
 import { t } from "../../i18n/zh";
 import { formatCount, formatDateTime, formatPercent } from "../../lib/format";
 import { canCancel, canRemove, canRetry, jobProgress } from "../../lib/jobGroups";
-import { JobTitle } from "../../shell/TaskQueue";
+import { JobTitle, SettingsLink } from "../../shell/TaskQueue";
+import { ui } from "../../shell/uiStore";
 import { showFetchRetryError } from "../settings/catalogFeedback";
 import s from "./JobsPage.module.css";
 import {
   errorLabel,
+  errorSettingsSection,
   formatDuration,
   formatEta,
   jobDurationSeconds,
@@ -205,6 +207,7 @@ function JobRow({
   const onError = (e: unknown) => showToast({ kind: "error", title: errorText(e) });
   // fetch 任务的重试：409 按原因提示，并重新拉取清单
   const onRetryError = job.kind === "fetch" ? (e: unknown) => showFetchRetryError(qc, e) : onError;
+  const section = errorSettingsSection(job, job.error ?? job.first_item_error);
   return (
     <>
       <tr className={cx(s.row, expanded && s.rowExpanded)}>
@@ -267,6 +270,7 @@ function JobRow({
               {job.status === "failed" ? t.taskQueue.retryJob : t.taskQueue.retryFailed}
             </Button>
           ) : null}
+          {section ? <SettingsLink section={section} onOpen={(x) => ui.openSettings(x)} /> : null}
           {canRemove(job) ? (
             <Button
               size="sm"

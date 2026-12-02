@@ -563,3 +563,60 @@ describe("词表 · 实体", () => {
     expect(within(editor).queryByRole("option", { name: /^mira_/ })).toBeNull();
   });
 });
+
+describe("词表 · 可定位", () => {
+  it("词条详情的三态：默认（按规则的值）、是、否；选回默认时恢复规则", async () => {
+    const { db } = open("/vocab");
+    const user = userEvent.setup();
+    const list = await screen.findByRole("list", { name: t.vocab.listLabel });
+    await user.type(screen.getByRole("textbox", { name: t.vocab.contains }), "rain");
+    const row = await waitFor(() => {
+      const b = within(list)
+        .getAllByRole("button")
+        .find((x) => x.querySelector("[class*=name]")?.textContent === "rain");
+      expect(b).toBeDefined();
+      return b as HTMLElement;
+    });
+    await user.click(row);
+    const detail = await screen.findByRole("complementary", { name: "rain" });
+    const select = within(detail).getByRole("combobox", { name: t.vocab.localizable });
+    expect(select).toHaveValue("default");
+    expect(within(select).getByRole("option", { name: t.vocab.localizableDefaultIs(false) }));
+    const rec = recordRequests();
+    await user.selectOptions(select, "true");
+    await waitFor(() => expect(db.terms.byNameRow("rain")?.localizableManual).toBe(true));
+    await waitFor(() => expect(select).toHaveValue("true"));
+    expect(within(select).getByRole("option", { name: t.vocab.localizableDefault }));
+    await user.selectOptions(select, "default");
+    await waitFor(() => expect(db.terms.byNameRow("rain")?.localizableManual).toBeNull());
+    await waitFor(() => expect(select).toHaveValue("default"));
+    expect(within(select).getByRole("option", { name: t.vocab.localizableDefaultIs(false) }));
+    rec.stop();
+    expect(rec.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+      { localizable: true },
+      { localizable: null },
+    ]);
+  });
+
+  it("列表按可定位筛选", async () => {
+    const { db } = open("/vocab");
+    const user = userEvent.setup();
+    const list = await screen.findByRole("list", { name: t.vocab.listLabel });
+    const rec = recordRequests();
+    await user.selectOptions(screen.getByRole("combobox", { name: t.vocab.localizable }), "true");
+    await waitFor(() =>
+      expect(rec.requests.some((r) => r.search.includes("localizable=true"))).toBe(true),
+    );
+    rec.stop();
+    await waitFor(() => {
+      const names = within(list)
+        .getAllByRole("button")
+        .map((b) => b.querySelector("[class*=name]")?.textContent ?? "");
+      expect(names.length).toBeGreaterThan(0);
+      for (const n of names) {
+        const row = db.terms.byNameRow(n);
+        expect(row && db.terms.brief(row).localizable).toBe(true);
+      }
+    });
+  });
+});

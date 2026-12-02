@@ -1,4 +1,4 @@
-// 词表 · 词条（资源库词表）：筛选栏（包含、分类、排序、只看使用中、显示已弃用）、
+// 词表 · 词条（资源库词表）：筛选栏（包含、分类、可定位、排序、只看使用中、显示已弃用）、
 // 虚拟列表（名称原样、分类、特征小标、使用次数、实体、等价与弃用标记），右侧为词条详情。
 
 import { useMemo, useState } from "react";
@@ -30,7 +30,15 @@ export function TermsTab() {
   const [sort, setSort] = useState<TermBrowseParams["sort"]>("name");
   const [inUse, setInUse] = useState(false);
   const [includeDeprecated, setIncludeDeprecated] = useState(false);
-  const browse = useTermBrowse({ contains, categories, sort, inUse, includeDeprecated });
+  const [localizable, setLocalizable] = useState<boolean | null>(null);
+  const browse = useTermBrowse({
+    contains,
+    categories,
+    sort,
+    inUse,
+    includeDeprecated,
+    localizable,
+  });
   const items = useMemo(() => browse.data?.pages.flatMap((p) => p.items) ?? [], [browse.data]);
   const paging = usePaging(browse);
   const select = (id: number | null) => {
@@ -70,6 +78,18 @@ export function TermsTab() {
               </button>
             ))}
           </fieldset>
+          <select
+            className={u.select}
+            aria-label={t.vocab.localizable}
+            value={localizable === null ? "all" : String(localizable)}
+            onChange={(e) =>
+              setLocalizable(e.target.value === "all" ? null : e.target.value === "true")
+            }
+          >
+            <option value="all">{t.vocab.localizableFilter.all}</option>
+            <option value="true">{t.vocab.localizableFilter.yes}</option>
+            <option value="false">{t.vocab.localizableFilter.no}</option>
+          </select>
           <select
             className={u.select}
             aria-label={t.vocab.sortLabel}

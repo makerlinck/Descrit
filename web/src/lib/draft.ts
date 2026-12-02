@@ -398,6 +398,7 @@ export function rejectAll(d: Draft, proposals: readonly Proposal[]): Draft {
 /**
  * 提交请求体。拒绝中已被本地内容满足的条目不发送（用户之后又自己加上了同一个词条：按接受处理，
  * 否则服务端会以 400 拒绝）；rating 的拒绝同理。显式接受的 nl 条目只在 NL 不为空、仍是 open 时发送。
+ * 片段链接与条目关联按草稿的 tags 与 items 过滤，草稿中保留完整的（之后加入词条时恢复）。
  */
 export function commitBody(
   d: Draft,
@@ -434,7 +435,14 @@ export function commitBody(
     c.tags,
     c.items.map((it) => it.id),
   );
-  const content: BaselineContent = { ...c, nl, nl_links: trimLinks(c.nl, links) };
+  // 条目关联的词条同样只保留 tags 中的（接受的区域条目可能带着还没加入的词条）
+  const tagSet = new Set(c.tags);
+  const items = c.items.map((it) =>
+    it.terms.every((n) => tagSet.has(n))
+      ? it
+      : { ...it, terms: it.terms.filter((n) => tagSet.has(n)) },
+  );
+  const content: BaselineContent = { ...c, nl, nl_links: trimLinks(c.nl, links), items };
   return {
     action,
     expected_revision: expectedRevision,

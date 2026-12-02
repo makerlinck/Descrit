@@ -1378,14 +1378,19 @@ export function createHandlers(db: MockDb) {
     ),
 
     // ---------- M2a · 标注、模型与设置 ----------
+    // 标注提供方列表与提交标注读取远程提供方的配置：与远程提供方接口同样带模拟耗时
     http.get(
       "*/api/annotators",
-      guarded(db, () => HttpResponse.json<AnnotatorList>({ items: db.annotators() })),
+      guarded(db, async () => {
+        await remoteDelay(db);
+        return HttpResponse.json<AnnotatorList>({ items: db.annotators() });
+      }),
     ),
     http.post(
       "*/api/annotate",
       guarded(db, async ({ request }) => {
         const body = await json<AnnotateRequest>(request);
+        await remoteDelay(db);
         return HttpResponse.json<Job>(db.annotate(body), { status: 202 });
       }),
     ),

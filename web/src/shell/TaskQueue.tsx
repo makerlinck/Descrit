@@ -12,6 +12,7 @@ import {
   LoaderCircle,
   RotateCcw,
   ScrollText,
+  Settings,
   Trash2,
   X,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import { showToast } from "../components/toast";
 import { Button, cx, ProgressBar, uiStyles as u } from "../components/ui";
 import {
   errorLabel,
+  errorSettingsSection,
   formatEta,
   jobKindLabel,
   jobProgressText,
@@ -46,6 +48,7 @@ import {
   queueSummary,
 } from "../lib/jobGroups";
 import s from "./TaskQueue.module.css";
+import { type SettingsSection, ui } from "./uiStore";
 
 export function JobIcon({ job }: { job: Job }) {
   const Icon =
@@ -73,14 +76,37 @@ export function JobTitle({ job }: { job: Job }) {
   );
 }
 
+/** 失败原因可以在设置中处理时（远程提供方、模型）的「去设置」 */
+export function SettingsLink({
+  section,
+  onOpen,
+}: {
+  section: SettingsSection;
+  onOpen: (section: SettingsSection) => void;
+}) {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      icon={<Settings />}
+      aria-label={t.jobs.goSettingsLabel(t.settings.sections[section])}
+      onClick={() => onOpen(section)}
+    >
+      {t.jobs.goSettings}
+    </Button>
+  );
+}
+
 function JobRow({
   job,
   group,
   onNavigate,
+  onSettings,
 }: {
   job: Job;
   group: JobGroupKey;
   onNavigate: (to: string) => void;
+  onSettings: (section: SettingsSection) => void;
 }) {
   const qc = useQueryClient();
   const cancel = useJobAction("cancel");
@@ -153,6 +179,7 @@ function JobRow({
     ) : null;
   } else if (group === "failed") {
     const err = job.error ?? job.first_item_error;
+    const section = errorSettingsSection(job, err);
     detail = (
       <div className={s.failedDetail}>
         {job.status !== "failed" ? (
@@ -180,6 +207,7 @@ function JobRow({
               {job.status === "failed" ? t.taskQueue.retryJob : t.taskQueue.retryFailed}
             </Button>
           ) : null}
+          {section ? <SettingsLink section={section} onOpen={onSettings} /> : null}
           <Button
             size="sm"
             variant="ghost"
@@ -240,6 +268,11 @@ export function TaskQueue() {
   const go = (to: string) => {
     setOpen(false);
     navigate(to);
+  };
+  // 关闭浮层（焦点回到指示按钮）再打开设置：设置关闭后焦点回到指示按钮
+  const settings = (section: SettingsSection) => {
+    setOpen(false);
+    ui.openSettings(section);
   };
 
   return (
@@ -307,7 +340,13 @@ export function TaskQueue() {
                   </div>
                   <ul className={s.list}>
                     {groups[key].map((job) => (
-                      <JobRow key={job.job_id} job={job} group={key} onNavigate={go} />
+                      <JobRow
+                        key={job.job_id}
+                        job={job}
+                        group={key}
+                        onNavigate={go}
+                        onSettings={settings}
+                      />
                     ))}
                   </ul>
                 </section>

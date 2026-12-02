@@ -1,9 +1,17 @@
-// 任务的显示文字中与 fetch 任务有关的部分：按字节的进度、结果摘要、对象（清单中的名称）与速率。
+// 任务的显示文字中与 fetch 任务有关的部分：按字节的进度、结果摘要、对象（清单中的名称）与速率；
+// 失败对应的设置分区。
 import { describe, expect, it } from "vitest";
-import type { Job } from "../../api/types";
+import type { Job, JobError } from "../../api/types";
 import { t } from "../../i18n/zh";
 import { formatBytes } from "../../lib/format";
-import { fetchRate, jobLabel, jobProgressText, jobResultText, jobSubject } from "./jobText";
+import {
+  errorSettingsSection,
+  fetchRate,
+  jobLabel,
+  jobProgressText,
+  jobResultText,
+  jobSubject,
+} from "./jobText";
 
 function fetchJob(patch: Partial<Job> = {}): Job {
   return {
@@ -83,5 +91,43 @@ describe("fetch 任务的显示文字", () => {
     expect(fetchRate(fetchJob({ eta_seconds: null }))).toBeNull();
     expect(fetchRate(fetchJob({ eta_seconds: 0 }))).toBeNull();
     expect(fetchRate(fetchJob({ kind: "import" }))).toBeNull();
+  });
+});
+
+describe("失败对应的设置分区", () => {
+  const job = fetchJob({
+    kind: "annotate",
+    subject: "wd-vit-tagger-v3, region:locate-local, llm:vlm-local/vision-7b",
+  });
+  const section = (code: JobError["code"], provider?: string) =>
+    errorSettingsSection(job, { code, message: "", ...(provider ? { provider } : {}) });
+
+  it("远程提供方的错误按其中的 provider（含 provider_refused），不按任务对象推断", () => {
+    expect(section("provider_output_invalid", "region:locate-local")).toBe("regions");
+    expect(section("provider_refused", "region:locate-local")).toBe("regions");
+    expect(section("provider_refused", "llm:vlm-local/vision-7b")).toBe("llm");
+    expect(section("llm_unavailable", "llm:vlm-local/vision-7b")).toBe("llm");
+    expect(section("region_unavailable", "region:locate-local")).toBe("regions");
+  });
+
+  it("没有 provider 时按错误码与任务对象推断；其它错误没有分区", () => {
+    expect(section("llm_unavailable")).toBe("llm");
+    expect(section("region_unavailable")).toBe("regions");
+    expect(section("provider_output_invalid")).toBe("llm");
+    expect(
+      errorSettingsSection(fetchJob({ kind: "annotate", subject: "region:locate-local" }), {
+        code: "provider_refused",
+        message: "",
+      }),
+    ).toBe("regions");
+    expect(
+      errorSettingsSection(fetchJob({ kind: "annotate", subject: "wd-vit-tagger-v3" }), {
+        code: "provider_refused",
+        message: "",
+      }),
+    ).toBeNull();
+    expect(section("model_unavailable")).toBe("models");
+    expect(section("internal")).toBeNull();
+    expect(errorSettingsSection(job, null)).toBeNull();
   });
 });

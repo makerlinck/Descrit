@@ -178,4 +178,71 @@ describe("任务队列浮层", () => {
     });
     expect(within(promote).queryByRole("button", { name: t.jobs.cancel })).toBeNull();
   });
+
+  it("远程提供方的错误：失败行带「去设置」，按错误中的提供方打开对应的设置分区，关闭后焦点回到任务队列", async () => {
+    const { db } = renderApp("/library", { seedJobs: false, seedRemote: true, remoteDelayMs: 0 });
+    const ids = db
+      .queryAssets({ filter: { status: "active" }, limit: 2 })
+      .items.map((a) => a.asset_id);
+    db.setAnnotateFailure({ code: "llm_unavailable", scope: "job" });
+    db.annotate({
+      selection: { kind: "ids", ids: ids.slice(0, 1) },
+      runs: [
+        {
+          type: "description",
+          provider: "llm:vlm-local/vision-7b",
+          references: { character: true, localizable: true, other_general: false, regions: true },
+          max_reference_terms: 48,
+        },
+      ],
+    });
+    await waitFor(() => expect(db.listJobs(["failed"], 10, null).items).toHaveLength(1));
+    // 同一任务中有区域与画面描述，被拒的是区域提供方：去区域提供方
+    db.setAnnotateFailure({ code: "provider_refused", scope: "items", run: "region" });
+    db.annotate({
+      selection: { kind: "ids", ids: ids.slice(1, 2) },
+      runs: [
+        {
+          type: "region",
+          provider: "region:locate-local",
+          queries: { localizable_terms: true, custom: [], fixed: ["text"] },
+          max_boxes_per_query: 4,
+        },
+        {
+          type: "description",
+          provider: "llm:vlm-local/vision-7b",
+          references: { character: true, localizable: true, other_general: false, regions: true },
+          max_reference_terms: 48,
+        },
+      ],
+    });
+    await waitFor(() =>
+      expect(db.listJobs(["done"], 10, null).items.some((j) => j.progress.failed > 0)).toBe(true),
+    );
+    const user = await openQueue();
+    const g = t.taskQueue.groups;
+    await waitFor(() => expect(rows(g.failed)).toHaveLength(2));
+    const llm = t.jobs.goSettingsLabel(t.settings.sections.llm);
+    const regions = t.jobs.goSettingsLabel(t.settings.sections.regions);
+    expect(screen.getByRole("button", { name: regions })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: llm }));
+    const settings = await screen.findByRole("dialog", { name: t.settings.sections.llm });
+    expect(settings.querySelector('[aria-current="true"]')).toHaveTextContent(
+      t.settings.sections.llm,
+    );
+    // 浮层已关闭；关闭设置后焦点回到任务队列的指示按钮
+    expect(group(g.failed)).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: t.settings.sections.llm })).toBeNull(),
+    );
+    expect(screen.getByRole("button", { name: t.taskQueue.label })).toHaveFocus();
+  });
+
+  it("其它错误码的失败行没有「去设置」", async () => {
+    renderApp("/library", { seedRunningJob: true, itemDelayMs: 60_000 });
+    await openQueue();
+    await waitFor(() => expect(rows(t.taskQueue.groups.failed).length).toBeGreaterThan(0));
+    expect(screen.queryByRole("button", { name: /^去设置/ })).toBeNull();
+  });
 });

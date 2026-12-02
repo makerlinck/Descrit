@@ -3,6 +3,7 @@ import { errorCodeText } from "../../api/errorText";
 import type { Job, JobError, JobKind } from "../../api/types";
 import { t } from "../../i18n/zh";
 import { formatBytes, shortVersion, splitDuration } from "../../lib/format";
+import type { SettingsSection } from "../../shell/uiStore";
 
 /** 类型名 */
 export function jobKindLabel(job: Job): string {
@@ -33,6 +34,39 @@ export function errorLabel(err: JobError, kind?: JobKind): string {
     if (text) return text;
   }
   return errorCodeText(err.code);
+}
+
+/** 远程提供方的标识（llm:… 或 region:…）对应的设置分区 */
+function providerSection(provider: string): SettingsSection | null {
+  if (provider.startsWith("llm:")) return "llm";
+  if (provider.startsWith("region:")) return "regions";
+  return null;
+}
+
+/**
+ * 失败可以在设置中处理时对应的分区：远程提供方的错误、模型不可用。
+ * 远程提供方的错误按其中的 provider 判断；没有 provider 时退回按错误码与任务对象中的 run 推断
+ * （两种都有时取 LLM）
+ */
+export function errorSettingsSection(job: Job, err: JobError | null): SettingsSection | null {
+  switch (err?.code) {
+    case "model_unavailable":
+      return "models";
+    case "llm_unavailable":
+    case "region_unavailable":
+    case "provider_output_invalid":
+    case "provider_refused": {
+      if (err.provider) return providerSection(err.provider);
+      if (err.code === "llm_unavailable") return "llm";
+      if (err.code === "region_unavailable") return "regions";
+      const runs = (job.subject ?? "").split(", ");
+      if (runs.some((r) => r.startsWith("llm:"))) return "llm";
+      if (runs.some((r) => r.startsWith("region:"))) return "regions";
+      return null;
+    }
+    default:
+      return null;
+  }
 }
 
 /** 进度的数据形式：已处理 / 总数；fetch 任务按字节计数 */

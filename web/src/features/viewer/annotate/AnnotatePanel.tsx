@@ -2,7 +2,14 @@
 // 冲突横幅，词条区、NL 区、区域条目列表、分级。
 import { CircleAlert } from "lucide-react";
 import { type Ref, useMemo, useState } from "react";
-import type { Baseline, BaselineItem, NlProposal, Proposal, TermBrief } from "../../../api/types";
+import type {
+  Baseline,
+  BaselineItem,
+  ItemsProposal,
+  NlProposal,
+  Proposal,
+  TermBrief,
+} from "../../../api/types";
 import { Button, cx } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import type { Size } from "../../../lib/bbox";
@@ -23,6 +30,7 @@ import { modLabel } from "../../../lib/keys";
 import { lookTerm } from "../../../lib/termCache";
 import s from "./Annotate.module.css";
 import { ItemList, RatingControl } from "./AnnotateSections";
+import { type ItemEntry, ItemProposalCard } from "./ItemProposals";
 import { NlEditor, NlProposalCard } from "./NlSection";
 import { TagEditor } from "./TagEditor";
 import type { TermInputHandle } from "./TermInput";
@@ -168,6 +176,7 @@ export function AnnotatePanel({
   onConflictResubmit,
   onEscape,
   onHighlightItem,
+  highlightId,
   inputHandle,
 }: {
   baseline: Baseline;
@@ -189,6 +198,7 @@ export function AnnotatePanel({
   onEscape: () => void;
   /** 片段链接指向的条目（悬停或聚焦链接时在画布上高亮） */
   onHighlightItem: (id: string | null) => void;
+  highlightId: string | null;
   inputHandle: Ref<TermInputHandle>;
 }) {
   const visible = useMemo(() => visibleEntries(draft, proposals), [draft, proposals]);
@@ -196,6 +206,14 @@ export function AnnotatePanel({
     (visible.find((e) => e.kind === "rating") as (DraftEntry & { kind: "rating" }) | undefined) ??
     null;
   const nlEntries = visible.filter((e): e is DraftEntry & { kind: "nl" } => e.kind === "nl");
+  // 区域条目提议按提议分组（每个提议一张卡片）
+  const itemGroups = new Map<string, ItemEntry[]>();
+  for (const e of visible) {
+    if (e.kind !== "items") continue;
+    const list = itemGroups.get(e.proposalId);
+    if (list) list.push(e);
+    else itemGroups.set(e.proposalId, [e]);
+  }
   const terms = useMemo(
     () => new Map(baseline.terms.map((x) => [x.name, x] as const)),
     [baseline.terms],
@@ -333,7 +351,31 @@ export function AnnotatePanel({
               }),
             );
           }}
-        />
+        >
+          {[...itemGroups].map(([proposalId, entries]) => (
+            <ItemProposalCard
+              key={proposalId}
+              provider={entries[0]?.provider ?? ""}
+              proposal={
+                (proposals.find((p) => p.proposal_id === proposalId && p.kind === "items") as
+                  | ItemsProposal
+                  | undefined) ?? null
+              }
+              entries={entries}
+              terms={terms}
+              highlightId={highlightId}
+              onAccept={(e) => {
+                onHighlightItem(null);
+                onDraft((d) => acceptEntry(d, e));
+              }}
+              onReject={(e) => {
+                onHighlightItem(null);
+                onDraft((d) => rejectEntry(d, e));
+              }}
+              onHighlight={onHighlightItem}
+            />
+          ))}
+        </ItemList>
       </div>
       <RatingControl
         value={draft.content.rating}

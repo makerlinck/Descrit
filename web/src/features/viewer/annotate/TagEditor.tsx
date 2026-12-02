@@ -457,6 +457,8 @@ export function TagEditor({
                   deprecated={m.look.deprecated}
                   isNew={m.kind === "add" && !m.entry.entry.in_library}
                   label={chipLabel(m)}
+                  // LLM 的分歧：理由作为第二行直接显示
+                  note={m.kind === "base" ? (m.remove?.entry.reason ?? undefined) : undefined}
                   tabIndex={i === roving ? 0 : -1}
                   onFocus={() => setFocusIndex(i)}
                   onClick={() => act(m, "click")}

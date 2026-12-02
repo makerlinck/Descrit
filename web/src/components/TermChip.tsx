@@ -1,7 +1,7 @@
 // 词条 chip（docs/07 §2）：等宽字体原样显示名称，分类色调，特征小标 V / Q；
 // 基准词条为实心，待加入为绿色虚线框（带置信度），待删除为红色删除线（带置信度）。
 import { CircleAlert, Plus } from "lucide-react";
-import { forwardRef, type ReactNode } from "react";
+import { forwardRef, type ReactNode, useId } from "react";
 import type { TermCategory, TermTrait } from "../api/types";
 import { t } from "../i18n/zh";
 import { useDisplayName } from "../lib/displayName";
@@ -147,6 +147,8 @@ export const InteractiveChip = forwardRef<
     onFocus?: () => void;
     actions?: ReactNode;
     dataKey: string;
+    /** chip 下方的第二行文字（例如分歧的理由），作为按钮的描述 */
+    note?: string;
   } & ChipFlags
 >(function InteractiveChip(
   {
@@ -163,13 +165,15 @@ export const InteractiveChip = forwardRef<
     onFocus,
     actions,
     dataKey,
+    note,
     deprecated,
     isNew,
     raw,
   },
   ref,
 ) {
-  return (
+  const noteId = useId();
+  const chip = (
     <span
       className={cx(
         chipClass(category, variant),
@@ -185,6 +189,7 @@ export const InteractiveChip = forwardRef<
         className={s.main}
         tabIndex={tabIndex}
         aria-label={label}
+        aria-describedby={note ? noteId : undefined}
         onClick={onClick}
         onKeyDown={onKeyDown}
         onFocus={onFocus}
@@ -201,6 +206,15 @@ export const InteractiveChip = forwardRef<
         />
       </button>
       {actions}
+    </span>
+  );
+  if (!note) return chip;
+  return (
+    <span className={s.noted}>
+      {chip}
+      <span id={noteId} className={s.note}>
+        {note}
+      </span>
     </span>
   );
 });

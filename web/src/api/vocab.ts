@@ -34,6 +34,8 @@ export interface TermBrowseParams {
   sort: "name" | "usage";
   inUse: boolean;
   includeDeprecated: boolean;
+  /** 只看可定位（true）或不可定位（false）的词条；null 不筛选 */
+  localizable: boolean | null;
 }
 
 export const vocabKeys = {
@@ -72,6 +74,7 @@ export function useTermBrowse(p: TermBrowseParams) {
               ...(p.categories.length > 0 ? { category: [...p.categories] } : {}),
               ...(p.inUse ? { in_use: true } : {}),
               ...(p.includeDeprecated ? { include_deprecated: true } : {}),
+              ...(p.localizable !== null ? { localizable: p.localizable } : {}),
               ...(pageParam ? { cursor: pageParam } : {}),
             },
           },

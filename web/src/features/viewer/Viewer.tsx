@@ -65,6 +65,7 @@ import {
   syncWithServer,
   undo,
   useDraft,
+  visibleEntries,
 } from "../../lib/draft";
 import { formatPercent, shortHash } from "../../lib/format";
 import { isModalOpen, isTypingTarget } from "../../lib/keys";
@@ -641,6 +642,16 @@ export function Viewer({
   );
 
   const overlayItems = useMemo(() => draft?.content.items ?? [], [draft]);
+  // 待审的区域条目提议（未接受、未拒绝）：画布上的虚线框
+  const proposedItems = useMemo(
+    () =>
+      draft
+        ? visibleEntries(draft, proposals).flatMap((e) =>
+            e.kind === "items" ? [e.entry.item] : [],
+          )
+        : [],
+    [draft, proposals],
+  );
 
   return (
     <div
@@ -789,6 +800,7 @@ export function Viewer({
                         tool={tool}
                         selectedId={selectedId}
                         highlightId={highlightId}
+                        proposed={proposedItems}
                         hidden={layerHidden}
                         onSelect={setSelectedId}
                         onChangeBox={onChangeBox}
@@ -855,6 +867,7 @@ export function Viewer({
                 onConflictResubmit={onConflictResubmit}
                 onEscape={() => root.current?.focus({ preventScroll: true })}
                 onHighlightItem={setHighlightId}
+                highlightId={highlightId}
                 inputHandle={termInput}
               />
             ) : null

@@ -295,6 +295,13 @@ type AnnotateRun =
 
 type TaggerRunState = Extract<AnnotateRun, { type: "tagger" }>;
 
+/** 测试与演示用的远程标注失败 */
+interface AnnotateFailure {
+  code: "llm_unavailable" | "region_unavailable" | "provider_output_invalid" | "provider_refused";
+  scope: "job" | "items";
+  run?: "region" | "description";
+}
+
 interface AnnotateState {
   runs: AnnotateRun[];
   /** 含远程 run（区域、画面描述） */
@@ -646,10 +653,7 @@ export class MockDb {
   readonly remote: RemoteStore;
   /** M4：远程提供方接口的模拟耗时 */
   readonly remoteDelayMs: number;
-  private annotateFailure: {
-    code: "llm_unavailable" | "region_unavailable" | "provider_output_invalid";
-    scope: "job" | "items";
-  } | null = null;
+  private annotateFailure: AnnotateFailure | null = null;
 
   constructor(opts: MockDbOptions) {
     const seed = opts.seed ?? 20261125;
@@ -2039,11 +2043,13 @@ export class MockDb {
     }
   }
 
-  private failItem(j: JobRow, item: JobItem, code: ErrorCode, message: string) {
+  private failItem(j: JobRow, item: JobItem, code: ErrorCode, message: string, provider?: string) {
+    const error: JobError =
+      provider === undefined ? { code, message } : { code, message, provider };
     item.status = "failed";
-    item.error = { code, message };
+    item.error = error;
     j.job.progress.failed += 1;
-    if (!j.job.first_item_error) j.job.first_item_error = { code, message };
+    if (!j.job.first_item_error) j.job.first_item_error = error;
   }
 
   private addSource(row: AssetRow, source: Source) {
@@ -4940,18 +4946,26 @@ export class MockDb {
    * 开始处理资源之前：加载模型会话；读取远程提供方的配置（区域提供方另读 /info）。
    * 模型不可用、提供方不存在或缺少凭据、/info 不是 descrit.region.v1：任务整体失败
    */
-  private prepareAnnotate(a: AnnotateState): { code: ErrorCode; message: string } | null {
+  private prepareAnnotate(a: AnnotateState): JobError | null {
     let settingsChanged = false;
     for (const run of a.runs) {
       if (run.type !== "tagger") {
         const problem = this.remoteProblem(run);
         if (problem) {
-          return { code: problem.code, message: `${problem.provider}: ${problem.problem}` };
+          return {
+            code: problem.code,
+            message: `${problem.provider}: ${problem.problem}`,
+            provider: problem.provider,
+          };
         }
         if (run.type === "region") {
           const p = this.remote.regionProvider(run.provider);
           if (!p || !this.remote.regionInfo(p.baseUrl)) {
-            return { code: "region_unavailable", message: `${run.provider}: /info failed` };
+            return {
+              code: "region_unavailable",
+              message: `${run.provider}: /info failed`,
+              provider: run.provider,
+            };
           }
         }
         continue;
@@ -4969,20 +4983,34 @@ export class MockDb {
       }
     }
     if (settingsChanged) this.emit({ type: "settings.changed" });
-    if (a.remote && this.annotateFailure?.scope === "job") {
-      return { code: this.annotateFailure.code, message: "circuit breaker: provider unavailable" };
+    const failing = this.failingRun(a);
+    if (failing && this.annotateFailure?.scope === "job") {
+      return {
+        code: this.annotateFailure.code,
+        message: "circuit breaker: provider unavailable",
+        provider: failing.provider,
+      };
     }
     return null;
   }
 
-  /** 测试与演示用：远程标注失败（scope job：任务整体失败；items：每一项失败） */
-  setAnnotateFailure(
-    failure: {
-      code: "llm_unavailable" | "region_unavailable" | "provider_output_invalid";
-      scope: "job" | "items";
-    } | null,
-  ) {
+  /**
+   * 测试与演示用：远程标注失败（scope job：任务整体失败；items：每一项失败）。
+   * run 为出错的 run 的类型，默认按错误码（region_unavailable 为区域，其余为画面描述）
+   */
+  setAnnotateFailure(failure: AnnotateFailure | null) {
     this.annotateFailure = failure;
+  }
+
+  /** setAnnotateFailure 指定的出错的远程 run；没有时取第一个远程 run */
+  private failingRun(a: AnnotateState): Exclude<AnnotateRun, { type: "tagger" }> | null {
+    const f = this.annotateFailure;
+    if (!f || !a.remote) return null;
+    const type = f.run ?? (f.code === "region_unavailable" ? "region" : "description");
+    const remote = a.runs.filter(
+      (r): r is Exclude<AnnotateRun, { type: "tagger" }> => r.type !== "tagger",
+    );
+    return remote.find((r) => r.type === type) ?? remote[0] ?? null;
   }
 
   private loadModel(m: Model) {
@@ -4998,10 +5026,10 @@ export class MockDb {
       this.failItem(j, item, "not_found", "asset is gone or in trash");
       return;
     }
-    if (a.remote && this.annotateFailure?.scope === "items") {
+    const failing = this.failingRun(a);
+    if (failing && this.annotateFailure?.scope === "items") {
       const code = this.annotateFailure.code;
-      const step = code === "region_unavailable" ? "region" : "description";
-      this.failItem(j, item, code, `${step}: ${code}`);
+      this.failItem(j, item, code, `${failing.type}: ${code}`, failing.provider);
       return;
     }
     const b = row.baseline;
@@ -5498,8 +5526,8 @@ export class MockDb {
   }
 
   /**
-   * 测试用：直接加入一个待审的 nl 或 items 提议（替换同一提供方同类的待审提议），推送 proposals.changed。
-   * 返回 proposal_id
+   * 测试用：直接加入一个待审的 nl、items 提议或 LLM 的分歧（tags 提议，只有带理由的 remove 条目），
+   * 替换同一提供方同类的待审提议，推送 proposals.changed。返回 proposal_id
    */
   injectProposal(
     assetId: string,
@@ -5520,51 +5548,63 @@ export class MockDb {
             score: number | null;
           }[];
           signals?: Partial<ItemsSignals>;
-        },
+        }
+      | { kind: "tags"; provider: string; removes: { tag: string; reason: string }[] },
   ): string {
     const row = this.requireRow(assetId);
     const now = Date.now();
     const entries: EntryRow[] =
-      p.kind === "nl"
-        ? [
-            {
-              key: nlKey(p.nl),
-              op: "set",
-              confidence: null,
-              nl: p.nl,
-              nlLinks: structuredClone(p.links),
-              resolution: "open",
-            },
-          ]
-        : p.entries.map((e) => ({
-            key: `add:${e.item.id}`,
-            op: "add",
+      p.kind === "tags"
+        ? p.removes.map((x) => ({
+            key: `remove:${x.tag}`,
+            op: "remove",
+            tag: x.tag,
             confidence: null,
-            item: structuredClone(e.item),
-            query: { ...e.query },
-            score: e.score,
+            reason: x.reason,
             resolution: "open",
-          }));
-    const signals: NlSignals | ItemsSignals =
-      p.kind === "nl"
-        ? {
-            links_total: p.links.filter((l) => l.origin === "model").length,
-            links_dropped: { unaligned: 0, unresolved: 0, crossing: 0 },
-            reference_terms: [],
-            covered_terms: [],
-            gate: { passed: true, checks: [] },
-            base_nl_empty: row.baseline.content.nl === null,
-            disagreements_outside_base: [],
-            ...p.signals,
-          }
-        : {
-            queries: [],
-            truncated_queries: 0,
-            not_located: [],
-            dropped_boxes: 0,
-            dropped_results: 0,
-            ...p.signals,
-          };
+          }))
+        : p.kind === "nl"
+          ? [
+              {
+                key: nlKey(p.nl),
+                op: "set",
+                confidence: null,
+                nl: p.nl,
+                nlLinks: structuredClone(p.links),
+                resolution: "open",
+              },
+            ]
+          : p.entries.map((e) => ({
+              key: `add:${e.item.id}`,
+              op: "add",
+              confidence: null,
+              item: structuredClone(e.item),
+              query: { ...e.query },
+              score: e.score,
+              resolution: "open",
+            }));
+    const signals: NlSignals | ItemsSignals | undefined =
+      p.kind === "tags"
+        ? undefined
+        : p.kind === "nl"
+          ? {
+              links_total: p.links.filter((l) => l.origin === "model").length,
+              links_dropped: { unaligned: 0, unresolved: 0, crossing: 0 },
+              reference_terms: [],
+              covered_terms: [],
+              gate: { passed: true, checks: [] },
+              base_nl_empty: row.baseline.content.nl === null,
+              disagreements_outside_base: [],
+              ...p.signals,
+            }
+          : {
+              queries: [],
+              truncated_queries: 0,
+              not_located: [],
+              dropped_boxes: 0,
+              dropped_results: 0,
+              ...p.signals,
+            };
     this.supersede(row, p.provider, p.kind);
     const id = this.newUlid(now);
     this.addProposal(row, {

@@ -130,6 +130,8 @@ describe("设置 · M2a 分区", () => {
       name: t.settings.autofillKind.tags,
     });
     await waitFor(() => expect(tags).toHaveValue("builtin:wd14"));
+    // 标注提供方列表读到之前不能修改（列表带模拟耗时）
+    await waitFor(() => expect(tags).toBeEnabled());
     expect(
       within(tags)
         .getAllByRole("option")

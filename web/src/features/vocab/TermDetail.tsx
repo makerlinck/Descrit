@@ -154,6 +154,30 @@ export function TermDetail({ termId, onClose }: { termId: number; onClose: () =>
           </span>
         </div>
         <div className={s.fieldRow}>
+          <label className={s.fieldLabel} htmlFor="term-localizable">
+            {t.vocab.localizable}
+          </label>
+          <select
+            id="term-localizable"
+            className={u.select}
+            value={d.localizable_manual ? String(d.localizable) : "default"}
+            disabled={saving}
+            onChange={(e) =>
+              apply({
+                localizable: e.target.value === "default" ? null : e.target.value === "true",
+              })
+            }
+          >
+            <option value="default">
+              {d.localizable_manual
+                ? t.vocab.localizableDefault
+                : t.vocab.localizableDefaultIs(d.localizable)}
+            </option>
+            <option value="true">{t.vocab.yes}</option>
+            <option value="false">{t.vocab.no}</option>
+          </select>
+        </div>
+        <div className={s.fieldRow}>
           <span className={s.fieldLabel}>{t.vocab.usage}</span>
           <span className={v.mono}>
             {formatCount(d.usage)}{" "}

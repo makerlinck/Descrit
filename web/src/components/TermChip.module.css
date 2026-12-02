@@ -166,3 +166,21 @@
 .deprecated {
   opacity: 0.55;
 }
+
+/* 带第二行文字的 chip（分歧的理由）：chip 在上，文字在下 */
+.noted {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  max-width: 100%;
+}
+
+.note {
+  max-width: 360px;
+  color: var(--text-secondary);
+  font-family: var(--font-en);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-sm);
+  overflow-wrap: anywhere;
+}
