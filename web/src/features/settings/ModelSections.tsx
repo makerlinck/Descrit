@@ -18,6 +18,7 @@ import {
 import { errorText } from "../../api/errorText";
 import { useQueueJobs } from "../../api/hooks";
 import type { Annotator, Model, ModelTestResult, NlGateSettings } from "../../api/types";
+import { CopyButton } from "../../components/CopyButton";
 import { TermChip } from "../../components/TermChip";
 import { showToast } from "../../components/toast";
 import { Button, cx, uiStyles as u } from "../../components/ui";
@@ -42,7 +43,6 @@ import {
   RuntimeOrigin,
   runtimeItemVisible,
 } from "./Catalog";
-import { CopyButton } from "./CopyButton";
 import { CommitInput } from "./ProviderParts";
 import s from "./SettingsDialog.module.css";
 

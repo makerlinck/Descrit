@@ -26,6 +26,8 @@ import type {
   BatchVerdict,
   BuildCreate,
   BuildPatch,
+  CallRecord,
+  CallSummary,
   CatalogItem,
   CatalogItemState,
   Collection,
@@ -61,6 +63,7 @@ import type {
   Job,
   JobError,
   JobItem,
+  JobItemCallStep,
   JobItemPage,
   JobItemStatus,
   JobKind,
@@ -85,6 +88,7 @@ import type {
   ProfileCreate,
   ProfilePatch,
   ProfileVersionCreate,
+  PromptRef,
   Proposal,
   ProposalAcceptance,
   ProposalRejection,
@@ -127,6 +131,7 @@ import {
   descriptionOutput,
   type FixedQuery,
   nlKey,
+  queryText,
   type RefTerm,
   type RegionParams,
   referenceTerms,
@@ -146,6 +151,7 @@ import {
   taggerOutput,
   topRating,
 } from "./annotation";
+import { CallStore, descriptionCall, regionCall, sentImage } from "./calls";
 import {
   CATALOG,
   type CatalogEntry,
@@ -158,6 +164,7 @@ import { MockHttpError } from "./errors";
 import { sniffImage } from "./images";
 import { type IssueRow, IssueStore } from "./issues";
 import { fakeSha256, hash32, isoSeconds, rng, sha256Hex, ulid } from "./prng";
+import { DESCRIPTION_BUILTIN, PromptStore, type ResolvedPrompt } from "./prompts";
 import type { RefEntry, RefTermRow } from "./reference";
 import { RemoteStore } from "./remote";
 import {
@@ -217,6 +224,8 @@ export interface MockDbOptions {
   seedRemote?: boolean;
   /** M4：远程提供方接口（列出模型、测试、保存）的模拟耗时；由 handler 等待 */
   remoteDelayMs?: number;
+  /** M4b：预置一个有三个版本的用户提示词预设；默认开启 */
+  seedPrompts?: boolean;
 }
 
 /** 一个修订（完整内容随修订保存） */
@@ -279,6 +288,8 @@ interface ProposalRow {
   scores: RatingScores | null;
   /** nl 与 items 提议的信号 */
   signals?: NlSignals | ItemsSignals;
+  /** nl 提议：生成它所用的提示词（预设、版本与正文的哈希） */
+  prompt?: { preset: string; version: number; sha256: string; promptVersion: string };
   createdAt: number;
 }
 
@@ -291,7 +302,15 @@ type AnnotateRun =
       character: number;
     }
   | { type: "region"; provider: string; params: RegionParams }
-  | { type: "description"; provider: string; params: DescriptionParams };
+  | {
+      type: "description";
+      provider: string;
+      params: DescriptionParams;
+      /** 引用的提示词预设；null 为内置预设 */
+      prompt: PromptRef | null;
+      /** 本次开始执行时解析出的版本与正文 */
+      resolved: ResolvedPrompt | null;
+    };
 
 type TaggerRunState = Extract<AnnotateRun, { type: "tagger" }>;
 
@@ -654,12 +673,22 @@ export class MockDb {
   /** M4：远程提供方接口的模拟耗时 */
   readonly remoteDelayMs: number;
   private annotateFailure: AnnotateFailure | null = null;
+  /** M4b：提示词预设 */
+  readonly prompts: PromptStore;
+  /** M4b：标注任务的调用记录（每个资源每一步最近一次） */
+  readonly calls = new CallStore();
 
   constructor(opts: MockDbOptions) {
     const seed = opts.seed ?? 20261125;
     this.random = rng(seed);
     this.remote = this.createRemote();
     if (opts.seedRemote) this.remote.seed();
+    this.prompts = new PromptStore(
+      () => this.emit({ type: "prompts.changed" }),
+      (time) => this.newUlid(time),
+    );
+    // 预置的 id 用独立的随机数，不改变其余合成数据的随机序列
+    if (opts.seedPrompts ?? true) this.prompts.seed(Date.now(), rng(seed ^ 0x5eed));
     this.remoteDelayMs = opts.remoteDelayMs ?? 0;
     this.authenticated = opts.authenticated ?? true;
     this.token = opts.token ?? "mock-token";
@@ -1637,7 +1666,8 @@ export class MockDb {
 
   /** 是否可以重试（契约 Job.retryable）：整体失败，或已结束且有可重试的失败项 */
   private retryable(j: JobRow): boolean {
-    if (j.job.status === "failed") return true;
+    // 提示词预设已被删除：重试的结果不会改变（契约 Job.retryable）
+    if (j.job.status === "failed") return j.job.error?.code !== "prompt_not_found";
     // 被取消的 compile、export 与 annotate 任务可以重试：继续处理剩余的项（契约 Job.retryable）
     if (
       j.job.status === "cancelled" &&
@@ -1977,7 +2007,7 @@ export class MockDb {
         return;
       }
       if (j.annotate) {
-        const error = this.prepareAnnotate(j.annotate);
+        const error = this.prepareAnnotate(j.annotate) ?? this.tripBreaker(j);
         if (error) {
           if (j.annotate.remote) await this.sleep(this.remoteDelayMs);
           j.job.error = error;
@@ -2114,6 +2144,7 @@ export class MockDb {
         this.terms.adjustUsage(row.baseline.content.tags, []);
         for (const p of row.proposals ?? []) this.proposalsById.delete(p.id);
         row.proposals = null;
+        this.calls.deleteAsset(row.id);
         this.issues.deleteSubject("pending_proposals", row.id);
         this.issuesDirty = true;
       }
@@ -3227,6 +3258,17 @@ export class MockDb {
           resolution: e.resolution,
         })),
         signals: structuredClone(p.signals as NlSignals),
+        ...(p.prompt
+          ? {
+              prompt: {
+                preset: p.prompt.preset,
+                name: this.prompts.nameOf(p.prompt.preset),
+                version: p.prompt.version,
+                sha256: p.prompt.sha256,
+                prompt_version: p.prompt.promptVersion,
+              },
+            }
+          : {}),
       };
     }
     if (p.kind === "items") {
@@ -4866,7 +4908,7 @@ export class MockDb {
       };
     }
     if (run.type === "description") {
-      known(["type", "provider", "references", "max_reference_terms"]);
+      known(["type", "provider", "references", "max_reference_terms", "prompt"]);
       seen.description += 1;
       if (seen.description > 1) throw bad(".type", "at most one description run");
       if (!/^llm:[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) {
@@ -4893,6 +4935,9 @@ export class MockDb {
       ) {
         throw bad(".max_reference_terms");
       }
+      // 提示词：预设（用途为画面描述）与版本存在，否则 400（details.path 为 runs[i].prompt）
+      const prompt =
+        run.prompt === undefined ? null : this.prompts.checkRef(run.prompt, `${path}.prompt`);
       return {
         type: "description",
         provider,
@@ -4903,6 +4948,8 @@ export class MockDb {
           regions: flag("regions"),
           maxTerms,
         },
+        prompt,
+        resolved: null,
       };
     }
     throw bad(".type");
@@ -4968,6 +5015,16 @@ export class MockDb {
             };
           }
         }
+        // 提示词在每次开始执行时解析（跟随最新的取这时的最新版本）；预设已被删除时任务整体失败
+        if (run.type === "description") {
+          run.resolved = this.prompts.resolve(run.prompt);
+          if (!run.resolved) {
+            return {
+              code: "prompt_not_found",
+              message: `prompt preset ${run.prompt?.preset ?? DESCRIPTION_BUILTIN} not found`,
+            };
+          }
+        }
         continue;
       }
       const m = this.models.find((x) => x.model_id === run.modelId);
@@ -4983,15 +5040,33 @@ export class MockDb {
       }
     }
     if (settingsChanged) this.emit({ type: "settings.changed" });
-    const failing = this.failingRun(a);
-    if (failing && this.annotateFailure?.scope === "job") {
-      return {
-        code: this.annotateFailure.code,
-        message: "circuit breaker: provider unavailable",
-        provider: failing.provider,
-      };
-    }
     return null;
+  }
+
+  /**
+   * 立即熔断（setAnnotateFailure 的 scope 为 job）：第一项的这一步发出请求后失败，任务整体失败。
+   * 这一项保持 pending、没有 error，调用记录照常写入，带这一步的错误
+   */
+  private tripBreaker(j: JobRow): JobError | null {
+    const a = j.annotate;
+    const failing = a ? this.failingRun(a) : null;
+    const f = this.annotateFailure;
+    if (!a || !failing || f?.scope !== "job") return null;
+    const error: JobError = {
+      code: f.code,
+      message: "circuit breaker: provider unavailable",
+      provider: failing.provider,
+    };
+    const item = j.items.find((it) => it.status === "pending");
+    const row = item?.asset_id ? this.byId.get(item.asset_id) : undefined;
+    if (row && !row.deleted && row.status === "active") {
+      this.writeFailedCalls(row, a, failing, j.job.job_id, {
+        code: f.code,
+        message: `${failing.type}: ${f.code}`,
+        provider: failing.provider,
+      });
+    }
+    return error;
   }
 
   /**
@@ -5000,6 +5075,36 @@ export class MockDb {
    */
   setAnnotateFailure(failure: AnnotateFailure | null) {
     this.annotateFailure = failure;
+  }
+
+  /** 任务项各步的调用记录（只有 annotate 任务的项有，其它任务的项为空列表） */
+  listJobItemCalls(jobId: string, itemKey: string): JobItemCallStep[] {
+    const j = this.requireJob(jobId);
+    const item = j.items.find((it) => it.item_key === itemKey);
+    if (!item) throw new MockHttpError(404, "not_found", "job item not found");
+    if (j.job.kind !== "annotate") return [];
+    const steps = (j.annotate?.runs ?? []).flatMap((r) => (r.type === "tagger" ? [] : [r.type]));
+    return this.calls.forJobItem(jobId, itemKey, item.asset_id ?? null, steps);
+  }
+
+  /** 资源各步最近一次的调用记录（回收站中的资源照常返回） */
+  listAssetCalls(assetId: string): CallSummary[] {
+    const row = this.byId.get(assetId);
+    if (!row || row.deleted) throw new MockHttpError(404, "not_found", "asset not found");
+    return this.calls.forAsset(assetId);
+  }
+
+  /** 完整的记录；prompt.name 为预设现在的名称（改名之后随之变化，已被删除时为 null） */
+  getCall(callId: string): CallRecord {
+    const r = this.calls.get(callId);
+    if (r.prompt) r.prompt.name = this.prompts.nameOf(r.prompt.preset);
+    return r;
+  }
+
+  /** 重新生成的发送图像：资源的画面、发送的尺寸与比对结果；资源已被清除时 404 */
+  callImage(callId: string, index: number) {
+    const { image, assetId, match } = this.calls.image(callId, index);
+    return { image, source: this.mediaSource(assetId), match };
   }
 
   /** setAnnotateFailure 指定的出错的远程 run；没有时取第一个远程 run */
@@ -5030,6 +5135,7 @@ export class MockDb {
     if (failing && this.annotateFailure?.scope === "items") {
       const code = this.annotateFailure.code;
       this.failItem(j, item, code, `${failing.type}: ${code}`, failing.provider);
+      this.writeFailedCalls(row, a, failing, j.job.job_id, item.error as JobError);
       return;
     }
     const b = row.baseline;
@@ -5147,7 +5253,7 @@ export class MockDb {
         }
       }
     }
-    const remote = this.remoteAnnotate(row, a, next, canFill, tagged, now);
+    const remote = this.remoteAnnotate(row, a, next, canFill, tagged, now, j.job.job_id);
     applied.push(...remote.applied);
     if (remote.touched) touched = true;
     if (applied.length > 0) {
@@ -5264,10 +5370,13 @@ export class MockDb {
     canFill: boolean,
     tagged: ReadonlyMap<string, { category: TermCategory; confidence: number }>,
     now: number,
+    jobId: string,
   ): { applied: ProposalRow[]; touched: boolean } {
     const applied: ProposalRow[] = [];
     let touched = false;
     const b = row.baseline;
+    /** 这一项中各步产生的提议（写进调用记录的 proposal_ids） */
+    const stepIds = { region: [] as string[], description: [] as string[] };
     const make = (
       status: "pending" | "applied",
       kind: ProposalRow["kind"],
@@ -5276,20 +5385,24 @@ export class MockDb {
       paramsHash: string,
       entries: EntryRow[],
       signals?: NlSignals | ItemsSignals,
-    ): ProposalRow => ({
-      id: this.newUlid(now),
-      assetId: row.id,
-      kind,
-      provider,
-      providerVersion,
-      paramsHash,
-      status,
-      baseRevision: b.revision,
-      entries,
-      scores: null,
-      signals,
-      createdAt: now,
-    });
+    ): ProposalRow => {
+      const p: ProposalRow = {
+        id: this.newUlid(now),
+        assetId: row.id,
+        kind,
+        provider,
+        providerVersion,
+        paramsHash,
+        status,
+        baseRevision: b.revision,
+        entries,
+        scores: null,
+        signals,
+        createdAt: now,
+      };
+      stepIds[kind === "items" ? "region" : "description"].push(p.id);
+      return p;
+    };
     const pending = (p: ProposalRow) => {
       this.addProposal(row, p);
       touched = true;
@@ -5349,11 +5462,25 @@ export class MockDb {
       }
     }
     for (const run of a.runs) {
+      if (run.type === "region") {
+        this.writeRegionCall(
+          row,
+          run,
+          jobId,
+          now,
+          this.refTerms(next.tags, tagged),
+          stepIds.region,
+        );
+      }
+    }
+    for (const run of a.runs) {
       if (run.type !== "description") continue;
       const m = this.remote.llmModel(run.provider);
       if (!m) continue;
       const pv = `${m.model.model}@${m.model.revision ?? "-"}`;
-      const ph = JSON.stringify(run.params);
+      const resolved = run.resolved ?? this.prompts.resolve(null);
+      // 参数只计正文的哈希（不计预设的 id、名称与版本号）
+      const ph = `${JSON.stringify(run.params)}|${resolved?.sha256 ?? ""}`;
       const refs = referenceTerms(this.refTerms(next.tags, tagged), run.params);
       const regions = run.params.regions
         ? [...next.items, ...found.filter((it) => !next.items.some((x) => x.id === it.id))].slice(
@@ -5361,13 +5488,26 @@ export class MockDb {
             24,
           )
         : [];
+      // 用户预设的正文不同，mock 的描述随之变化；内置预设保持原来的结果
+      const userPrompt = resolved && resolved.preset !== DESCRIPTION_BUILTIN;
       const d = descriptionOutput({
-        seed: row.seed,
+        seed: userPrompt ? row.seed ^ hash32(resolved.sha256) : row.seed,
         provider: run.provider,
         refs,
         regions,
         gate: this.nlGate,
       });
+      const promptOf = (p: ProposalRow): ProposalRow => {
+        if (resolved) {
+          p.prompt = {
+            preset: resolved.preset,
+            version: resolved.version,
+            sha256: resolved.sha256,
+            promptVersion: resolved.promptVersion,
+          };
+        }
+        return p;
+      };
       const key = nlKey(d.nl);
       const signals: NlSignals = {
         ...d.signals,
@@ -5393,13 +5533,15 @@ export class MockDb {
         if (this.supersede(row, run.provider, "nl")) touched = true;
         next.nl = d.nl;
         next.nl_links = structuredClone(d.links);
-        applied.push(make("applied", "nl", run.provider, pv, ph, [entry("applied")], signals));
+        applied.push(
+          promptOf(make("applied", "nl", run.provider, pv, ph, [entry("applied")], signals)),
+        );
         a.autoFilled += 1;
       } else if (this.samePending(row, run.provider, "nl", [key])) {
         a.unchanged += 1;
       } else {
         this.supersede(row, run.provider, "nl");
-        pending(make("pending", "nl", run.provider, pv, ph, [entry("open")], signals));
+        pending(promptOf(make("pending", "nl", run.provider, pv, ph, [entry("open")], signals)));
         a.proposed += 1;
       }
       // 分歧：同一提供方名下的 tags 提议，只有带理由的 remove 条目
@@ -5419,8 +5561,220 @@ export class MockDb {
         this.supersede(row, run.provider, "tags");
         pending(make("pending", "tags", run.provider, pv, ph, removes));
       }
+      this.writeDescriptionCall(row, run, jobId, now, {
+        refs,
+        regions,
+        output: d,
+        paramsHash: ph,
+        proposalIds: stepIds.description,
+        failure: null,
+      });
     }
     return { applied, touched };
+  }
+
+  // ---------- M4b · 调用记录 ----------
+
+  /**
+   * 一项失败时的调用记录（什么结果都不写，调用记录照常写入）：出错的一步为 failed；
+   * 在它之前执行的区域定位为 ok（没有写入提议），之后的步骤没有执行
+   */
+  private writeFailedCalls(
+    row: AssetRow,
+    a: AnnotateState,
+    failing: Exclude<AnnotateRun, { type: "tagger" }>,
+    jobId: string,
+    error: JobError,
+  ) {
+    const now = Date.now();
+    const none = new Map<string, { category: TermCategory; confidence: number }>();
+    const failure = { code: error.code, error };
+    const terms = this.refTerms(row.baseline.content.tags, none);
+    for (const run of a.runs) {
+      if (run.type === "region") {
+        this.writeRegionCall(row, run, jobId, now, terms, [], run === failing ? failure : null);
+        if (run === failing) return;
+      }
+    }
+    if (failing.type !== "description") return;
+    const refs = referenceTerms(terms, failing.params);
+    const regions = failing.params.regions ? row.baseline.content.items.slice(0, 24) : [];
+    this.writeDescriptionCall(row, failing, jobId, now, {
+      refs,
+      regions,
+      output: descriptionOutput({
+        seed: row.seed,
+        provider: failing.provider,
+        refs,
+        regions,
+        gate: this.nlGate,
+      }),
+      paramsHash: `${JSON.stringify(failing.params)}|${failing.resolved?.sha256 ?? ""}`,
+      proposalIds: [],
+      failure,
+    });
+  }
+
+  /** 区域定位的调用记录：按本资源的查询确定性地合成请求与回复 */
+  private writeRegionCall(
+    row: AssetRow,
+    run: Extract<AnnotateRun, { type: "region" }>,
+    jobId: string,
+    now: number,
+    terms: RefTerm[],
+    proposalIds: string[],
+    failure: { code: ErrorCode; error: JobError } | null = null,
+  ) {
+    const rp = this.remote.regionProvider(run.provider);
+    const info = rp ? this.remote.regionInfo(rp.baseUrl) : null;
+    if (!rp || !info) return;
+    const out = regionOutput({
+      seed: row.seed,
+      provider: run.provider,
+      model: info.model,
+      size: { width: row.width, height: row.height },
+      terms,
+      params: run.params,
+      maxQueries: info.max_queries,
+    });
+    const W = row.width;
+    const H = row.height;
+    const r4 = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000;
+    this.calls.put(
+      regionCall({
+        callId: this.newUlid(now),
+        assetId: row.id,
+        jobId,
+        itemKey: row.id,
+        provider: run.provider,
+        providerVersion: `${info.model}@${info.revision ?? "-"}`,
+        paramsHash: fakeSha256(hash32(JSON.stringify(run.params))),
+        baseUrl: rp.baseUrl,
+        model: info.model,
+        revision: info.revision,
+        image: sentImage(row.id, { width: W, height: H }, rp.maxImageEdge),
+        maxBoxes: run.params.maxBoxes,
+        queries: out.signals.queries.map((q) => {
+          const mine = out.entries.filter(
+            (e) => e.query.kind === q.kind && e.query.text === q.text,
+          );
+          return {
+            kind: q.kind,
+            text: q.text,
+            status: q.status,
+            // abs_centralized 的 [y0, x0, y1, x1] 换回相对于图像的 [x_min, y_min, x_max, y_max]
+            boxes: mine.map((e) => {
+              const bb = e.item.bbox;
+              return [
+                r4(((bb[1] ?? 0) + W / 2) / W),
+                r4(((bb[0] ?? 0) + H / 2) / H),
+                r4(((bb[3] ?? 0) + W / 2) / W),
+                r4(((bb[2] ?? 0) + H / 2) / H),
+              ];
+            }),
+            content: mine.map((e) => e.item.content),
+          };
+        }),
+        started: now,
+        seed: row.seed,
+        failure: failure ? "region_unavailable" : null,
+        error: failure?.error ?? null,
+        proposalIds,
+      }),
+    );
+  }
+
+  /** 画面描述的调用记录：system 为预设正文 + 换行 + 输出约定，user 为图像与 References */
+  private writeDescriptionCall(
+    row: AssetRow,
+    run: Extract<AnnotateRun, { type: "description" }>,
+    jobId: string,
+    now: number,
+    d: {
+      refs: readonly RefTerm[];
+      regions: readonly BaselineItem[];
+      output: ReturnType<typeof descriptionOutput>;
+      paramsHash: string;
+      proposalIds: string[];
+      failure: { code: ErrorCode; error: JobError } | null;
+    },
+  ) {
+    const m = this.remote.llmModel(run.provider);
+    const resolved = run.resolved ?? this.prompts.resolve(run.prompt);
+    if (!m || !resolved) return;
+    const W = row.width;
+    const H = row.height;
+    const regionIds = new Map<string, string>();
+    const regions = d.regions
+      .filter((it) => it.label !== "border" && it.label !== "style")
+      .slice(0, 24)
+      .map((it, i) => {
+        const id = `R${i + 1}`;
+        regionIds.set(it.id, id);
+        const bb = it.bbox;
+        const pm = (v: number, size: number) =>
+          Math.round(Math.min(1, Math.max(0, (v + size / 2) / size)) * 1000);
+        return {
+          id,
+          label: it.label,
+          terms: [...it.terms],
+          box: [pm(bb[1] ?? 0, W), pm(bb[0] ?? 0, H), pm(bb[3] ?? 0, W), pm(bb[2] ?? 0, H)],
+        };
+      });
+    const nl = d.output.nl;
+    const failure = d.failure?.code;
+    this.calls.put(
+      descriptionCall({
+        callId: this.newUlid(now),
+        assetId: row.id,
+        jobId,
+        itemKey: row.id,
+        provider: run.provider,
+        providerVersion: `${m.model.model}@${m.model.revision ?? "-"}`,
+        paramsHash: fakeSha256(hash32(d.paramsHash)),
+        protocol: m.provider.protocol,
+        baseUrl: m.provider.baseUrl,
+        model: m.model.model,
+        jsonMode: m.model.json_mode,
+        maxTokens: m.model.max_output_tokens,
+        image: sentImage(row.id, { width: W, height: H }, m.model.max_image_edge),
+        prompt: {
+          preset: resolved.preset,
+          name: this.prompts.nameOf(resolved.preset),
+          version: resolved.version,
+          sha256: resolved.sha256,
+          prompt_version: resolved.promptVersion,
+          body_length: resolved.body.length,
+          body: resolved.body,
+        },
+        outputContract: this.prompts.outputContract(),
+        references: {
+          terms: d.refs.map((t) => ({ name: t.name, wording: queryText(t.name) })),
+          regions,
+        },
+        reply: {
+          nl,
+          links: d.output.links
+            .filter((l) => l.origin === "model")
+            .map((l) => ({
+              text: nl.slice(l.span[0] ?? 0, l.span[1] ?? 0),
+              terms: [...l.terms],
+              region: l.item ? (regionIds.get(l.item) ?? null) : null,
+            })),
+          disagreements: d.output.disagreements.map((x) => ({ term: x.term, reason: x.reason })),
+        },
+        started: now,
+        seed: row.seed,
+        failure:
+          failure === "llm_unavailable" ||
+          failure === "provider_output_invalid" ||
+          failure === "provider_refused"
+            ? failure
+            : null,
+        error: d.failure?.error ?? null,
+        proposalIds: d.proposalIds,
+      }),
+    );
   }
 
   private appliedProposal(
@@ -5538,6 +5892,8 @@ export class MockDb {
           nl: string;
           links: NlLink[];
           signals?: Partial<NlSignals>;
+          /** 生成时所用的提示词（预设与版本）；不传时提议没有 prompt */
+          prompt?: { preset: string; version: number };
         }
       | {
           kind: "items";
@@ -5619,11 +5975,24 @@ export class MockDb {
       entries,
       scores: null,
       signals,
+      ...(p.kind === "nl" && p.prompt ? { prompt: this.promptUse(p.prompt) } : {}),
       createdAt: now,
     });
     this.syncAssetIssues([row]);
     this.emit({ type: "proposals.changed", asset_ids: [assetId] });
     return id;
+  }
+
+  /** 测试用：按预设与版本取提示词（预设必须存在） */
+  private promptUse(ref: { preset: string; version: number }) {
+    const r = this.prompts.resolve(ref);
+    if (!r) throw new Error(`prompt ${ref.preset} v${ref.version} not found`);
+    return {
+      preset: r.preset,
+      version: r.version,
+      sha256: r.sha256,
+      promptVersion: r.promptVersion,
+    };
   }
 
   /** 测试用：运行库变为可用（例如在配置中指定了运行库），推送 settings.changed */

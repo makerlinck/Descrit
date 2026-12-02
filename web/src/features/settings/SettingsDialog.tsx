@@ -1,12 +1,23 @@
 // 设置弹窗（docs/07 S10，design/ui-v1 S10）：左侧分区列表，右侧分区内容。
-// 已实现的分区：外观、审核、模型、LLM 提供方、区域提供方、凭据、自动填充来源、关于；尚未实现的分区不显示。
+// 已实现的分区：外观、审核、模型、LLM 提供方、LLM 提示词、区域提供方、凭据、自动填充来源、关于；尚未实现的分区不显示。
 // 偏好修改后立即生效，没有保存按钮。提供方有问题（凭据缺失）或本次会话中最近一次请求失败时，分区上显示红点。
-import { Bot, ClipboardCheck, Cpu, Info, KeyRound, ScanSearch, Sparkles, Sun } from "lucide-react";
+import {
+  Bot,
+  ClipboardCheck,
+  Cpu,
+  Info,
+  KeyRound,
+  ScanSearch,
+  ScrollText,
+  Sparkles,
+  Sun,
+} from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useModels } from "../../api/annotation";
 import { useMeta } from "../../api/hooks";
 import { useLlmProviders, useRegionProviders } from "../../api/providers";
+import { CopyButton } from "../../components/CopyButton";
 import { LogoMark, Wordmark } from "../../components/Logo";
 import { cx, Segmented, uiStyles as u } from "../../components/ui";
 import { useModal } from "../../components/useModal";
@@ -19,10 +30,10 @@ import {
   useThemePreference,
 } from "../../lib/theme";
 import { type SettingsSection, ui, useUi } from "../../shell/uiStore";
-import { CopyButton } from "./CopyButton";
 import { CredentialsSection } from "./Credentials";
 import { LlmSection } from "./LlmProviders";
 import { AutofillSection, ModelsSection, ReviewSection } from "./ModelSections";
+import { PromptsSection } from "./Prompts";
 import { useProviderSession } from "./providerSession";
 import { RegionSection } from "./RegionProviders";
 import s from "./SettingsDialog.module.css";
@@ -33,6 +44,7 @@ const SECTIONS: { key: SettingsSection; Icon: typeof Sun }[] = [
   { key: "review", Icon: ClipboardCheck },
   { key: "models", Icon: Cpu },
   { key: "llm", Icon: Bot },
+  { key: "prompts", Icon: ScrollText },
   { key: "regions", Icon: ScanSearch },
   { key: "credentials", Icon: KeyRound },
   { key: "autofill", Icon: Sparkles },
@@ -162,6 +174,9 @@ export function SettingsDialog() {
             <LlmSection key={visit} titleId={titleId} />
           ) : section === "regions" ? (
             <RegionSection key={visit} titleId={titleId} />
+          ) : section === "prompts" ? (
+            // 不随再次点击重新挂载：编辑中的正文不因此丢失
+            <PromptsSection titleId={titleId} />
           ) : (
             <>
               <SettingsHeader titleId={titleId} title={t.settings.sections[section]} />

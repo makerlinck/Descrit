@@ -21,6 +21,17 @@ export function jobSubject(job: Job, catalogName?: string | null): string | null
   return null;
 }
 
+/**
+ * annotate 任务含远程步骤（区域定位或画面描述）：subject 为各 run 的标签以「, 」连接，
+ * 远程的 run 的标签是 provider（region: 或 llm: 开头）。只有这样的任务的项有调用记录
+ */
+export function hasRemoteRuns(job: Job): boolean {
+  return (
+    job.kind === "annotate" &&
+    (job.subject ?? "").split(", ").some((x) => x.startsWith("llm:") || x.startsWith("region:"))
+  );
+}
+
 /** 类型与对象，例如「导入 · /srv/import/rain」 */
 export function jobLabel(job: Job, catalogName?: string | null): string {
   const subject = jobSubject(job, catalogName);
@@ -44,7 +55,7 @@ function providerSection(provider: string): SettingsSection | null {
 }
 
 /**
- * 失败可以在设置中处理时对应的分区：远程提供方的错误、模型不可用。
+ * 失败可以在设置中处理时对应的分区：远程提供方的错误、模型不可用、提示词预设已被删除。
  * 远程提供方的错误按其中的 provider 判断；没有 provider 时退回按错误码与任务对象中的 run 推断
  * （两种都有时取 LLM）
  */
@@ -52,6 +63,9 @@ export function errorSettingsSection(job: Job, err: JobError | null): SettingsSe
   switch (err?.code) {
     case "model_unavailable":
       return "models";
+    // 提示词预设已被删除：在设置 · LLM 提示词中选择或新建预设，再重新运行标注
+    case "prompt_not_found":
+      return "prompts";
     case "llm_unavailable":
     case "region_unavailable":
     case "provider_output_invalid":

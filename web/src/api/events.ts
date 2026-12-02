@@ -12,6 +12,7 @@ import {
   invalidateProfile,
 } from "./datasets";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
+import { promptKeys } from "./prompts";
 import { providerKeys } from "./providers";
 import { reviewKeys } from "./review";
 import type { ApiEvent, AssetQuery, Collection, Job } from "./types";
@@ -76,6 +77,7 @@ const KNOWN_EVENTS: ReadonlySet<string> = new Set([
   "llm_providers.changed",
   "region_providers.changed",
   "credentials.changed",
+  "prompts.changed",
 ]);
 
 /** 解析一条事件；未知的事件类型忽略（契约：客户端遇到未知的事件类型时应忽略） */
@@ -197,6 +199,12 @@ export function connectEvents(opts: EventsOptions): () => void {
           void qc.invalidateQueries({ queryKey: annotationKeys.settings });
         } else if (k === "credentials") {
           void qc.invalidateQueries({ queryKey: providerKeys.credentials });
+        } else if (k === "prompts") {
+          // 预设列表与打开的预设详情（输出约定随程序版本，不随事件变化）；编辑中的正文在组件的本地状态中，不被覆盖
+          void qc.invalidateQueries({ queryKey: promptKeys.list });
+          void qc.invalidateQueries({ queryKey: ["prompts", "one"] });
+          // nl 提议中的 prompt.name 为预设现在的名称（改名、删除之后随之变化）
+          void qc.invalidateQueries({ queryKey: annotationKeys.proposalsAll });
         }
       }
     }, coalesceMs);
@@ -362,6 +370,10 @@ export function connectEvents(opts: EventsOptions): () => void {
         break;
       case "credentials.changed":
         schedule("credentials");
+        break;
+      // M4b：提示词预设新建、改名、保存了新版本或被删除
+      case "prompts.changed":
+        schedule("prompts");
         break;
       // M2b：问题计数与列表、批次、实体、参考词库（按 400 ms 合并）
       case "issues.changed":

@@ -193,6 +193,37 @@ export type CredentialInfo = S["CredentialInfo"];
 export type CredentialList = S["CredentialList"];
 export type CredentialPut = S["CredentialPut"];
 
+// ---------- 提示词预设与调用记录（M4b） ----------
+export type PromptPurpose = S["PromptPurpose"];
+export type PromptPresetId = S["PromptPresetId"];
+export type PromptPurposeInfo = S["PromptPurposeInfo"];
+export type PromptPurposeList = S["PromptPurposeList"];
+export type PromptVersionSummary = S["PromptVersionSummary"];
+export type PromptVersion = S["PromptVersion"];
+export type PromptPresetSummary = S["PromptPresetSummary"];
+export type PromptPresetList = S["PromptPresetList"];
+export type PromptPreset = S["PromptPreset"];
+export type PromptPresetCreate = S["PromptPresetCreate"];
+export type PromptPresetPatch = S["PromptPresetPatch"];
+export type PromptVersionCreate = S["PromptVersionCreate"];
+export type PromptRef = S["PromptRef"];
+export type PromptUse = S["PromptUse"];
+export type CallStep = S["CallStep"];
+export type CallOutcome = S["CallOutcome"];
+export type CallSummary = S["CallSummary"];
+export type CallSummaryList = S["CallSummaryList"];
+export type JobItemCallStep = S["JobItemCallStep"];
+export type JobItemCallList = S["JobItemCallList"];
+export type CallRecord = S["CallRecord"];
+export type CallPrompt = S["CallPrompt"];
+export type CallAttemptKind = S["CallAttemptKind"];
+export type CallAttempt = S["CallAttempt"];
+export type CallRequest = S["CallRequest"];
+export type CallResponse = S["CallResponse"];
+export type CallExtraction = S["CallExtraction"];
+export type LlmReplyVerdict = S["LlmReplyVerdict"];
+export type CallImage = S["CallImage"];
+
 // ---------- 等价、参考词库与实体（M2b） ----------
 export type EquivalenceMemberRef = S["EquivalenceMemberRef"];
 export type EquivalenceMember = S["EquivalenceMember"];

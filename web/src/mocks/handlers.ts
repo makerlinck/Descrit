@@ -19,6 +19,8 @@ import type {
   BuildCreate,
   BuildPage,
   BuildPatch,
+  CallRecord,
+  CallSummaryList,
   CollectionCreate,
   CollectionList,
   CollectionPatch,
@@ -60,6 +62,7 @@ import type {
   IssueStats,
   IssueStatus,
   Job,
+  JobItemCallList,
   JobItemPage,
   JobItemStatus,
   JobPage,
@@ -99,6 +102,12 @@ import type {
   ProfileVersion,
   ProfileVersionCreate,
   ProfileVersionPage,
+  PromptPreset,
+  PromptPresetCreate,
+  PromptPresetList,
+  PromptPresetPatch,
+  PromptPurposeList,
+  PromptVersionCreate,
   Proposal,
   ProposalList,
   ProposalRejectRequest,
@@ -217,6 +226,16 @@ function assetId(params: Record<string, string | readonly string[] | undefined>)
   const id = param(params, "asset_id");
   if (!ASSET_ID.test(id)) throw new MockHttpError(404, "not_found", "invalid asset id");
   return id;
+}
+
+/** 提示词预设的 id（客户端按路径参数编码，内置预设的冒号可能被编码） */
+function presetParam(params: Record<string, string | readonly string[] | undefined>): string {
+  const raw = param(params, "preset_id");
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new MockHttpError(404, "not_found", "invalid preset id");
+  }
 }
 
 function termId(params: Record<string, string | readonly string[] | undefined>): number {
@@ -1533,6 +1552,95 @@ export function createHandlers(db: MockDb) {
         await remoteDelay(db);
         db.remote.deleteCredential(param(params, "name"));
         return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+
+    // ---------- M4b · 提示词预设 ----------
+    http.get(
+      "*/api/prompts/purposes",
+      guarded(db, () => HttpResponse.json<PromptPurposeList>({ items: db.prompts.purposes() })),
+    ),
+    http.get(
+      "*/api/prompts",
+      guarded(db, ({ request }) => {
+        const purpose = new URL(request.url).searchParams.get("purpose");
+        return HttpResponse.json<PromptPresetList>({ items: db.prompts.list(purpose) });
+      }),
+    ),
+    http.post(
+      "*/api/prompts",
+      guarded(db, async ({ request }) => {
+        const body = await json<PromptPresetCreate>(request);
+        return HttpResponse.json<PromptPreset>(db.prompts.create(body), { status: 201 });
+      }),
+    ),
+    http.get(
+      "*/api/prompts/:preset_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<PromptPreset>(db.prompts.get(presetParam(params))),
+      ),
+    ),
+    http.patch(
+      "*/api/prompts/:preset_id",
+      guarded(db, async ({ request, params }) => {
+        const id = presetParam(params);
+        const body = await json<PromptPresetPatch>(request);
+        return HttpResponse.json<PromptPreset>(db.prompts.rename(id, body));
+      }),
+    ),
+    http.delete(
+      "*/api/prompts/:preset_id",
+      guarded(db, ({ params }) => {
+        db.prompts.delete(presetParam(params));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.post(
+      "*/api/prompts/:preset_id/versions",
+      guarded(db, async ({ request, params }) => {
+        const id = presetParam(params);
+        const body = await json<PromptVersionCreate>(request);
+        const r = db.prompts.saveVersion(id, body);
+        return HttpResponse.json<PromptPreset>(r.preset, { status: r.created ? 201 : 200 });
+      }),
+    ),
+
+    // ---------- M4b · 调用记录 ----------
+    http.get(
+      "*/api/jobs/:job_id/items/:item_key/calls",
+      guarded(db, ({ params }) => {
+        const id = ulidParam(params, "job_id");
+        const key = decodeURIComponent(param(params, "item_key"));
+        return HttpResponse.json<JobItemCallList>({ items: db.listJobItemCalls(id, key) });
+      }),
+    ),
+    http.get(
+      "*/api/assets/:asset_id/calls",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<CallSummaryList>({ items: db.listAssetCalls(assetId(params)) }),
+      ),
+    ),
+    http.get(
+      "*/api/calls/:call_id",
+      guarded(db, ({ params }) =>
+        HttpResponse.json<CallRecord>(db.getCall(ulidParam(params, "call_id"))),
+      ),
+    ),
+    http.get(
+      "*/api/calls/:call_id/images/:index",
+      guarded(db, async ({ params }) => {
+        const id = ulidParam(params, "call_id");
+        const raw = param(params, "index");
+        if (!/^(0|[1-9][0-9]{0,5})$/.test(raw)) {
+          throw new MockHttpError(404, "not_found", "invalid image index");
+        }
+        const { image, source, match } = db.callImage(id, Number(raw));
+        // 按发送时的尺寸重新生成（mock 中为合成画面或上传的文件缩放后的 JPEG）
+        const body = await renderThumbnail(source, Math.max(image.width, image.height));
+        const res = binary(body, "image/jpeg", false);
+        res.headers.set("Cache-Control", "no-store");
+        res.headers.set("X-Descrit-Image-Match", match);
+        return res;
       }),
     ),
 

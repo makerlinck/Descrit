@@ -5,6 +5,7 @@
 // 自动获取：?mock-fresh 为空的数据目录（没有运行库与模型）；?mock-damaged=<item_id>,… 为校验不符的模型；
 // ?mock-fetch-fail=<item_id>:<network_error|checksum_mismatch|internal>,… 让获取在下载到一半时失败。
 // M4：?mock-no-remote 不预置 LLM 提供方、区域提供方与凭据。
+// M4b：预置时另加一个 anthropic 协议的提供方，演示调用记录中 anthropic 形状的请求与回复。
 import { setupWorker } from "msw/browser";
 import type { FetchFailure } from "./catalog";
 import { MockDb } from "./db";
@@ -39,6 +40,24 @@ export async function startMockWorker(): Promise<MockDb> {
       }),
     ),
   });
+  if (params.get("mock-no-remote") === null) {
+    db.remote.putLlm("anthropic-local", {
+      protocol: "anthropic",
+      base_url: "http://127.0.0.1:8300/v1",
+      credential: null,
+      concurrency: 2,
+      timeout_seconds: 120,
+      models: [
+        {
+          model: "vision-sonnet",
+          json_mode: "json_schema",
+          max_output_tokens: 4096,
+          max_image_edge: 1568,
+          revision: null,
+        },
+      ],
+    });
+  }
   const worker = setupWorker(...createHandlers(db));
   await worker.start({
     onUnhandledRequest: "bypass",
