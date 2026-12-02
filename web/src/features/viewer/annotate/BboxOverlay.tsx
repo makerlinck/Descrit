@@ -1,6 +1,7 @@
 // bbox 叠加层（SVG）：按条目类型着色，显示 id 与类型标签；选中后可拖动、用 8 个手柄调整大小；
 // 画框工具拖出新条目。viewBox 直接使用 abs_centralized 坐标，屏幕尺寸恒定的元素按缩放比例换算。
 // 拖动中的框只是本组件的局部状态，松开时才写入草稿（一步撤销），拖动时不重绘面板。
+// 选中一个条目（或高亮一个区域提议）时暗化框外的画面，挖空的矩形与显示的框一致（拖动中实时跟随）。
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -15,6 +16,7 @@ import { t } from "../../../i18n/zh";
 import {
   type Box,
   boxFromPoints,
+  fullBox,
   type Handle,
   handlePoints,
   isFixedLabel,
@@ -40,6 +42,9 @@ export interface OverlayHandle {
 }
 
 const NO_ITEMS: readonly BaselineItem[] = [];
+
+/** 矩形的子路径（abs_centralized，与框的 rect 同一坐标系） */
+const rectPath = ([y0, x0, y1, x1]: Box) => `M${x0} ${y0}H${x1}V${y1}H${x0}Z`;
 
 export function BboxOverlay({
   items,
@@ -181,6 +186,12 @@ export function BboxOverlay({
     return it.bbox as Box;
   };
   const selected = items.find((it) => it.id === selectedId);
+  // 暗化的对象：选中的条目优先，其次是高亮的区域提议；整图条目（border / style）挖空即整图，不暗化
+  const focused = selected ?? proposed.find((it) => it.id === highlightId);
+  const dim =
+    !hidden && focused && !isFixedLabel(focused.label)
+      ? { id: focused.id, box: shown(focused) }
+      : null;
 
   return (
     <svg
@@ -203,6 +214,16 @@ export function BboxOverlay({
       onPointerCancel={() => setDrag(null)}
       onKeyDown={onKeyDown}
     >
+      {dim ? (
+        // 在所有框之下：框、标签与手柄不被暗化；不拦截指针，点击落到下面的框或背景上
+        <path
+          className={s.dim}
+          data-dim={dim.id}
+          d={`${rectPath(fullBox(size))}${rectPath(dim.box)}`}
+          fillRule="evenodd"
+          pointerEvents="none"
+        />
+      ) : null}
       {proposed.map((it) => {
         const [y0 = 0, x0 = 0, y1 = 0, x1 = 0] = it.bbox;
         const on = it.id === highlightId;

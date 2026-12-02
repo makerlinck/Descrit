@@ -105,15 +105,19 @@ describe("区域条目提议", () => {
     const accept = within(umbrella).getByRole("button", {
       name: t.itemProposal.accept(rowName("object", "umbrella")),
     });
+    expect(viewer.querySelector("[data-dim]")).toBeNull();
     act(() => accept.focus());
     expect(viewer.querySelector('[data-proposed="it_propumbrel01"]')).toHaveAttribute(
       "data-highlighted",
       "true",
     );
+    // 框外的画面暗化（挖空的位置见 BboxDim.test.tsx）
+    expect(viewer.querySelector("[data-dim]")).toHaveAttribute("data-dim", "it_propumbrel01");
     act(() => accept.blur());
     expect(viewer.querySelector('[data-proposed="it_propumbrel01"]')).not.toHaveAttribute(
       "data-highlighted",
     );
+    expect(viewer.querySelector("[data-dim]")).toBeNull();
 
     expect(card).toHaveTextContent(t.itemProposal.notLocated("hat"));
     expect(card).toHaveTextContent(t.itemProposal.droppedBoxes(2));

@@ -1118,6 +1118,23 @@
   display: none;
 }
 
+/* 选中区域时暗化框外的画面（evenodd 挖空选中的框）；出现时淡入，减少动态效果时不做 */
+.dim {
+  fill: var(--overlay-dim);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dim {
+    animation: dim-in 100ms ease-out;
+  }
+}
+
+@keyframes dim-in {
+  from {
+    opacity: 0;
+  }
+}
+
 .item {
   --item-color: var(--item-object);
 }
