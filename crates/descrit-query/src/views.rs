@@ -566,7 +566,10 @@ pub struct TagEntryView {
     pub category: TermCategory,
     /// tag 是否已是资源库词条
     pub in_library: bool,
-    pub confidence: f64,
+    /// 没有校准过的置信度时为 None（LLM 的分歧）
+    pub confidence: Option<f64>,
+    /// 提供方给出的理由（LLM 的分歧）；WD14 为 None
+    pub reason: Option<String>,
     pub resolution: EntryResolution,
 }
 

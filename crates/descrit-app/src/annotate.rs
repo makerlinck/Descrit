@@ -308,7 +308,11 @@ impl App {
         let titles = tx.active_asset_titles(&req.assets)?;
         let mut job = Job::new(
             JobId(self.ports.ids.ulid()),
-            JobParams::Annotate { runs },
+            JobParams::Annotate {
+                runs,
+                region: None,
+                description: None,
+            },
             Some(subject),
             now,
         );

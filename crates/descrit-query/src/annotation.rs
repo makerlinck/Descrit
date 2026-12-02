@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use descrit_domain::{
-    AssetId, AutofillSettings, BaselineDocument, EntryOp, EquivalenceGroupId, NlVerdict,
-    ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating, RatingScores,
+    AssetId, AutofillSettings, BaselineDocument, EntryOp, EntryValue, EquivalenceGroupId,
+    NlVerdict, ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating, RatingScores,
     ReferenceCategory, ReferenceSize, ReviewState, RevisionAction, TermCategory, TermId, Timestamp,
     VocabularyId, near_key, traits_from_column,
 };
@@ -386,7 +386,7 @@ fn tag_categories(conn: &Connection, rows: &[ProposalRow]) -> QueryResult<TagCat
         .collect();
     let names: Vec<&str> = tag_rows
         .iter()
-        .flat_map(|r| r.entries.iter().filter_map(|e| e.tag.as_deref()))
+        .flat_map(|r| r.entries.iter().filter_map(|e| e.tag()))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -409,7 +409,7 @@ fn tag_categories(conn: &Connection, rows: &[ProposalRow]) -> QueryResult<TagCat
             continue;
         };
         let missing = by_model.entry(model).or_default();
-        for tag in r.entries.iter().filter_map(|e| e.tag.as_deref()) {
+        for tag in r.entries.iter().filter_map(|e| e.tag()) {
             if !library.contains_key(tag) {
                 missing.insert(tag);
             }
@@ -446,7 +446,14 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
         Some(ProposalKind::Tags) => {
             let mut views = Vec::with_capacity(entries.len());
             for e in entries {
-                let tag = e.tag.ok_or_else(|| data_err("tag entry without tag"))?;
+                let EntryValue::Tag {
+                    tag,
+                    confidence,
+                    reason,
+                } = e.value
+                else {
+                    return Err(data_err("tags proposal entry is not a tag"));
+                };
                 let (category, in_library) = categories.get(&provider_version, &tag);
                 views.push(TagEntryView {
                     key: e.key,
@@ -454,16 +461,28 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
                     tag,
                     category,
                     in_library,
-                    confidence: e.confidence,
+                    confidence,
+                    reason,
                     resolution: e.resolution,
                 });
             }
-            // add 在前（置信度降序），remove 在后（置信度升序）
-            views.sort_by(|a, b| match (a.op, b.op) {
-                (EntryOp::Add, EntryOp::Add) => b.confidence.total_cmp(&a.confidence),
-                (EntryOp::Add, _) => std::cmp::Ordering::Less,
-                (_, EntryOp::Add) => std::cmp::Ordering::Greater,
-                _ => a.confidence.total_cmp(&b.confidence),
+            // add 在前（置信度降序），remove 在后（置信度升序）；没有置信度的保持存储的顺序、排在有置信度的之后
+            views.sort_by(|a, b| {
+                use std::cmp::Ordering;
+                // 有置信度的在前；都有时 add 降序、remove 升序
+                let by_conf = |descending: bool| match (a.confidence, b.confidence) {
+                    (Some(x), Some(y)) if descending => y.total_cmp(&x),
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                };
+                match (a.op, b.op) {
+                    (EntryOp::Add, EntryOp::Add) => by_conf(true),
+                    (EntryOp::Add, _) => Ordering::Less,
+                    (_, EntryOp::Add) => Ordering::Greater,
+                    _ => by_conf(false),
+                }
             });
             Ok(ProposalView::Tags {
                 proposal_id,
@@ -483,13 +502,14 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
             let entries = entries
                 .into_iter()
                 .map(|e| {
+                    let EntryValue::Rating { rating, confidence } = e.value else {
+                        return Err(data_err("rating proposal entry is not a rating"));
+                    };
                     Ok(RatingEntryView {
                         key: e.key,
                         op: e.op,
-                        rating: e
-                            .rating
-                            .ok_or_else(|| data_err("rating entry without rating"))?,
-                        confidence: e.confidence,
+                        rating,
+                        confidence,
                         resolution: e.resolution,
                     })
                 })

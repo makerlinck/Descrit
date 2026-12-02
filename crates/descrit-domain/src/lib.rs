@@ -1,5 +1,6 @@
 //! Descrit 领域层：实体、值对象与不变量。不做 IO，不用 async。
 
+mod acquire;
 mod annotate;
 mod asset;
 mod baseline;
@@ -10,15 +11,22 @@ mod download;
 mod entity;
 mod equivalence;
 mod export;
+mod gate;
 mod id;
 mod issue;
 mod job;
+mod localizable;
+mod nl_links;
+pub mod prompt;
 mod proposal;
+mod region;
+mod remote;
 mod review_batch;
 mod term;
 mod time;
 mod vocabulary;
 
+pub use acquire::*;
 pub use annotate::*;
 pub use asset::*;
 pub use baseline::*;
@@ -28,10 +36,15 @@ pub use download::*;
 pub use entity::*;
 pub use equivalence::*;
 pub use export::*;
+pub use gate::*;
 pub use id::*;
 pub use issue::*;
 pub use job::*;
+pub use localizable::*;
+pub use nl_links::*;
 pub use proposal::*;
+pub use region::*;
+pub use remote::*;
 pub use review_batch::*;
 pub use term::*;
 pub use time::*;

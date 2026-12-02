@@ -16,6 +16,7 @@ fn tags(names: &[&str]) -> BaselineContent {
     BaselineContent {
         tags: names.iter().map(|s| s.to_string()).collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: None,
         items: vec![],
     }
@@ -356,6 +357,7 @@ fn normalization_conflicts_and_unknown_terms() {
         id: "it_1".into(),
         label: ItemLabel::Object,
         text: "x".into(),
+        content: None,
         bbox: [-5.0, -2.0, 5.0, 2.004],
         terms: vec!["longhair".into()],
     }];
@@ -394,6 +396,7 @@ fn normalization_conflicts_and_unknown_terms() {
         id: "it_1".into(),
         label: ItemLabel::Object,
         text: String::new(),
+        content: None,
         bbox: [0.0, 0.0, 11.0, 1.0],
         terms: vec![],
     }];
@@ -482,7 +485,7 @@ fn review_accepts_and_rejects_entries() {
         "基准中已有的 1girl 不提"
     );
     assert_eq!(tag_p.status, ProposalStatus::Pending);
-    assert_eq!(rating_p.entries[0].rating, Some(Rating::General));
+    assert_eq!(rating_p.entries[0].rating(), Some(Rating::General));
     assert_eq!(baseline(&h, &a).0.revision, 1, "verified 不被自动填充");
 
     let reject = |p: &descrit_domain::Proposal, keys: &[&str]| ProposalRejection {

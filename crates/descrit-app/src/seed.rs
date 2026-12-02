@@ -211,6 +211,7 @@ impl App {
                 id: format!("it_{k}"),
                 label: ItemLabel::Object,
                 text: "a synthetic region".into(),
+                content: None,
                 bbox: [-hh / 2.0, -hw / 2.0, hh / 3.0, hw / 3.0],
                 terms: tags.iter().take(2).cloned().collect(),
             })
@@ -220,6 +221,7 @@ impl App {
             nl: (r >> 28)
                 .is_multiple_of(2)
                 .then(|| "A synthetic description of the image.".to_string()),
+            nl_links: Vec::new(),
             rating: Some(Rating::ALL[((r >> 30) % 4) as usize]),
             items,
         };
@@ -259,7 +261,10 @@ impl App {
                         0.5 + k as f64 / 10.0,
                     )
                 })
-                .filter(|e| !prepared.content.tags.contains(e.tag.as_ref().expect("tag")))
+                .filter(|e| {
+                    let tag = e.tag().expect("tag");
+                    !prepared.content.tags.iter().any(|t| t == tag)
+                })
                 .collect();
             if !entries.is_empty() {
                 tx.insert_proposal(&Proposal {

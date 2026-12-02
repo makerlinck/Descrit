@@ -859,6 +859,7 @@ mod tests {
             content: BaselineContent {
                 tags: names.iter().map(|s| s.to_string()).collect(),
                 nl: Some("x".into()),
+                nl_links: Vec::new(),
                 rating: Some(Rating::General),
                 items: vec![],
             },

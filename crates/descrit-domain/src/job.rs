@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnnotateRun, AssetId, BatchId, CollectionId, DomainError, EquivalenceGroupId, ExportId, JobId,
-    OutputStatus, RunId, TermId, Timestamp, UploadSessionId,
+    AnnotateRun, AssetId, BatchId, CollectionId, DescriptionRunSpec, DomainError,
+    EquivalenceGroupId, ExportId, JobId, OutputStatus, RegionRunSpec, RunId, TermId, Timestamp,
+    UploadSessionId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -58,9 +59,10 @@ impl JobKind {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// 被取消后可以重试：继续处理剩余的项（契约 `Job.retryable`：compile 与 export）。
+    /// 被取消后可以重试：继续处理剩余的项（契约 `Job.retryable`：compile、export 与 annotate；
+    /// 远程标注要花钱，重新选择资源再跑会重复已完成的部分）。
     pub fn resumable_after_cancel(self) -> bool {
-        matches!(self, Self::Compile | Self::Export)
+        matches!(self, Self::Compile | Self::Export | Self::Annotate)
     }
 
     /// 能否取消（契约 `cancelJob`）：批次的升级与撤销任务执行批次已经做出的决定，不能取消。
@@ -196,6 +198,14 @@ pub enum ErrorCode {
     NetworkError,
     /// 自动获取：所有来源都失败，且至少一个来源下载到的内容与内置的哈希不符
     ChecksumMismatch,
+    /// LLM 提供方不存在、凭据缺失，或连不上、超时、5xx、鉴权失败
+    LlmUnavailable,
+    /// 区域提供方不存在、凭据缺失、`/info` 失败，或连不上、超时、5xx、鉴权失败
+    RegionUnavailable,
+    /// 远程提供方的输出无法解析或不合格（LLM 已追问修复一次）
+    ProviderOutputInvalid,
+    /// 模型拒绝回答，或远程提供方以其它 4xx 拒绝请求
+    ProviderRefused,
     Internal,
 }
 
@@ -226,6 +236,10 @@ impl ErrorCode {
             Self::ModelUnavailable => "model_unavailable",
             Self::NetworkError => "network_error",
             Self::ChecksumMismatch => "checksum_mismatch",
+            Self::LlmUnavailable => "llm_unavailable",
+            Self::RegionUnavailable => "region_unavailable",
+            Self::ProviderOutputInvalid => "provider_output_invalid",
+            Self::ProviderRefused => "provider_refused",
             Self::Internal => "internal",
         }
     }
@@ -234,7 +248,7 @@ impl ErrorCode {
 /// 某类任务中不可重试的失败项错误码（契约 `Job.retryable`）：
 /// - 只取决于内容的失败（重试结果不会改变）；
 /// - 标注任务中资源已不存在或已移入回收站（not_found）；
-/// - 标注任务中写入基准时内容校验失败（invalid_request）；
+/// - 标注任务中写入基准时内容校验失败（invalid_request）、模型拒绝回答或远程提供方以 4xx 拒绝（provider_refused）；
 /// - 统一任务中现有内容按当前规则不再合法（invalid_request）。
 pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
     match kind {
@@ -243,6 +257,7 @@ pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
             ErrorCode::MediaTooLarge,
             ErrorCode::NotFound,
             ErrorCode::InvalidRequest,
+            ErrorCode::ProviderRefused,
         ],
         JobKind::TermUnify => &[
             ErrorCode::UnsupportedMedia,
@@ -320,7 +335,12 @@ pub enum JobParams {
     TrashPurge,
     /// 对资源运行标注提供方；任务项在提交时生成（每个资源一项）
     Annotate {
+        /// WD14 的运行
         runs: Vec<AnnotateRun>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<RegionRunSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<DescriptionRunSpec>,
     },
     /// 批次通过后的升级；任务项（每个未抽中的成员一项）在开始时生成
     ReviewPromote {

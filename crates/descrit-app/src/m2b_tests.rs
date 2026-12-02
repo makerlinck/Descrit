@@ -585,6 +585,7 @@ fn tags(names: &[&str]) -> descrit_domain::BaselineContent {
     descrit_domain::BaselineContent {
         tags: names.iter().map(|s| s.to_string()).collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: None,
         items: vec![],
     }
@@ -874,7 +875,7 @@ fn provider_output_resolves_names_and_creates_only_auto_filled_terms() {
         .values()
         .find(|p| p.asset_id == c && p.status == descrit_domain::ProposalStatus::Pending)
         .unwrap();
-    let entry_tags: Vec<&str> = p.entries.iter().filter_map(|e| e.tag.as_deref()).collect();
+    let entry_tags: Vec<&str> = p.entries.iter().filter_map(|e| e.tag()).collect();
     assert!(entry_tags.contains(&"bob") && entry_tags.contains(&"girl_one"));
 
     // 重新扫描、标签表更新后资源库词条数不变

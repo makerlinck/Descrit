@@ -61,7 +61,7 @@ async fn commit(s: &TestServer, asset: &str, tags: &[&str]) {
             "/api/assets/{asset_id}/baseline",
             &path,
             json!({"action": "verify", "expected_revision": b["revision"],
-                   "content": {"tags": tags, "nl": null, "rating": null, "items": []}}),
+                   "content": {"tags": tags, "nl": null, "nl_links": [], "rating": null, "items": []}}),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{r}");

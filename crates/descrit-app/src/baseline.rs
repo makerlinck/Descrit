@@ -525,9 +525,9 @@ impl App {
             for (e, was) in p.entries.iter().zip(&old.entries) {
                 if e.resolution == EntryResolution::Accepted
                     && was.is_open()
-                    && let Some(tag) = &e.tag
+                    && let Some(tag) = e.tag()
                 {
-                    preferred.entry(tag.clone()).or_insert(vocabulary);
+                    preferred.entry(tag.to_string()).or_insert(vocabulary);
                 }
             }
         }
@@ -632,7 +632,7 @@ mod tests {
         });
         assert_eq!(
             body,
-            r#"{"bbox_coord_space":"abs_centralized","bbox_format":"yxyx","items":[],"nl":null,"rating":null,"reference_size":{"height":3,"width":4},"schema":"descrit.baseline.v1","tags":[]}"#
+            r#"{"bbox_coord_space":"abs_centralized","bbox_format":"yxyx","items":[],"nl":null,"nl_links":[],"rating":null,"reference_size":{"height":3,"width":4},"schema":"descrit.baseline.v1","tags":[]}"#
         );
         assert_eq!(sha256_hex(b"abc").len(), 64);
     }

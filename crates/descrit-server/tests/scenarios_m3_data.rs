@@ -882,7 +882,7 @@ async fn funnel_matches_asset_filters_and_compilation() {
     let mut server = TestServer::start().await;
     let s = &server;
     let ids = import(s, "f", 7, 31).await;
-    let content = |tags: &[&str], rating: Option<&str>, nl: Option<&str>| json!({"tags": tags, "nl": nl, "rating": rating, "items": []});
+    let content = |tags: &[&str], rating: Option<&str>, nl: Option<&str>| json!({"tags": tags, "nl": nl, "nl_links": [], "rating": rating, "items": []});
     commit_content(
         s,
         &ids[0],

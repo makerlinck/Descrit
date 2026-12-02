@@ -44,7 +44,7 @@ async fn seed(s: &TestServer, n: u8) -> Vec<String> {
 }
 
 fn content(tags: &[&str]) -> Value {
-    json!({"tags": tags, "nl": null, "rating": null, "items": []})
+    json!({"tags": tags, "nl": null, "nl_links": [], "rating": null, "items": []})
 }
 
 async fn commit(s: &TestServer, asset: &str, body: Value) -> (StatusCode, Value) {
@@ -269,7 +269,7 @@ async fn baselines_revisions_and_nl() {
 
     let mut c = content(&["1girl", "long_hair"]);
     c["nl"] = json!("A girl with long hair stands in the rain on a city street.");
-    c["items"] = json!([{"id": "it_1", "label": "object", "text": "girl", "bbox": [-10, -10, 10, 10], "terms": ["1girl"]}]);
+    c["items"] = json!([{"id": "it_1", "label": "object", "text": "girl", "content": null, "bbox": [-10, -10, 10, 10], "terms": ["1girl"]}]);
     let (st, r) = commit(
         s,
         a,
@@ -293,8 +293,7 @@ async fn baselines_revisions_and_nl() {
     assert_eq!(e["error"]["details"]["current_revision"], 1);
     // 400：校验（details.path）
     let mut bad = content(&["1girl"]);
-    bad["items"] =
-        json!([{"id": "it_1", "label": "border", "text": "", "bbox": [-1, -1, 1, 1], "terms": []}]);
+    bad["items"] = json!([{"id": "it_1", "label": "border", "text": "", "content": null, "bbox": [-1, -1, 1, 1], "terms": []}]);
     let (st, e) = commit(
         s,
         a,
@@ -305,7 +304,7 @@ async fn baselines_revisions_and_nl() {
     assert_eq!(e["error"]["details"]["path"], "content.items[0].bbox");
     for bad in [
         json!({"action": "verify", "expected_revision": 1}),
-        json!({"action": "verify", "expected_revision": 1, "content": {"tags": ["a,b"], "nl": null, "rating": null, "items": []}}),
+        json!({"action": "verify", "expected_revision": 1, "content": {"tags": ["a,b"], "nl": null, "nl_links": [], "rating": null, "items": []}}),
         json!({"action": "verify", "expected_revision": 1, "content": {"tags": [], "items": []}}),
         json!({"action": "nope", "expected_revision": 1}),
         json!({"action": "revert", "expected_revision": 1, "to_revision": 1}),
@@ -323,7 +322,7 @@ async fn baselines_revisions_and_nl() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     // 空操作
-    let (_, r) = commit(s, a, json!({"action": "verify", "expected_revision": 1, "content": {"tags": ["1girl", " long_hair "], "nl": r["baseline"]["content"]["nl"], "rating": null, "items": r["baseline"]["content"]["items"]}})).await;
+    let (_, r) = commit(s, a, json!({"action": "verify", "expected_revision": 1, "content": {"tags": ["1girl", " long_hair "], "nl": r["baseline"]["content"]["nl"], "nl_links": [], "rating": null, "items": r["baseline"]["content"]["items"]}})).await;
     assert_eq!(
         (r["changed"].as_bool(), r["baseline"]["revision"].as_u64()),
         (Some(false), Some(1))

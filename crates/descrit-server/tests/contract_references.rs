@@ -108,7 +108,7 @@ async fn verify(s: &TestServer, asset: &str, rev: u64, tags: &[&str]) -> Value {
             "/api/assets/{asset_id}/baseline",
             &format!("/api/assets/{asset}/baseline"),
             json!({"action": "verify", "expected_revision": rev,
-                   "content": {"tags": tags, "nl": null, "rating": null, "items": []}}),
+                   "content": {"tags": tags, "nl": null, "nl_links": [], "rating": null, "items": []}}),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{r}");

@@ -187,7 +187,7 @@ async fn commit(s: &TestServer, asset: &str, action: &str, tags: &[&str], rating
             "/api/assets/{asset_id}/baseline",
             &format!("/api/assets/{asset}/baseline"),
             json!({"action": action, "expected_revision": b["revision"],
-                   "content": {"tags": tags, "nl": null, "rating": rating, "items": []}}),
+                   "content": {"tags": tags, "nl": null, "nl_links": [], "rating": rating, "items": []}}),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{r}");

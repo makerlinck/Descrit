@@ -4,7 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AssetId, BaselineContent, DomainError, ProposalId, Rating, Timestamp};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    AssetId, BaselineContent, BaselineItem, DomainError, NlLink, ProposalId, Rating,
+    RegionQueryKind, Timestamp,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,18 +88,45 @@ pub enum EntryOp {
     Set,
 }
 
-/// 提议的一个条目（`entries_json` 中的形状：契约 `TagProposalEntry` / `RatingProposalEntry` 去掉 category）。
+/// 条目的内容，按提议的类型（`entries_json` 中以 `type` 区分）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EntryValue {
+    /// tags 的 add / remove：WD14 带置信度；LLM 的分歧（remove）没有置信度，带理由
+    Tag {
+        tag: String,
+        confidence: Option<f64>,
+        reason: Option<String>,
+    },
+    /// rating 的 set
+    Rating { rating: Rating, confidence: f64 },
+    /// nl 的 set：英文 NL 与它的片段链接（区间相对于这段 NL）
+    Nl { nl: String, nl_links: Vec<NlLink> },
+    /// items 的 add：完整的区域条目，以及产生它的查询与分数
+    Item {
+        item: BaselineItem,
+        query: ItemQuery,
+        score: Option<f64>,
+    },
+}
+
+/// 产生区域条目的查询（契约 `ItemProposalEntry.query`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemQuery {
+    pub kind: RegionQueryKind,
+    pub text: String,
+}
+
+/// 提议的一个条目（`entries_json` 中的一项）。`key` 在提议内唯一：`add:<tag>`、`remove:<tag>`、`set`
+/// （rating）、`set:<NL 的 SHA-256 前 16 位十六进制>`（nl）、`add:<item_id>`（items）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalEntry {
     pub key: String,
     pub op: EntryOp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rating: Option<Rating>,
-    pub confidence: f64,
     pub resolution: EntryResolution,
+    pub value: EntryValue,
 }
 
 /// 置信度保留 4 位小数存储。
@@ -102,56 +134,129 @@ pub fn round_confidence(v: f64) -> f64 {
     ((v * 10_000.0).round() / 10_000.0).clamp(0.0, 1.0)
 }
 
+/// 分歧理由的最大字符数（契约 `TagProposalEntry.reason`）。
+pub const MAX_REASON_CHARS: usize = 300;
+
+/// nl 条目的 key：`set:` 加 nl 的 SHA-256 前 16 位十六进制。
+pub fn nl_entry_key(nl: &str) -> String {
+    let digest = Sha256::digest(nl.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("set:{hex}")
+}
+
 impl ProposalEntry {
+    fn open(key: String, op: EntryOp, value: EntryValue) -> Self {
+        Self {
+            key,
+            op,
+            resolution: EntryResolution::Open,
+            value,
+        }
+    }
+
+    /// tags 的 add（带置信度）。
     pub fn add(tag: &str, confidence: f64) -> Self {
-        Self {
-            key: format!("add:{tag}"),
-            op: EntryOp::Add,
-            tag: Some(tag.to_string()),
-            rating: None,
-            confidence: round_confidence(confidence),
-            resolution: EntryResolution::Open,
-        }
+        Self::open(
+            format!("add:{tag}"),
+            EntryOp::Add,
+            EntryValue::Tag {
+                tag: tag.to_string(),
+                confidence: Some(round_confidence(confidence)),
+                reason: None,
+            },
+        )
     }
 
-    pub fn remove(tag: &str, confidence: f64) -> Self {
-        Self {
-            key: format!("remove:{tag}"),
-            op: EntryOp::Remove,
-            tag: Some(tag.to_string()),
-            rating: None,
-            confidence: round_confidence(confidence),
-            resolution: EntryResolution::Open,
-        }
+    /// tags 的 remove。LLM 的分歧没有置信度（None），理由截断到 300 个字符。
+    pub fn remove(tag: &str, confidence: Option<f64>, reason: Option<&str>) -> Self {
+        Self::open(
+            format!("remove:{tag}"),
+            EntryOp::Remove,
+            EntryValue::Tag {
+                tag: tag.to_string(),
+                confidence: confidence.map(round_confidence),
+                reason: reason.map(|r| r.chars().take(MAX_REASON_CHARS).collect()),
+            },
+        )
     }
 
+    /// rating 的 set。
     pub fn set(rating: Rating, confidence: f64) -> Self {
-        Self {
-            key: "set".into(),
-            op: EntryOp::Set,
-            tag: None,
-            rating: Some(rating),
-            confidence: round_confidence(confidence),
-            resolution: EntryResolution::Open,
-        }
+        Self::open(
+            "set".into(),
+            EntryOp::Set,
+            EntryValue::Rating {
+                rating,
+                confidence: round_confidence(confidence),
+            },
+        )
+    }
+
+    /// nl 的 set（key 为内容哈希）。
+    pub fn nl(nl: &str, nl_links: Vec<NlLink>) -> Self {
+        Self::open(
+            nl_entry_key(nl),
+            EntryOp::Set,
+            EntryValue::Nl {
+                nl: nl.to_string(),
+                nl_links,
+            },
+        )
+    }
+
+    /// items 的 add（key 为 `add:<item_id>`）。
+    pub fn item(item: BaselineItem, query: ItemQuery, score: Option<f64>) -> Self {
+        Self::open(
+            format!("add:{}", item.id),
+            EntryOp::Add,
+            EntryValue::Item {
+                item,
+                query,
+                score: score.map(round_confidence),
+            },
+        )
     }
 
     pub fn is_open(&self) -> bool {
         self.resolution == EntryResolution::Open
     }
 
-    /// 「满足」：add 的 tag 在基准 tags 中；remove 的 tag 不在；set 的值等于基准 rating。
+    /// tags 条目的词条名。
+    pub fn tag(&self) -> Option<&str> {
+        match &self.value {
+            EntryValue::Tag { tag, .. } => Some(tag),
+            _ => None,
+        }
+    }
+
+    /// tags 与 rating 条目的置信度。
+    pub fn confidence(&self) -> Option<f64> {
+        match &self.value {
+            EntryValue::Tag { confidence, .. } => *confidence,
+            EntryValue::Rating { confidence, .. } => Some(*confidence),
+            _ => None,
+        }
+    }
+
+    pub fn rating(&self) -> Option<Rating> {
+        match &self.value {
+            EntryValue::Rating { rating, .. } => Some(*rating),
+            _ => None,
+        }
+    }
+
+    /// 「满足」：tags 的 add 的 tag 在基准 tags 中、remove 的不在；rating 的 set 等于基准 rating；nl 的 set
+    /// 等于基准 nl；items 的 add 的条目 id 在基准 items 中（接受后调整过 bbox 或文字也算）。
     pub fn satisfied_by(&self, content: &BaselineContent) -> bool {
-        match self.op {
-            EntryOp::Add => self
-                .tag
-                .as_ref()
-                .is_some_and(|t| content.tags.iter().any(|x| x == t)),
-            EntryOp::Remove => self
-                .tag
-                .as_ref()
-                .is_some_and(|t| !content.tags.iter().any(|x| x == t)),
-            EntryOp::Set => self.rating.is_some() && content.rating == self.rating,
+        match (&self.value, self.op) {
+            (EntryValue::Tag { tag, .. }, EntryOp::Add) => content.tags.iter().any(|x| x == tag),
+            (EntryValue::Tag { tag, .. }, EntryOp::Remove) => {
+                !content.tags.iter().any(|x| x == tag)
+            }
+            (EntryValue::Rating { rating, .. }, _) => content.rating == Some(*rating),
+            (EntryValue::Nl { nl, .. }, _) => content.nl.as_deref() == Some(nl.as_str()),
+            (EntryValue::Item { item, .. }, _) => content.items.iter().any(|i| i.id == item.id),
+            (EntryValue::Tag { .. }, EntryOp::Set) => false,
         }
     }
 }
@@ -347,6 +452,29 @@ impl Proposal {
         Ok(changed)
     }
 
+    /// 显式接受条目（人工提交的 `accept`）：不存在的 key 为错误（`path` 指向它）；已不是 open 的条目忽略。
+    /// 返回是否有条目状态变化。
+    pub fn accept(&mut self, keys: &[String], path: &str) -> Result<bool, DomainError> {
+        if let Some((i, k)) = keys
+            .iter()
+            .enumerate()
+            .find(|(_, k)| !self.entries.iter().any(|e| &e.key == *k))
+        {
+            return Err(DomainError::InvalidAt {
+                path: format!("{path}[{i}]"),
+                message: format!("proposal {} has no entry {k}", self.id),
+            });
+        }
+        let mut changed = false;
+        for e in &mut self.entries {
+            if keys.contains(&e.key) && e.is_open() {
+                e.resolution = EntryResolution::Accepted;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     /// 人工保存时：被新内容满足的 open 条目记为 accepted。返回是否有条目被接受。
     pub fn accept_satisfied(&mut self, content: &BaselineContent) -> bool {
         let mut accepted = false;
@@ -399,7 +527,7 @@ mod tests {
         );
         let keys: Vec<&str> = e.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, vec!["add:blush", "add:smile", "add:solo"]);
-        assert_eq!(e[2].confidence, 0.85);
+        assert_eq!(e[2].confidence(), Some(0.85));
         assert!(e.iter().all(|e| e.op == EntryOp::Add && e.is_open()));
     }
 
@@ -412,24 +540,49 @@ mod tests {
             explicit: 0.05,
         };
         let e = rating_entry(Some(Rating::General), &scores).unwrap();
-        assert_eq!((e.key.as_str(), e.rating), ("set", Some(Rating::Sensitive)));
+        assert_eq!(
+            (e.key.as_str(), e.rating()),
+            ("set", Some(Rating::Sensitive))
+        );
         assert!(rating_entry(Some(Rating::Sensitive), &scores).is_none());
         assert!(rating_entry(None, &scores).is_some());
     }
 
     #[test]
     fn satisfaction_and_status() {
+        let item = |id: &str| BaselineItem {
+            id: id.into(),
+            label: crate::ItemLabel::Object,
+            text: "x".into(),
+            content: None,
+            bbox: [-1.0, -1.0, 1.0, 1.0],
+            terms: vec![],
+        };
         let content = BaselineContent {
             tags: s(&["a"]),
-            nl: None,
+            nl: Some("A cat.".into()),
+            nl_links: vec![],
             rating: Some(Rating::General),
-            items: vec![],
+            items: vec![item("it_1")],
         };
         assert!(ProposalEntry::add("a", 0.5).satisfied_by(&content));
         assert!(!ProposalEntry::add("b", 0.5).satisfied_by(&content));
-        assert!(ProposalEntry::remove("b", 0.5).satisfied_by(&content));
-        assert!(!ProposalEntry::remove("a", 0.5).satisfied_by(&content));
+        assert!(ProposalEntry::remove("b", None, Some("no b")).satisfied_by(&content));
+        assert!(!ProposalEntry::remove("a", Some(0.5), None).satisfied_by(&content));
         assert!(ProposalEntry::set(Rating::General, 0.5).satisfied_by(&content));
+        assert!(ProposalEntry::nl("A cat.", vec![]).satisfied_by(&content));
+        assert!(!ProposalEntry::nl("A dog.", vec![]).satisfied_by(&content));
+        let query = ItemQuery {
+            kind: RegionQueryKind::Custom,
+            text: "cat".into(),
+        };
+        let mut moved = item("it_1");
+        moved.bbox = [-5.0, -5.0, 5.0, 5.0];
+        assert!(
+            ProposalEntry::item(moved, query.clone(), None).satisfied_by(&content),
+            "按 id 判断：调整过 bbox 也算满足"
+        );
+        assert!(!ProposalEntry::item(item("it_2"), query, Some(0.3)).satisfied_by(&content));
 
         let mut p = proposal(vec![
             ProposalEntry::add("a", 0.9),
@@ -501,12 +654,59 @@ mod tests {
         let v = serde_json::to_value(ProposalEntry::add("x", 0.123_456)).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"key":"add:x","op":"add","tag":"x","confidence":0.1235,"resolution":"open"})
+            serde_json::json!({"key":"add:x","op":"add","resolution":"open",
+                "value":{"type":"tag","tag":"x","confidence":0.1235,"reason":null}})
         );
         let v = serde_json::to_value(ProposalEntry::set(Rating::Explicit, 0.5)).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"key":"set","op":"set","rating":"explicit","confidence":0.5,"resolution":"open"})
+            serde_json::json!({"key":"set","op":"set","resolution":"open",
+                "value":{"type":"rating","rating":"explicit","confidence":0.5}})
         );
+        let long = "r".repeat(400);
+        let e = ProposalEntry::remove("x", None, Some(&long));
+        match &e.value {
+            EntryValue::Tag { reason, .. } => {
+                assert_eq!(reason.as_ref().unwrap().chars().count(), MAX_REASON_CHARS)
+            }
+            other => panic!("{other:?}"),
+        }
+        // 往返
+        for e in [
+            ProposalEntry::add("x", 0.5),
+            e,
+            ProposalEntry::nl("A cat.", vec![]),
+        ] {
+            let back: ProposalEntry =
+                serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+            assert_eq!(back, e);
+        }
+        // nl 的 key：sha256("A cat.") 的前 16 位十六进制
+        assert_eq!(
+            nl_entry_key("A cat."),
+            format!("set:{}", &sha256_hex("A cat.")[..16])
+        );
+    }
+
+    fn sha256_hex(s: &str) -> String {
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn explicit_accept() {
+        let mut p = proposal(vec![ProposalEntry::nl("A cat.", vec![])]);
+        p.kind = ProposalKind::Nl;
+        let key = p.entries[0].key.clone();
+        assert!(matches!(
+            p.accept(&s(&["set:0000000000000000"]), "accept[0].keys"),
+            Err(DomainError::InvalidAt { path, .. }) if path == "accept[0].keys[0]"
+        ));
+        assert!(p.accept(std::slice::from_ref(&key), "k").unwrap());
+        assert!(!p.accept(&[key], "k").unwrap(), "已不是 open 的条目忽略");
+        p.settle(Timestamp::from_unix_millis(1));
+        assert_eq!(p.status, ProposalStatus::Accepted);
     }
 }

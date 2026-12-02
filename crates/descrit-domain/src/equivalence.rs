@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::{BaselineContent, BaselineItem, DomainError, EntityId, TermId, VocabularyId};
+use crate::{BaselineContent, BaselineItem, DomainError, EntityId, NlLink, TermId, VocabularyId};
 
 /// 合并约束要用到的成员事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,9 +256,9 @@ fn unify_names(names: &[String], others: &HashSet<&str>, representative: &str) -
     out
 }
 
-/// 「统一资源库中的词条记录」对一个基准内容的改写：tags 与各条目的 terms 中
-/// `others` 的名称换成 `representative`，换完后已存在的保留靠前的位置（之后的去掉）；NL、rating 与条目的其它
-/// 字段不变。内容中没有 `others` 时返回 None（不需要改写）。
+/// 「统一资源库中的词条记录」对一个基准内容的改写：tags、各条目的 terms 与 NL 片段链接的 terms 中
+/// `others` 的名称换成 `representative`，换完后已存在的保留靠前的位置（之后的去掉）；NL、链接的区间、rating 与
+/// 条目的其它字段不变。内容中没有 `others` 时返回 None（不需要改写）。
 pub fn unify_content(
     content: &BaselineContent,
     others: &[&str],
@@ -270,12 +270,23 @@ pub fn unify_content(
         .filter(|o| *o != representative)
         .collect();
     let hit = |names: &[String]| names.iter().any(|n| others.contains(n.as_str()));
-    if !hit(&content.tags) && !content.items.iter().any(|i| hit(&i.terms)) {
+    if !hit(&content.tags)
+        && !content.items.iter().any(|i| hit(&i.terms))
+        && !content.nl_links.iter().any(|l| hit(&l.terms))
+    {
         return None;
     }
     Some(BaselineContent {
         tags: unify_names(&content.tags, &others, representative),
         nl: content.nl.clone(),
+        nl_links: content
+            .nl_links
+            .iter()
+            .map(|l| NlLink {
+                terms: unify_names(&l.terms, &others, representative),
+                ..l.clone()
+            })
+            .collect(),
         rating: content.rating,
         items: content
             .items
@@ -648,12 +659,14 @@ mod tests {
             id: id.into(),
             label: ItemLabel::Object,
             text: format!("text {id}"),
+            content: None,
             bbox: [-1.0, -1.0, 1.0, 1.0],
             terms: terms.iter().map(|t| t.to_string()).collect(),
         };
         let content = |tags: &[&str], items: Vec<BaselineItem>| BaselineContent {
             tags: tags.iter().map(|t| t.to_string()).collect(),
             nl: Some("nl".into()),
+            nl_links: Vec::new(),
             rating: Some(Rating::General),
             items,
         };
@@ -717,6 +730,21 @@ mod tests {
         assert_eq!(
             unify_content(&content(&["a", "x"], vec![]), &["a"], "a"),
             None
+        );
+        // NL 片段链接中的名称一并改写，区间不变
+        let link = |span: [u32; 2], terms: &[&str]| NlLink {
+            span,
+            terms: terms.iter().map(|t| t.to_string()).collect(),
+            item: None,
+            origin: crate::LinkOrigin::Model,
+        };
+        let mut with_links = content(&["a", "b", "x"], vec![]);
+        with_links.nl_links = vec![link([0, 2], &["b", "a"]), link([0, 1], &["x"])];
+        let out = unify_content(&with_links, &others, "a").unwrap();
+        assert_eq!(out.tags, ["a", "x"]);
+        assert_eq!(
+            out.nl_links,
+            vec![link([0, 2], &["a"]), link([0, 1], &["x"])]
         );
     }
 }

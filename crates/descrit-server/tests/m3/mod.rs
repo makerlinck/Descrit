@@ -113,7 +113,7 @@ pub async fn commit(
         s,
         asset,
         action,
-        json!({"tags": tags, "nl": null, "rating": rating, "items": []}),
+        json!({"tags": tags, "nl": null, "nl_links": [], "rating": rating, "items": []}),
     )
     .await;
 }

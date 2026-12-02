@@ -41,7 +41,7 @@ async fn commit(s: &TestServer, asset: &str, body: Value) -> Value {
 }
 
 fn content(tags: &[&str], rating: Option<&str>) -> Value {
-    json!({"tags": tags, "nl": null, "rating": rating, "items": []})
+    json!({"tags": tags, "nl": null, "nl_links": [], "rating": rating, "items": []})
 }
 
 async fn ids_for(s: &TestServer, filter: Value) -> BTreeSet<String> {
@@ -698,7 +698,7 @@ async fn many_tags_and_invalid_content_on_sqlite() {
                 })
                 .unwrap();
             let mut doc: Value = serde_json::from_str(&body).unwrap();
-            doc["items"] = json!([{"id": "it_1", "label": "object", "text": "x",
+            doc["items"] = json!([{"id": "it_1", "label": "object", "text": "x", "content": null,
                                    "bbox": [-1000.0, -1000.0, 1000.0, 1000.0], "terms": []}]);
             db.execute(
                 "UPDATE blobs SET body = ?2 WHERE hash = ?1",

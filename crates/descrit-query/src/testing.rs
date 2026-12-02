@@ -1390,6 +1390,7 @@ fn filters_match_brute_force_with_equivalence_and_implication() {
                 content: BaselineContent {
                     tags: ordered.iter().map(|i| names[*i].clone()).collect(),
                     nl: None,
+                    nl_links: Vec::new(),
                     rating: row.rating,
                     items: vec![],
                 },

@@ -893,7 +893,7 @@ async fn commit_and_read_latency() {
         .collect();
     let (hw, hh) = (w as f64 / 2.0, h as f64 / 2.0);
     let items: Vec<Value> = (0..10)
-        .map(|i| json!({"id": format!("it_{i}"), "label": "object", "text": "a region", "bbox": [-hh / 2.0, -hw / 2.0, hh / 2.0, hw / 2.0], "terms": [&tags[i + 1], &tags[i + 2]]}))
+        .map(|i| json!({"id": format!("it_{i}"), "label": "object", "text": "a region", "content": null, "bbox": [-hh / 2.0, -hw / 2.0, hh / 2.0, hw / 2.0], "terms": [&tags[i + 1], &tags[i + 2]]}))
         .collect();
     let nl = "A detailed description of the image. ".repeat(14);
     assert!(nl.len() >= 500);
@@ -905,7 +905,7 @@ async fn commit_and_read_latency() {
         let body = json!({
             "action": "verify",
             "expected_revision": revision,
-            "content": {"tags": if flip { &tags[..100] } else { &tags[1..101] }, "nl": nl, "rating": "general", "items": items},
+            "content": {"tags": if flip { &tags[..100] } else { &tags[1..101] }, "nl": nl, "nl_links": [], "rating": "general", "items": items},
             "reject": [{"proposal_id": proposal["proposal_id"], "keys": &keys}],
         });
         let res = s.client.post(&commit_url).bearer_auth(TOKEN).json(&body).send().await.unwrap();

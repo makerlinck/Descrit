@@ -115,7 +115,7 @@ async fn edit(s: &TestServer, asset: &str, action: &str, extra: &str) -> Value {
 }
 
 fn empty_content() -> Value {
-    json!({"tags": [], "nl": null, "rating": null, "items": []})
+    json!({"tags": [], "nl": null, "nl_links": [], "rating": null, "items": []})
 }
 
 async fn create(s: &TestServer, ids: &[String], rate: f64, threshold: f64, seed: &str) -> Value {

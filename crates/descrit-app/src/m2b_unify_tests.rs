@@ -27,6 +27,7 @@ fn tags(names: &[&str]) -> BaselineContent {
     BaselineContent {
         tags: names.iter().map(|s| s.to_string()).collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: None,
         items: vec![],
     }
@@ -38,6 +39,7 @@ fn item(id: &str, terms: &[&str]) -> BaselineItem {
         id: id.into(),
         label: ItemLabel::Object,
         text: "region".into(),
+        content: None,
         bbox: [-4.0, -2.0, 4.0, 2.0],
         terms: terms.iter().map(|s| s.to_string()).collect(),
     }

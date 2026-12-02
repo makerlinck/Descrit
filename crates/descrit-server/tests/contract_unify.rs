@@ -126,7 +126,7 @@ async fn commit(s: &TestServer, asset: &str, mut body: Value) -> Value {
 }
 
 fn content(tags: &[&str], items: Value) -> Value {
-    json!({"tags": tags, "nl": null, "rating": null, "items": items})
+    json!({"tags": tags, "nl": null, "nl_links": [], "rating": null, "items": items})
 }
 
 async fn confirm(s: &TestServer, asset: &str) -> Value {
@@ -505,8 +505,8 @@ async fn unify_rewrites_baselines_on_sqlite() {
     let more = import(s, "more", 3, 50).await;
     let (p, v, t) = (&more[0], &more[1], &more[2]);
     let items = json!([
-        {"id": "it_1", "label": "object", "text": "r", "bbox": [-4, -4, 4, 4], "terms": ["x", "lh"]},
-        {"id": "it_2", "label": "object", "text": "r", "bbox": [-3, -3, 3, 3], "terms": ["hair_long"]}
+        {"id": "it_1", "label": "object", "text": "r", "content": null, "bbox": [-4, -4, 4, 4], "terms": ["x", "lh"]},
+        {"id": "it_2", "label": "object", "text": "r", "content": null, "bbox": [-3, -3, 3, 3], "terms": ["hair_long"]}
     ]);
     let rep = create_term(s, "hair_long").await;
     commit(

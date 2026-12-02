@@ -342,7 +342,7 @@ impl App {
         }
         if !job.planned {
             drop(tx);
-            if let JobParams::Annotate { runs } = &job.params {
+            if let JobParams::Annotate { runs, .. } = &job.params {
                 return self.plan_annotate(&job, runs);
             }
             return self.plan_job(job);
@@ -397,7 +397,7 @@ impl App {
                 }))
             }
             JobParams::TrashPurge => self.purge_item(id, &item),
-            JobParams::Annotate { runs } => self.annotate_item(&job, runs, &item),
+            JobParams::Annotate { runs, .. } => self.annotate_item(&job, runs, &item),
             JobParams::ReviewPromote { batch_id } | JobParams::ReviewRevoke { batch_id } => {
                 self.review_job_step(id, *batch_id)
             }

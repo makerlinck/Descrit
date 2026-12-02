@@ -40,6 +40,7 @@ fn seed_verified(h: &Harness, n: usize, tags: &[&str]) -> Vec<AssetId> {
         BaselineContent {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             nl: None,
+            nl_links: Vec::new(),
             rating: None,
             items: vec![],
         },

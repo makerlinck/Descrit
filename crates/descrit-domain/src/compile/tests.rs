@@ -89,6 +89,7 @@ fn content(tags: &[&str]) -> BaselineContent {
     BaselineContent {
         tags: tags.iter().map(|s| s.to_string()).collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: Some(Rating::General),
         items: Vec::new(),
     }
@@ -719,6 +720,7 @@ fn admission_table() {
     let full = BaselineContent {
         tags: vec!["1girl".into()],
         nl: Some("a girl".into()),
+        nl_links: Vec::new(),
         rating: Some(Rating::Sensitive),
         items: vec![item("it_1", ItemLabel::Watermark, &[])],
     };
@@ -836,6 +838,7 @@ fn item(id: &str, label: ItemLabel, terms: &[&str]) -> BaselineItem {
         id: id.into(),
         label,
         text: String::new(),
+        content: None,
         bbox: [-1.0, -1.0, 1.0, 1.0],
         terms: terms.iter().map(|s| s.to_string()).collect(),
     }
@@ -999,6 +1002,7 @@ fn item_label_rules() {
             "artist_x".into(),  // 4：在水印与遮挡条目上
         ],
         nl: None,
+        nl_links: Vec::new(),
         rating: None,
         items: vec![
             item(
@@ -1451,6 +1455,7 @@ fn fingerprint_covers_what_the_pipeline_reads() {
         .map(|s| s.to_string())
         .collect(),
         nl: Some("a girl".into()),
+        nl_links: Vec::new(),
         rating: Some(Rating::General),
         items: vec![
             item("it_1", ItemLabel::Watermark, &["signature", "smile"]),
@@ -1641,6 +1646,7 @@ fn fact_projection_covers_what_the_pipeline_reads() {
         .map(|s| s.to_string())
         .collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: Some(Rating::General),
         items: vec![
             item("it_1", ItemLabel::Watermark, &["signature", "smile"]),

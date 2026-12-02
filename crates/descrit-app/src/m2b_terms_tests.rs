@@ -58,6 +58,7 @@ fn tags(names: &[&str]) -> BaselineContent {
     BaselineContent {
         tags: names.iter().map(|s| s.to_string()).collect(),
         nl: None,
+        nl_links: Vec::new(),
         rating: None,
         items: vec![],
     }

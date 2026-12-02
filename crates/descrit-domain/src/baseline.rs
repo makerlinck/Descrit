@@ -16,6 +16,12 @@ pub const MAX_ITEMS: usize = 200;
 pub const MAX_ITEM_TERMS: usize = 100;
 pub const MAX_NL_CHARS: usize = 10_000;
 pub const MAX_ITEM_TEXT_CHARS: usize = 2_000;
+/// 条目原文（`BaselineItem.content`）的最大字符数。
+pub const MAX_ITEM_CONTENT_CHARS: usize = 500;
+/// `nl_links` 的最大条数。
+pub const MAX_NL_LINKS: usize = 300;
+/// 一条链接的最大词条数。
+pub const MAX_LINK_TERMS: usize = 16;
 /// 卡片悬停显示的词条数（`AssetSummary.tags_preview`）。
 pub const TAGS_PREVIEW: usize = 8;
 
@@ -58,9 +64,20 @@ pub enum ItemLabel {
     Censor,
     Border,
     Style,
+    /// 画面中的文字（水印或署名之外的，如招牌、对白、标题）；原文在 `content`
+    Text,
 }
 
 impl ItemLabel {
+    pub const ALL: [ItemLabel; 6] = [
+        Self::Object,
+        Self::Watermark,
+        Self::Censor,
+        Self::Border,
+        Self::Style,
+        Self::Text,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Object => "object",
@@ -68,12 +85,22 @@ impl ItemLabel {
             Self::Censor => "censor",
             Self::Border => "border",
             Self::Style => "style",
+            Self::Text => "text",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.as_str() == s)
     }
 
     /// 全局条目：bbox 必须是整图。
     pub fn is_global(self) -> bool {
         matches!(self, Self::Border | Self::Style)
+    }
+
+    /// 可以带原文（`content`）的条目：watermark 与 text。
+    pub fn has_content(self) -> bool {
+        matches!(self, Self::Watermark | Self::Text)
     }
 }
 
@@ -124,9 +151,119 @@ where
 pub struct BaselineItem {
     pub id: String,
     pub label: ItemLabel,
+    /// 英文描述，可以为空串
     pub text: String,
+    /// 画面中文字的原文（任何语言，原样），只用于 watermark 与 text
+    #[serde(deserialize_with = "nullable")]
+    pub content: Option<String>,
     pub bbox: [f64; 4],
     pub terms: Vec<String>,
+}
+
+/// 片段链接的来源（契约 `NlLink.origin`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkOrigin {
+    /// 描述模型给出、经对齐找到原文位置
+    Model,
+    /// 按词条的表面形式在 NL 中匹配补上
+    Surface,
+    /// 人工添加
+    Human,
+}
+
+/// NL 中的一个片段与它所表达的词条、区域条目之间的链接（契约 `NlLink`）。
+/// `span` 为 `[start, end)`，以 UTF-16 码元计。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NlLink {
+    pub span: [u32; 2],
+    pub terms: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub item: Option<String>,
+    pub origin: LinkOrigin,
+}
+
+impl NlLink {
+    pub fn start(&self) -> usize {
+        self.span[0] as usize
+    }
+
+    pub fn end(&self) -> usize {
+        self.span[1] as usize
+    }
+
+    /// 两个区间部分交叉（相交，但谁也不包含谁）。
+    pub fn crosses(&self, other: &NlLink) -> bool {
+        spans_cross(self.span, other.span)
+    }
+}
+
+/// 两个半开区间部分交叉：相交，但谁也不包含谁。
+pub fn spans_cross(a: [u32; 2], b: [u32; 2]) -> bool {
+    let overlap = a[0] < b[1] && b[0] < a[1];
+    let nested = (a[0] <= b[0] && b[1] <= a[1]) || (b[0] <= a[0] && a[1] <= b[1]);
+    overlap && !nested
+}
+
+/// 链接的规范顺序：start 升序、end 降序（外层在前）。
+pub fn sort_links(links: &mut [NlLink]) {
+    links.sort_by(|a, b| a.span[0].cmp(&b.span[0]).then(b.span[1].cmp(&a.span[1])));
+}
+
+/// 字符串的 UTF-16 长度。
+pub fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// 每个 UTF-16 下标（0..=len）是否落在字符边界上（不在代理对中间）。
+pub fn utf16_boundaries(s: &str) -> Vec<bool> {
+    let mut out = vec![false; utf16_len(s) + 1];
+    let mut at = 0;
+    out[0] = true;
+    for c in s.chars() {
+        at += c.len_utf16();
+        out[at] = true;
+    }
+    out
+}
+
+/// 自动动作改写 tags 或 items 之后的级联：链接中已不在 `tags` 中的词条删去，指向已不存在条目的 `item` 置为
+/// null，两者都空的链接删去。区间不变，所以链接之间的关系（唯一、嵌套、不交叉）保持成立。
+pub fn cascade_links(links: &[NlLink], tags: &[String], items: &[BaselineItem]) -> Vec<NlLink> {
+    let tag_set: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    links
+        .iter()
+        .filter_map(|l| {
+            let terms: Vec<String> = l
+                .terms
+                .iter()
+                .filter(|t| tag_set.contains(t.as_str()))
+                .cloned()
+                .collect();
+            let item = l.item.clone().filter(|i| ids.contains(i.as_str()));
+            (!terms.is_empty() || item.is_some()).then_some(NlLink {
+                span: l.span,
+                terms,
+                item,
+                origin: l.origin,
+            })
+        })
+        .collect()
+}
+
+/// 「统一资源库中的词条记录」改写词条名时，链接中的名称一并改写（改写后同一条链接中重复的名称只保留第一个）。
+pub fn rename_link_terms(links: &mut [NlLink], renames: &HashMap<String, String>) {
+    for l in links {
+        let mut seen = HashSet::new();
+        let terms = std::mem::take(&mut l.terms);
+        l.terms = terms
+            .into_iter()
+            .map(|t| renames.get(&t).cloned().unwrap_or(t))
+            .filter(|t| seen.insert(t.clone()))
+            .collect();
+    }
 }
 
 /// 基准中由人编辑的部分（契约 `BaselineContent`）。
@@ -136,6 +273,7 @@ pub struct BaselineContent {
     pub tags: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     pub nl: Option<String>,
+    pub nl_links: Vec<NlLink>,
     #[serde(deserialize_with = "nullable")]
     pub rating: Option<Rating>,
     pub items: Vec<BaselineItem>,
@@ -159,6 +297,7 @@ pub struct BaselineDocument {
     pub tags: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     pub nl: Option<String>,
+    pub nl_links: Vec<NlLink>,
     #[serde(deserialize_with = "nullable")]
     pub rating: Option<Rating>,
     pub items: Vec<BaselineItem>,
@@ -173,6 +312,7 @@ impl BaselineDocument {
             bbox_format: BBOX_FORMAT.into(),
             tags: content.tags,
             nl: content.nl,
+            nl_links: content.nl_links,
             rating: content.rating,
             items: content.items,
         }
@@ -182,6 +322,7 @@ impl BaselineDocument {
         BaselineContent {
             tags: self.tags.clone(),
             nl: self.nl.clone(),
+            nl_links: self.nl_links.clone(),
             rating: self.rating,
             items: self.items.clone(),
         }
@@ -195,7 +336,8 @@ fn invalid_at(path: impl Into<String>, message: impl Into<String>) -> DomainErro
     }
 }
 
-/// 内容中出现的全部名称（tags 与 items[].terms），已校验并去掉首尾空白。用于在规范化之前批量查询别名。
+/// 内容中出现的全部名称（tags、items[].terms 与 nl_links[].terms），已校验并去掉首尾空白。用于在规范化之前
+/// 批量查询别名。
 pub fn content_names(content: &BaselineContent) -> Result<Vec<String>, DomainError> {
     let mut names = Vec::with_capacity(content.tags.len());
     for (i, t) in content.tags.iter().enumerate() {
@@ -204,6 +346,14 @@ pub fn content_names(content: &BaselineContent) -> Result<Vec<String>, DomainErr
     for (i, item) in content.items.iter().enumerate() {
         for (j, t) in item.terms.iter().enumerate() {
             names.push(checked_name(t, &format!("content.items[{i}].terms[{j}]"))?);
+        }
+    }
+    for (i, link) in content.nl_links.iter().enumerate() {
+        for (j, t) in link.terms.iter().enumerate() {
+            names.push(checked_name(
+                t,
+                &format!("content.nl_links[{i}].terms[{j}]"),
+            )?);
         }
     }
     Ok(names)
@@ -265,7 +415,15 @@ pub fn normalize_content(
             format!("at most {MAX_ITEMS} items"),
         ));
     }
+    if content.nl_links.len() > MAX_NL_LINKS {
+        return Err(invalid_at(
+            "content.nl_links",
+            format!("at most {MAX_NL_LINKS} links"),
+        ));
+    }
     let tags = normalize_names(&content.tags, "content.tags", aliases)?;
+    // 去掉开头空白的长度（UTF-16）：链接的区间相对于提交的 nl，规范化后前移这么多
+    let mut lead = 0;
     let nl = match &content.nl {
         Some(nl) if nl.chars().count() > MAX_NL_CHARS => {
             return Err(invalid_at(
@@ -273,7 +431,11 @@ pub fn normalize_content(
                 format!("at most {MAX_NL_CHARS} characters"),
             ));
         }
-        Some(nl) => Some(nl.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(nl) => {
+            let trimmed = nl.trim_start();
+            lead = utf16_len(&nl[..nl.len() - trimmed.len()]);
+            Some(trimmed.trim_end().to_string()).filter(|s| !s.is_empty())
+        }
         None => None,
     };
     let tag_set: HashSet<&str> = tags.iter().map(String::as_str).collect();
@@ -346,20 +508,138 @@ pub fn normalize_content(
                 format!("{t} is not in content.tags"),
             ));
         }
+        let item_content = match &item.content {
+            Some(c) if c.chars().count() > MAX_ITEM_CONTENT_CHARS => {
+                return Err(invalid_at(
+                    at("content"),
+                    format!("at most {MAX_ITEM_CONTENT_CHARS} characters"),
+                ));
+            }
+            Some(c) => Some(c.trim().to_string()).filter(|c| !c.is_empty()),
+            None => None,
+        };
+        if item_content.is_some() && !item.label.has_content() {
+            return Err(invalid_at(
+                at("content"),
+                "content is only allowed on watermark and text items",
+            ));
+        }
         items.push(BaselineItem {
             id: item.id.clone(),
             label: item.label,
             text: item.text.clone(),
+            content: item_content,
             bbox,
             terms,
         });
     }
+    let nl_links = normalize_links(content, nl.as_deref(), lead, &tag_set, &ids, aliases)?;
     Ok(BaselineContent {
         tags,
         nl,
+        nl_links,
         rating: content.rating,
         items,
     })
+}
+
+/// 校验并规范化 `nl_links`（规则见 docs/01 §2.2）：区间按 `lead`（nl 开头被去掉的空白，UTF-16）前移；
+/// 区间在 nl 之内、不切开代理对；每条至少有一个词条或条目；词条按 tags 的规则解析、去重，至多 16 个，且在
+/// tags 中；条目在 items 中；区间互不相同、两两不部分交叉；最后按 (start 升序, end 降序) 排序。
+fn normalize_links(
+    content: &BaselineContent,
+    nl: Option<&str>,
+    lead: usize,
+    tags: &HashSet<&str>,
+    item_ids: &HashSet<&str>,
+    aliases: &HashMap<String, String>,
+) -> Result<Vec<NlLink>, DomainError> {
+    let Some(nl) = nl else {
+        if content.nl_links.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(invalid_at(
+            "content.nl_links",
+            "nl_links must be empty when nl is null",
+        ));
+    };
+    let boundaries = utf16_boundaries(nl);
+    let len = boundaries.len() - 1;
+    let mut out: Vec<NlLink> = Vec::with_capacity(content.nl_links.len());
+    for (i, link) in content.nl_links.iter().enumerate() {
+        let at = |field: &str| format!("content.nl_links[{i}].{field}");
+        let [s, e] = link.span.map(|v| v as usize);
+        if s < lead || e < lead {
+            return Err(invalid_at(
+                at("span"),
+                "span starts inside the leading whitespace of nl",
+            ));
+        }
+        let (s, e) = (s - lead, e - lead);
+        if s >= e || e > len {
+            return Err(invalid_at(
+                at("span"),
+                format!("span must satisfy 0 <= start < end <= {len} (UTF-16 length of nl)"),
+            ));
+        }
+        if !boundaries[s] || !boundaries[e] {
+            return Err(invalid_at(at("span"), "span splits a surrogate pair"));
+        }
+        let terms = normalize_names(&link.terms, &at("terms"), aliases)?;
+        if terms.len() > MAX_LINK_TERMS {
+            return Err(invalid_at(
+                at("terms"),
+                format!("at most {MAX_LINK_TERMS} terms"),
+            ));
+        }
+        if let Some((j, t)) = terms
+            .iter()
+            .enumerate()
+            .find(|(_, t)| !tags.contains(t.as_str()))
+        {
+            return Err(invalid_at(
+                format!("content.nl_links[{i}].terms[{j}]"),
+                format!("{t} is not in content.tags"),
+            ));
+        }
+        if let Some(item) = &link.item
+            && !item_ids.contains(item.as_str())
+        {
+            return Err(invalid_at(
+                at("item"),
+                format!("{item} is not an id in content.items"),
+            ));
+        }
+        if terms.is_empty() && link.item.is_none() {
+            return Err(invalid_at(
+                format!("content.nl_links[{i}]"),
+                "a link needs at least one term or an item",
+            ));
+        }
+        let span = [s as u32, e as u32];
+        if let Some(j) = out.iter().position(|o| o.span == span) {
+            return Err(invalid_at(
+                at("span"),
+                format!(
+                    "same span as content.nl_links[{j}]; links with the same span must be merged"
+                ),
+            ));
+        }
+        if let Some(j) = out.iter().position(|o| spans_cross(o.span, span)) {
+            return Err(invalid_at(
+                at("span"),
+                format!("span partially overlaps content.nl_links[{j}]"),
+            ));
+        }
+        out.push(NlLink {
+            span,
+            terms,
+            item: link.item.clone(),
+            origin: link.origin,
+        });
+    }
+    sort_links(&mut out);
+    Ok(out)
 }
 
 /// 修订记录的动作（契约 `RevisionAction`）。
@@ -519,6 +799,7 @@ mod tests {
             id: id.into(),
             label,
             text: String::new(),
+            content: None,
             bbox,
             terms: terms.iter().map(|s| s.to_string()).collect(),
         }
@@ -528,8 +809,18 @@ mod tests {
         BaselineContent {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             nl: None,
+            nl_links: vec![],
             rating: None,
             items,
+        }
+    }
+
+    fn link(span: [u32; 2], terms: &[&str], item: Option<&str>) -> NlLink {
+        NlLink {
+            span,
+            terms: terms.iter().map(|s| s.to_string()).collect(),
+            item: item.map(str::to_string),
+            origin: LinkOrigin::Model,
         }
     }
 
@@ -684,19 +975,246 @@ mod tests {
     #[test]
     fn content_requires_every_field() {
         let ok: BaselineContent =
-            serde_json::from_str(r#"{"tags":[],"nl":null,"rating":null,"items":[]}"#).unwrap();
+            serde_json::from_str(r#"{"tags":[],"nl":null,"nl_links":[],"rating":null,"items":[]}"#)
+                .unwrap();
         assert!(ok.is_empty());
         for bad in [
-            r#"{"tags":[],"rating":null,"items":[]}"#,
-            r#"{"tags":[],"nl":null,"items":[]}"#,
-            r#"{"tags":[],"nl":null,"rating":null,"items":[],"x":1}"#,
-            r#"{"tags":[],"nl":null,"rating":"safe","items":[]}"#,
+            r#"{"tags":[],"nl_links":[],"rating":null,"items":[]}"#,
+            r#"{"tags":[],"nl":null,"nl_links":[],"items":[]}"#,
+            r#"{"tags":[],"nl":null,"rating":null,"items":[]}"#,
+            r#"{"tags":[],"nl":null,"nl_links":[],"rating":null,"items":[],"x":1}"#,
+            r#"{"tags":[],"nl":null,"nl_links":[],"rating":"safe","items":[]}"#,
+            r#"{"tags":[],"nl":"a","nl_links":[{"span":[0,1],"terms":[],"origin":"human"}],"rating":null,"items":[]}"#,
+            r#"{"tags":[],"nl":"a","nl_links":[{"span":[0,1],"terms":[],"item":null}],"rating":null,"items":[]}"#,
+            r#"{"tags":[],"nl":"a","nl_links":[{"span":[-1,1],"terms":[],"item":null,"origin":"human"}],"rating":null,"items":[]}"#,
+            r#"{"tags":[],"nl":null,"nl_links":[],"rating":null,"items":[{"id":"it_1","label":"object","text":"","bbox":[0,0,1,1],"terms":[]}]}"#,
         ] {
             assert!(
                 serde_json::from_str::<BaselineContent>(bad).is_err(),
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn item_content_is_trimmed_and_only_for_watermark_and_text() {
+        let none = HashMap::new();
+        let ok_box = [-10.0, -10.0, 10.0, 10.0];
+        let mut wm = item("it_1", ItemLabel::Watermark, ok_box, &[]);
+        wm.content = Some("  @mira_draws ".into());
+        let mut tx = item("it_2", ItemLabel::Text, ok_box, &[]);
+        tx.content = Some("   ".into());
+        let n = normalize_content(&content(&[], vec![wm, tx]), SIZE, &none).unwrap();
+        assert_eq!(n.items[0].content.as_deref(), Some("@mira_draws"));
+        assert_eq!(n.items[1].content, None, "空串归为 null");
+        let mut obj = item("it_1", ItemLabel::Object, ok_box, &[]);
+        obj.content = Some("x".into());
+        assert_eq!(
+            path_of(normalize_content(&content(&[], vec![obj]), SIZE, &none)),
+            "content.items[0].content"
+        );
+        let mut obj = item("it_1", ItemLabel::Object, ok_box, &[]);
+        obj.content = Some(" ".into());
+        assert!(
+            normalize_content(&content(&[], vec![obj]), SIZE, &none).is_ok(),
+            "空白归为 null 之后不算有原文"
+        );
+        let mut long = item("it_1", ItemLabel::Text, ok_box, &[]);
+        long.content = Some("字".repeat(MAX_ITEM_CONTENT_CHARS + 1));
+        assert_eq!(
+            path_of(normalize_content(&content(&[], vec![long]), SIZE, &none)),
+            "content.items[0].content"
+        );
+        assert_eq!(ItemLabel::parse("text"), Some(ItemLabel::Text));
+        assert!(!ItemLabel::Text.is_global());
+    }
+
+    #[test]
+    fn links_are_shifted_resolved_and_sorted() {
+        let aliases = HashMap::from([("longhair".to_string(), "long_hair".to_string())]);
+        let ok_box = [-10.0, -10.0, 10.0, 10.0];
+        // "  A girl with long hair 🙂 holds a red umbrella.  "：开头两个空白
+        let mut c = content(
+            &["long_hair", "red_umbrella", "1girl"],
+            vec![item("it_1", ItemLabel::Object, ok_box, &["red_umbrella"])],
+        );
+        let nl = "  A girl with long hair 🙂 holds a red umbrella.  ";
+        c.nl = Some(nl.into());
+        let at = |needle: &str| {
+            let b = nl.find(needle).unwrap();
+            let s = utf16_len(&nl[..b]) as u32;
+            [s, s + utf16_len(needle) as u32]
+        };
+        c.nl_links = vec![
+            link(at("red umbrella"), &["red_umbrella"], Some("it_1")),
+            link(at("long hair"), &["longhair", "long_hair"], None),
+            link(at("girl with long hair"), &["1girl"], None),
+            link(at("umbrella"), &[], Some("it_1")),
+        ];
+        let n = normalize_content(&c, SIZE, &aliases).unwrap();
+        let trimmed = n.nl.as_deref().unwrap();
+        assert_eq!(trimmed, "A girl with long hair 🙂 holds a red umbrella.");
+        let spans: Vec<[u32; 2]> = n.nl_links.iter().map(|l| l.span).collect();
+        let t16: Vec<u16> = trimmed.encode_utf16().collect();
+        let text = |sp: [u32; 2]| String::from_utf16(&t16[sp[0] as usize..sp[1] as usize]).unwrap();
+        assert_eq!(
+            spans.iter().map(|s| text(*s)).collect::<Vec<_>>(),
+            [
+                "girl with long hair",
+                "long hair",
+                "red umbrella",
+                "umbrella"
+            ],
+            "前移、按 (start 升序, end 降序) 排序"
+        );
+        assert_eq!(n.nl_links[1].terms, ["long_hair"], "别名解析并去重");
+        // emoji 之后的区间：UTF-16 下标（emoji 占 2 个码元）
+        assert_eq!(text(n.nl_links[2].span), "red umbrella");
+    }
+
+    #[test]
+    fn link_rules_report_paths() {
+        let none = HashMap::new();
+        let ok_box = [-10.0, -10.0, 10.0, 10.0];
+        let base = |links: Vec<NlLink>, nl: Option<&str>| {
+            let mut c = content(
+                &["a", "b"],
+                vec![item("it_1", ItemLabel::Object, ok_box, &[])],
+            );
+            c.nl = nl.map(str::to_string);
+            c.nl_links = links;
+            c
+        };
+        let nl = Some(" x🙂 abcdef");
+        let cases: Vec<(BaselineContent, &str)> = vec![
+            (
+                base(vec![link([0, 1], &["a"], None)], None),
+                "content.nl_links",
+            ),
+            (
+                base(vec![link([0, 1], &["a"], None)], Some("   ")),
+                "content.nl_links",
+            ),
+            (
+                base(vec![link([0, 2], &["a"], None)], nl),
+                "content.nl_links[0].span",
+            ),
+            (
+                base(vec![link([3, 3], &["a"], None)], nl),
+                "content.nl_links[0].span",
+            ),
+            (
+                base(vec![link([3, 99], &["a"], None)], nl),
+                "content.nl_links[0].span",
+            ),
+            // 去掉开头空白之后「🙂」占下标 1..3，[3, 5] 前移为 [2, 4]，2 在代理对中间
+            (
+                base(vec![link([3, 5], &["a"], None)], nl),
+                "content.nl_links[0].span",
+            ),
+            (
+                base(vec![link([1, 5], &[], None)], nl),
+                "content.nl_links[0]",
+            ),
+            (
+                base(vec![link([1, 5], &["c"], None)], nl),
+                "content.nl_links[0].terms[0]",
+            ),
+            (
+                base(vec![link([1, 5], &["a,b"], None)], nl),
+                "content.nl_links[0].terms[0]",
+            ),
+            (
+                base(vec![link([1, 5], &[], Some("it_9"))], nl),
+                "content.nl_links[0].item",
+            ),
+            (
+                base(
+                    vec![link([5, 8], &["a"], None), link([5, 8], &["b"], None)],
+                    nl,
+                ),
+                "content.nl_links[1].span",
+            ),
+            (
+                base(
+                    vec![link([5, 8], &["a"], None), link([6, 9], &["b"], None)],
+                    nl,
+                ),
+                "content.nl_links[1].span",
+            ),
+        ];
+        for (c, expected) in cases {
+            assert_eq!(
+                path_of(normalize_content(&c, SIZE, &none)),
+                expected,
+                "{c:?}"
+            );
+        }
+        let many: Vec<String> = (0..17).map(|i| format!("t{i}")).collect();
+        let mut c = base(vec![], nl);
+        c.tags = many.clone();
+        c.nl_links = vec![NlLink {
+            span: [5, 8],
+            terms: many,
+            item: None,
+            origin: LinkOrigin::Human,
+        }];
+        assert_eq!(
+            path_of(normalize_content(&c, SIZE, &none)),
+            "content.nl_links[0].terms"
+        );
+        let c = base(
+            (0..=MAX_NL_LINKS as u32)
+                .map(|i| link([i, i + 1], &["a"], None))
+                .collect(),
+            nl,
+        );
+        assert_eq!(
+            path_of(normalize_content(&c, SIZE, &none)),
+            "content.nl_links"
+        );
+        // 嵌套与相邻都可以
+        let ok = base(
+            vec![
+                link([5, 9], &["a"], None),
+                link([5, 7], &["b"], None),
+                link([9, 10], &["b"], None),
+                link([1, 5], &[], Some("it_1")),
+            ],
+            nl,
+        );
+        assert!(normalize_content(&ok, SIZE, &none).is_ok());
+    }
+
+    #[test]
+    fn cascade_and_rename() {
+        let ok_box = [-10.0, -10.0, 10.0, 10.0];
+        let links = vec![
+            link([0, 4], &["a", "b"], Some("it_1")),
+            link([5, 9], &["b"], None),
+            link([10, 12], &["c"], Some("it_2")),
+        ];
+        let tags = vec!["a".to_string(), "c".to_string()];
+        let items = vec![item("it_2", ItemLabel::Object, ok_box, &[])];
+        let out = cascade_links(&links, &tags, &items);
+        assert_eq!(
+            out,
+            vec![
+                link([0, 4], &["a"], None),
+                link([10, 12], &["c"], Some("it_2"))
+            ]
+        );
+        let mut renamed = links.clone();
+        rename_link_terms(
+            &mut renamed,
+            &HashMap::from([("b".to_string(), "a".to_string())]),
+        );
+        assert_eq!(renamed[0].terms, ["a"], "改名后重复的只保留一个");
+        assert_eq!(renamed[1].terms, ["a"]);
+        assert!(spans_cross([0, 5], [3, 8]));
+        assert!(!spans_cross([0, 5], [5, 8]));
+        assert!(!spans_cross([0, 8], [3, 5]));
+        assert!(!spans_cross([3, 5], [3, 5]));
     }
 
     #[test]
