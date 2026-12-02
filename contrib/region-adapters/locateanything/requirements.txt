@@ -1,0 +1,11 @@
+# 只有 --backend locateanything 需要这些包；桩后端（--backend stub）与 test_adapter.py 只用 Python 标准库。
+# 以上游仓库（NVlabs/Eagle 的 Embodied 目录）与模型卡（nvidia/LocateAnything-3B）的要求为准，下面是撰写时模型卡列出的版本。
+# torch 与 torchvision 按本机的 CUDA 版本单独安装（https://pytorch.org/get-started/locally/）。
+transformers==4.57.1
+accelerate
+Pillow==11.1.0
+numpy==1.25.0
+opencv-python-headless==4.11.0.86
+peft
+decord==0.6.0
+lmdb==1.7.5

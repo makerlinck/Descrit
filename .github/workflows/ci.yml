@@ -59,6 +59,25 @@ jobs:
         # 不在第一个失败的测试二进制处停下，一次运行看到全部失败
         run: cargo test --locked --workspace --no-fail-fast
 
+  contrib:
+    name: contrib (region adapter)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: contrib/region-adapters/locateanything
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 只用 runner 自带的 python3 与标准库：桩后端的协议自测，不安装依赖、不下载权重、不运行模型
+      - name: Compile
+        run: |
+          python3 --version
+          python3 -m py_compile adapter.py test_adapter.py
+      - name: Protocol tests (stub backend)
+        run: python3 -m unittest -v test_adapter
+
   web:
     name: web
     runs-on: ubuntu-latest
