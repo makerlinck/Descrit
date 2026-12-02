@@ -18,6 +18,7 @@ descrit-api = { path = "crates/descrit-api" }
 descrit-runtime = { path = "crates/descrit-runtime" }
 descrit-ml = { path = "crates/descrit-ml" }
 descrit-export = { path = "crates/descrit-export" }
+descrit-net = { path = "crates/descrit-net" }
 
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
@@ -27,11 +28,19 @@ dunce = "1"
 getrandom = "0.4"
 # zip 下载的流式响应体（axum 的 Body 实现所需的 Frame 类型）
 http-body = "1"
+# 出站 HTTP（descrit-net）：代理判断用的 URI 类型
+http = "1"
+# 出站 HTTP（descrit-net）：与 reqwest 相同的代理规则（环境变量与系统代理设置），用于判断某个请求是否经代理
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 kamadak-exif = "0.6"
 # 动态加载 ONNX Runtime：构建期不下载、不链接原生库（不启用 download-binaries / copy-dylibs / TLS）
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std", "tracing"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+# TLS（descrit-net）：只用 ring 作加密后端（不用 aws-lc，Windows MSVC 上不需要 cmake / NASM），不用 OpenSSL / native-tls
+rustls = { version = "0.23.27", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# 根证书用操作系统的信任库（便于公司代理的自签根证书）；不引入 aws-lc
+rustls-platform-verifier = "0.7"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,6 +53,7 @@ tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "3", default-features = false }
+url = "2.5"
 whatlang = "0.18"
 # 导出的 zip 流（descrit-export）：只用 STORE 与 ZIP64，不启用压缩、加密与时间特性
 zip = { version = "9.8.2", default-features = false }
@@ -51,6 +61,8 @@ zip = { version = "9.8.2", default-features = false }
 # 仅测试
 futures-util = "0.3"
 jsonschema = { version = "0.63", default-features = false }
+# descrit-net 的证书错误测试：运行时生成自签名证书（ring 后端，不引入 aws-lc；不需要 PEM）
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "cookies"] }
 serde_yaml_ng = "0.10"
 tempfile = "3"
