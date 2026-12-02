@@ -620,6 +620,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "descrit-llm"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "descrit-app",
+ "descrit-domain",
+ "descrit-llm",
+ "descrit-net",
+ "httpdate",
+ "image",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "descrit-ml"
 version = "0.2.0"
 dependencies = [

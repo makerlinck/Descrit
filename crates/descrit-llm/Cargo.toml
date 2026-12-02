@@ -1,0 +1,41 @@
+[package]
+name = "descrit-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# mock 服务器（LLM 的 OpenAI 与 Anthropic 协议、区域协议），供测试与前端联调（examples/mock-*.rs）。
+# 只经 Rust API 与示例程序使用，生产构建不打开
+mock = ["dep:axum", "dep:tokio"]
+
+[dependencies]
+descrit-app.workspace = true
+descrit-domain.workspace = true
+descrit-net.workspace = true
+base64.workspace = true
+# Retry-After 的 HTTP 日期形式
+httpdate.workspace = true
+image.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# 本 crate 的测试（含 `cargo test --workspace`）总是带上 mock 特性
+descrit-llm = { path = ".", features = ["mock"] }
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "mock-llm"
+required-features = ["mock"]
+
+[[example]]
+name = "mock-region"
+required-features = ["mock"]

@@ -19,13 +19,18 @@ descrit-runtime = { path = "crates/descrit-runtime" }
 descrit-ml = { path = "crates/descrit-ml" }
 descrit-export = { path = "crates/descrit-export" }
 descrit-net = { path = "crates/descrit-net" }
+descrit-llm = { path = "crates/descrit-llm" }
 
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
+# 远程推理（descrit-llm）：图像以标准 base64 传输
+base64 = "0.22"
 clap = { version = "4.6", features = ["derive", "env"] }
 csv = "1.4"
 dunce = "1"
 getrandom = "0.4"
+# 远程推理（descrit-llm）：Retry-After 的 HTTP 日期形式
+httpdate = "1"
 # zip 下载的流式响应体（axum 的 Body 实现所需的 Frame 类型）
 http-body = "1"
 # 出站 HTTP（descrit-net）：代理判断用的 URI 类型
