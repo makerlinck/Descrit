@@ -28,7 +28,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 
-pub use llm::{LlmBehavior, MockLlm, MockLlmOptions};
+pub use llm::{LlmBehavior, MOCK_REASONING, MockLlm, MockLlmOptions};
 pub use region::{
     MOCK_REGION_MODEL, MOCK_REGION_REVISION, MockRegion, MockRegionOptions, RegionBehavior,
 };

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use descrit_app::{
-    Cancel, RegionCall, RegionClient, RegionEndpoint, RemoteError, RgbaImage, Secret,
+    CallLog, Cancel, RegionCall, RegionClient, RegionEndpoint, RemoteError, RgbaImage, Secret,
 };
 use descrit_domain::{
     REGION_PROTOCOL, RegionBox, RegionInfo, RegionQuery, RegionReply, RegionResult, RegionStatus,
@@ -26,10 +26,10 @@ use descrit_net::{HeaderValue, Request, header};
 use serde_json::{Map, Value, json};
 
 use crate::image::encode_jpeg;
-use crate::llm::{bad_shape, local_rejection};
+use crate::llm::{bad_shape, local_rejection, reply_error};
+use crate::record::{FinishedBody, JsonBody, Scrub, sent_image};
 use crate::transport::{
-    Call, Transport, endpoint_policy, join, json_headers, parse_json_body, redact_error,
-    secret_header,
+    Call, Recorder, Transport, endpoint_policy, join, json_headers, parse_json_body, secret_header,
 };
 
 pub(crate) const RETRYABLE: &[u16] = &[429, 500, 502, 503, 504];
@@ -38,7 +38,7 @@ pub(crate) struct HttpRegionClient {
     pub(crate) transport: Arc<Transport>,
 }
 
-fn call<'a>(ep: &'a RegionEndpoint, what: &'static str) -> Call<'a> {
+fn call<'a>(ep: &RegionEndpoint, what: &'static str, scrub: &'a Scrub) -> Call<'a> {
     Call {
         what,
         timeout: ep.timeout,
@@ -46,7 +46,7 @@ fn call<'a>(ep: &'a RegionEndpoint, what: &'static str) -> Call<'a> {
         retryable: RETRYABLE,
         should_retry_header: false,
         not_found: &[404],
-        secret: ep.secret.as_ref(),
+        scrub,
     }
 }
 
@@ -72,10 +72,11 @@ impl RegionClient for HttpRegionClient {
             .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         auth(&mut request, secret)?;
         let _permit = self.transport.acquire(ep.limiter.as_ref(), cancel)?;
-        let call = call(ep, "region info");
-        let ok = self.transport.execute(&call, request, cancel)?;
-        let body = parse_json_body(call.what, &ok.response.body, secret)?;
-        parse_info(&body).map_err(|e| redact_error(e, secret))
+        let scrub = Scrub::new(secret);
+        let call = call(ep, "region info", &scrub);
+        let ok = self.transport.execute(&call, request, None, cancel)?;
+        let body = parse_json_body(call.what, &ok.response.body, &scrub)?;
+        parse_info(&body).map_err(|e| reply_error(e, &scrub, &ok.response.body))
     }
 
     fn locate(
@@ -85,6 +86,7 @@ impl RegionClient for HttpRegionClient {
         max_edge: u32,
         queries: &[RegionQuery],
         max_boxes_per_query: u32,
+        log: &mut CallLog,
         cancel: &Cancel,
     ) -> Result<RegionCall, RemoteError> {
         if cancel.load(Ordering::SeqCst) {
@@ -105,15 +107,31 @@ impl RegionClient for HttpRegionClient {
             "queries": queries,
             "max_boxes_per_query": max_boxes_per_query,
         });
-        let body = serde_json::to_vec(&body).map_err(|e| local_rejection(&e.to_string()))?;
-        let mut request = Request::post(join(&ep.base_url, "/locate"), policy, body);
+        let FinishedBody {
+            sent,
+            shown,
+            images,
+            scrub,
+        } = JsonBody {
+            value: body,
+            images: vec![("/image/data".into(), sent_image(&encoded, max_edge))],
+        }
+        .finish(log, secret)?;
+        let mut request = Request::post(join(&ep.base_url, "/locate"), policy, sent);
         json_headers(&mut request.headers);
         auth(&mut request, secret)?;
         let _permit = self.transport.acquire(ep.limiter.as_ref(), cancel)?;
-        let call = call(ep, "region locate");
-        let ok = self.transport.execute(&call, request, cancel)?;
-        let body = parse_json_body(call.what, &ok.response.body, secret)?;
-        let reply = parse_locate(&body).map_err(|e| redact_error(e, secret))?;
+        let call = call(ep, "region locate", &scrub);
+        let mut recorder = Recorder {
+            log,
+            body: shown,
+            images,
+        };
+        let ok = self
+            .transport
+            .execute(&call, request, Some(&mut recorder), cancel)?;
+        let body = parse_json_body(call.what, &ok.response.body, &scrub)?;
+        let reply = parse_locate(&body).map_err(|e| reply_error(e, &scrub, &ok.response.body))?;
         tracing::debug!(
             results = reply.results.len(),
             dropped_results = reply.dropped_results,
@@ -129,11 +147,15 @@ impl RegionClient for HttpRegionClient {
             attempts: ok.attempts,
         })
     }
+
+    fn encode_image(&self, image: &RgbaImage, max_edge: u32) -> Result<Vec<u8>, RemoteError> {
+        encode_jpeg(image, max_edge).map(|e| e.jpeg)
+    }
 }
 
 fn object<'a>(what: &str, v: &'a Value) -> Result<&'a Map<String, Value>, RemoteError> {
     v.as_object()
-        .ok_or_else(|| bad_shape(what, "the response is not an object", v))
+        .ok_or_else(|| bad_shape(what, "the response is not an object"))
 }
 
 /// 可以为 null 的字符串字段：缺少、null 或不是字符串时为 None。
@@ -147,22 +169,21 @@ pub(crate) fn parse_info(v: &Value) -> Result<RegionInfo, RemoteError> {
     let protocol = obj
         .get("protocol")
         .and_then(Value::as_str)
-        .ok_or_else(|| bad_shape(WHAT, "missing protocol", v))?;
+        .ok_or_else(|| bad_shape(WHAT, "missing protocol"))?;
+    // 值在消息中（替换回显的凭据之后至多 100 个字符，见 `reply_error`）
     if protocol != REGION_PROTOCOL {
-        return Err(RemoteError::ProtocolUnsupported(
-            protocol.chars().take(100).collect(),
-        ));
+        return Err(RemoteError::ProtocolUnsupported(protocol.to_string()));
     }
     let model = obj
         .get("model")
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty())
-        .ok_or_else(|| bad_shape(WHAT, "missing or empty model", v))?;
+        .ok_or_else(|| bad_shape(WHAT, "missing or empty model"))?;
     let max_queries = obj
         .get("max_queries")
         .and_then(Value::as_u64)
         .filter(|n| (1..=256).contains(n))
-        .ok_or_else(|| bad_shape(WHAT, "max_queries must be an integer in 1..=256", v))?;
+        .ok_or_else(|| bad_shape(WHAT, "max_queries must be an integer in 1..=256"))?;
     let max_image_edge = match obj.get("max_image_edge") {
         None | Some(Value::Null) => None,
         Some(e) => Some(
@@ -170,7 +191,7 @@ pub(crate) fn parse_info(v: &Value) -> Result<RegionInfo, RemoteError> {
                 .filter(|e| *e >= 64)
                 .and_then(|e| u32::try_from(e).ok())
                 .ok_or_else(|| {
-                    bad_shape(WHAT, "max_image_edge must be null or an integer >= 64", v)
+                    bad_shape(WHAT, "max_image_edge must be null or an integer >= 64")
                 })?,
         ),
     };
@@ -218,11 +239,11 @@ pub(crate) fn parse_locate(v: &Value) -> Result<RegionReply, RemoteError> {
     let model = obj
         .get("model")
         .and_then(Value::as_str)
-        .ok_or_else(|| bad_shape(WHAT, "missing model", v))?;
+        .ok_or_else(|| bad_shape(WHAT, "missing model"))?;
     let raw = obj
         .get("results")
         .and_then(Value::as_array)
-        .ok_or_else(|| bad_shape(WHAT, "missing results", v))?;
+        .ok_or_else(|| bad_shape(WHAT, "missing results"))?;
     let mut results = Vec::with_capacity(raw.len());
     let mut dropped_results = 0u32;
     let mut invalid_boxes = 0u32;

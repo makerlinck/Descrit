@@ -647,6 +647,9 @@ pub enum ProposalView {
         base_revision: u64,
         entries: Vec<NlEntryView>,
         signals: NlSignals,
+        /// 生成这条提议所用的提示词
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt: Option<PromptUseView>,
         created_at: Timestamp,
     },
     Items {
@@ -660,6 +663,17 @@ pub enum ProposalView {
         signals: ItemsSignals,
         created_at: Timestamp,
     },
+}
+
+/// 契约 `PromptUse`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PromptUseView {
+    pub preset: descrit_domain::prompt::PresetId,
+    /// 预设现在的名称；预设已被删除时为 None
+    pub name: Option<String>,
+    pub version: u32,
+    pub sha256: String,
+    pub prompt_version: String,
 }
 
 /// 契约 `ProposalList`。

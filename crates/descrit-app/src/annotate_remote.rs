@@ -10,16 +10,22 @@
 //! 5. 每项一个写事务（规则见 `write_annotation`）。
 //!
 //! 被中止的项不写结果、保持 pending：取消之后被跳过，关闭服务之后下次启动续跑，熔断之后重试时继续。
+//!
+//! 画面描述的提示词同样在每次开始执行时解析为具体的版本与正文，记入快照；预设已被删除时任务整体失败
+//! （prompt_not_found）。每项每个开始了调用的远程步骤都留下调用记录（docs/05 §6.5）：成功时与这一项的
+//! 提议在同一个写事务中写入（带这一步产生的提议），失败、被中止时与这一项的结果一起（或单独）在短事务中写入。
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use descrit_domain::prompt::desc::ReferenceOptions;
+use descrit_domain::prompt::{PromptPurpose, ResolvedPrompt};
 use descrit_domain::{
-    AnnotateRun, AssetId, AssetStatus, BaselineContent, DescriptionRunSpec, ErrorCode, GateResult,
-    ItemResult, ItemsSignals, Job, JobError, JobId, JobItem, JobStatus, MediaType, NlSignals,
-    ProposalKind, ReferenceSize, RegionQuerySignal, RegionRunSpec, TermCategory, covered_terms,
+    AnnotateRun, AssetId, AssetStatus, BaselineContent, CallId, CallOutcome, CallPrompt,
+    CallRecord, CallStep, DescriptionRunSpec, ErrorCode, GateResult, ItemResult, ItemsSignals, Job,
+    JobError, JobId, JobItem, JobStatus, MediaType, NlSignals, ProposalId, ProposalKind,
+    ReferenceSize, RegionQuerySignal, RegionRunSpec, TermCategory, Timestamp, covered_terms,
     split_disagreements,
 };
 use serde_json::json;
@@ -28,11 +34,12 @@ use crate::acquire::{
     Breaker, DescriptionDone, DescriptionRunCtx, RegionDone, RegionRunCtx, RemoteInputs,
     StepFailure, TaggerTerm, TermFacts, run_description, run_region,
 };
-use crate::annotate::{collect_tags, media_job_error, not_found_item, prepare_inputs};
+use crate::annotate::{Source, collect_tags, media_job_error, not_found_item, prepare_inputs};
 use crate::baseline::{canonical_json, load_content};
+use crate::prompts::resolve_prompt;
 use crate::vocabulary::Resolver;
 use crate::{
-    App, AppError, AppResult, Cancel, EndpointError, Event, ModelError, RemoteError, Step,
+    App, AppError, AppResult, CallLog, Cancel, EndpointError, Event, ModelError, RemoteError, Step,
     StepReport, TagCategory, TaggerOutput, TaggerSession,
 };
 
@@ -48,11 +55,11 @@ pub(crate) struct RegionRun {
     pub params_hash: String,
 }
 
-/// 画面描述运行的快照。
+/// 画面描述运行的快照（含开始执行时解析出的提示词，见 `ctx.prompt`）。
 pub(crate) struct DescriptionRun {
     pub spec: DescriptionRunSpec,
     pub ctx: DescriptionRunCtx,
-    /// 提议的 params_hash（含模型的结构化输出方式、图像长边上限与最大输出 token）
+    /// 提议的 params_hash（含提示词正文的 SHA-256、模型的结构化输出方式、图像长边上限与最大输出 token）
     pub params_hash: String,
 }
 
@@ -94,9 +101,13 @@ enum RemoteStep {
 
 impl RemoteStep {
     fn as_str(self) -> &'static str {
+        self.call_step().as_str()
+    }
+
+    fn call_step(self) -> CallStep {
         match self {
-            Self::Region => "region",
-            Self::Description => "description",
+            Self::Region => CallStep::Region,
+            Self::Description => CallStep::Description,
         }
     }
 
@@ -114,6 +125,16 @@ enum SessionStart {
     Failed(JobError),
     /// 读取 `/info` 时被取消或服务正在关闭：这一步什么都不做
     Interrupted,
+}
+
+/// 一个发出了请求的远程步骤（调用记录写入之前的部分）。
+struct StepCall {
+    step: RemoteStep,
+    started_at: Timestamp,
+    finished_at: Timestamp,
+    log: CallLog,
+    /// None 为成功
+    failure: Option<StepFailure>,
 }
 
 /// 一项的远程步骤都成功时的结果。
@@ -148,6 +169,7 @@ enum ItemState {
         ready: Box<ReadyItem>,
         outcome: RemoteOutcome,
         after_trip: bool,
+        calls: Vec<StepCall>,
     },
 }
 
@@ -193,10 +215,17 @@ pub(crate) fn nl_payload(run: &DescriptionRun, d: &DescriptionDone, signals: &Nl
             "output_tokens": u.output_tokens,
         })
     });
+    let prompt = &run.ctx.prompt;
     let value = json!({
         "signals": signals,
         "run": {
-            "prompt_version": descrit_domain::prompt::desc::PROMPT_VERSION,
+            "prompt_version": prompt.purpose.prompt_version(),
+            // 开始执行时解析出的预设、版本与正文的 SHA-256（不随预设之后的修改而变；名称在读取时补上）
+            "prompt": {
+                "preset": prompt.preset,
+                "version": prompt.version,
+                "sha256": prompt.sha256,
+            },
             "json_mode": run.ctx.json_mode,
             "nl_language": d.verdict,
             "calls": d.calls,
@@ -273,7 +302,7 @@ impl App {
         {
             return Ok(SessionStart::Ready(s.clone()));
         }
-        let (region_record, llm_record) = {
+        let (region_record, llm_record, prompt) = {
             let mut tx = self.ports.store.begin()?;
             let region_record = match region {
                 Some(r) => Some(tx.region_provider(r.name())?),
@@ -283,8 +312,30 @@ impl App {
                 Some(d) => Some(tx.llm_provider(d.names().0)?),
                 None => None,
             };
-            (region_record, llm_record)
+            // 提示词：跟随最新版本的取这时的最新版本；之后的修改与删除不影响本次执行
+            let prompt = match description {
+                Some(d) => {
+                    resolve_prompt(tx.as_mut(), PromptPurpose::AcquireDescription, &d.prompt)?
+                }
+                None => None,
+            };
+            (region_record, llm_record, prompt)
         };
+        if let Some(d) = description
+            && prompt.is_none()
+        {
+            return Ok(SessionStart::Failed(JobError::new(
+                ErrorCode::PromptNotFound,
+                format!(
+                    "prompt preset {}{} no longer exists",
+                    d.prompt.preset,
+                    d.prompt
+                        .version
+                        .map(|v| format!(" version {v}"))
+                        .unwrap_or_default()
+                ),
+            )));
+        }
         let llm_failed = |message: String| {
             let provider = description.map_or("", |d| d.provider.as_str());
             Ok(SessionStart::Failed(JobError::remote(
@@ -328,9 +379,11 @@ impl App {
                 };
                 concurrency.push(record.concurrency);
                 max_edge = max_edge.max(model.max_image_edge);
+                let prompt: ResolvedPrompt = prompt.expect("resolved above");
                 Some(DescriptionRun {
                     spec: spec.clone(),
                     params_hash: spec.params_hash(
+                        &prompt.sha256,
                         model.json_mode,
                         model.max_image_edge,
                         model.max_output_tokens,
@@ -349,6 +402,7 @@ impl App {
                             max_terms: spec.max_reference_terms as usize,
                         },
                         regions: spec.regions,
+                        prompt,
                     },
                 })
             }
@@ -597,9 +651,10 @@ impl App {
 
         // 4. 每项一个线程调用远程提供方；按完成的顺序判断熔断
         let mut tripped: Option<(RemoteStep, StepFailure)> = None;
-        let mut finished: Vec<Option<(RemoteOutcome, bool)>> = batch.iter().map(|_| None).collect();
+        let mut finished: Vec<Option<(RemoteOutcome, bool, Vec<StepCall>)>> =
+            batch.iter().map(|_| None).collect();
         {
-            let (done_tx, done_rx) = mpsc::channel::<(usize, RemoteOutcome)>();
+            let (done_tx, done_rx) = mpsc::channel::<(usize, RemoteOutcome, Vec<StepCall>)>();
             let facts = &facts;
             let session = &session;
             let batch = &batch;
@@ -611,24 +666,25 @@ impl App {
                     let done_tx = done_tx.clone();
                     let path = self.ports.cas.path(asset);
                     scope.spawn(move || {
-                        let outcome = self.remote_item(session, &path, ready, facts, cancel);
-                        let _ = done_tx.send((i, outcome));
+                        let (outcome, calls) =
+                            self.remote_item(session, &path, ready, facts, cancel);
+                        let _ = done_tx.send((i, outcome, calls));
                     });
                 }
                 drop(done_tx);
-                for (i, outcome) in done_rx {
+                for (i, outcome, calls) in done_rx {
                     let after_trip = tripped.is_some();
                     if !after_trip && let Some(trip) = record_outcome(session, &outcome) {
                         tripped = Some(trip);
                         // 中止在途的请求：这些项保持 pending，重试时继续
                         cancel.store(true, Ordering::SeqCst);
                     }
-                    finished[i] = Some((outcome, after_trip));
+                    finished[i] = Some((outcome, after_trip, calls));
                 }
             });
         }
         for ((_, _, state), done) in batch.iter_mut().zip(finished) {
-            let Some((outcome, after_trip)) = done else {
+            let Some((outcome, after_trip, calls)) = done else {
                 continue;
             };
             if let ItemState::Ready(ready) = std::mem::replace(state, ItemState::Interrupted) {
@@ -636,6 +692,7 @@ impl App {
                     ready,
                     outcome,
                     after_trip,
+                    calls,
                 };
             }
         }
@@ -644,6 +701,7 @@ impl App {
         let interrupted = tripped.is_some() || cancel.load(Ordering::SeqCst);
         let mut reports = Vec::new();
         for (item, asset, state) in batch {
+            let mut records = Vec::new();
             let result = match state {
                 ItemState::Gone => Some(not_found_item(&asset)),
                 ItemState::Failed(error) => Some(ItemResult::Failed(error)),
@@ -652,52 +710,60 @@ impl App {
                     ready,
                     outcome,
                     after_trip,
-                } => match outcome {
-                    RemoteOutcome::Media(error) => Some(ItemResult::Failed(error)),
-                    RemoteOutcome::Failed { step, failure } => item_failure(
-                        session.provider(step),
-                        step,
-                        failure,
-                        after_trip,
-                        interrupted,
-                    ),
-                    RemoteOutcome::Done(done) => {
-                        let remote = RemoteResults {
-                            region: session.region.as_ref().zip(done.region.as_ref()),
-                            description: session
-                                .description
-                                .as_ref()
-                                .zip(done.description.as_ref()),
-                        };
-                        match self.write_annotation(
-                            job.id,
-                            runs,
-                            &sessions,
-                            &ready.outputs,
-                            &item,
-                            &asset,
-                            &remote,
-                        ) {
-                            Ok(Step::Continue(report)) => {
-                                reports.push(report);
-                                None
+                    calls,
+                } => {
+                    records = calls
+                        .into_iter()
+                        .map(|c| self.call_record(&session, job.id, &item, &asset, c, interrupted))
+                        .collect();
+                    match outcome {
+                        RemoteOutcome::Media(error) => Some(ItemResult::Failed(error)),
+                        RemoteOutcome::Failed { step, failure } => item_failure(
+                            session.provider(step),
+                            step,
+                            failure,
+                            after_trip,
+                            interrupted,
+                        ),
+                        RemoteOutcome::Done(done) => {
+                            let remote = RemoteResults {
+                                region: session.region.as_ref().zip(done.region.as_ref()),
+                                description: session
+                                    .description
+                                    .as_ref()
+                                    .zip(done.description.as_ref()),
+                            };
+                            match self.write_annotation(
+                                job.id,
+                                runs,
+                                &sessions,
+                                &ready.outputs,
+                                &item,
+                                &asset,
+                                &remote,
+                            ) {
+                                // 调用记录（带上各步产生的提议）紧随其后写入
+                                Ok((step, written)) => {
+                                    if let Step::Continue(report) = step {
+                                        reports.push(report);
+                                    }
+                                    attach_proposals(&mut records, &written);
+                                    None
+                                }
+                                // 只取决于内容的校验失败（写事务已回滚）：这一项不可重试地失败
+                                Err(e @ (AppError::Invalid(_) | AppError::InvalidAt { .. })) => {
+                                    Some(ItemResult::Failed(JobError::new(
+                                        ErrorCode::InvalidRequest,
+                                        e.to_string(),
+                                    )))
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Ok(Step::Finished(_)) => None,
-                            // 只取决于内容的校验失败（写事务已回滚）：这一项不可重试地失败
-                            Err(e @ (AppError::Invalid(_) | AppError::InvalidAt { .. })) => {
-                                Some(ItemResult::Failed(JobError::new(
-                                    ErrorCode::InvalidRequest,
-                                    e.to_string(),
-                                )))
-                            }
-                            Err(e) => return Err(e),
                         }
                     }
-                },
+                }
             };
-            if let Some(result) = result {
-                self.finish_annotate_item(job.id, &item, result)?;
-            }
+            self.finish_remote_item(job.id, &item, result, &records)?;
         }
 
         let report = StepReport {
@@ -734,7 +800,8 @@ impl App {
         Ok(Step::Continue(report))
     }
 
-    /// 一项的远程步骤（在项的线程中执行，不碰数据库）。
+    /// 一项的远程步骤（在项的线程中执行，不碰数据库），以及发出了请求的各步的记录（一个请求都没有发出的一步，
+    /// 例如没有查询、排队时被取消、图像无法编码，不留记录）。
     fn remote_item(
         &self,
         session: &RemoteSession,
@@ -742,14 +809,15 @@ impl App {
         ready: &ReadyItem,
         facts: &HashMap<String, TermFacts>,
         cancel: &Cancel,
-    ) -> RemoteOutcome {
+    ) -> (RemoteOutcome, Vec<StepCall>) {
+        let mut calls = Vec::new();
         let image = match self
             .ports
             .decoder
             .decode_scaled(path, ready.media, session.max_edge)
         {
             Ok(img) => Arc::new(img),
-            Err(e) => return RemoteOutcome::Media(media_job_error(e)),
+            Err(e) => return (RemoteOutcome::Media(media_job_error(e)), calls),
         };
         let inputs = RemoteInputs {
             image: &image,
@@ -759,39 +827,174 @@ impl App {
             facts,
         };
         let region = match &session.region {
-            Some(r) => match run_region(self.ports.region.as_ref(), &r.ctx, &inputs, cancel) {
-                Ok(done) => Some(done),
-                Err(failure) => {
-                    return RemoteOutcome::Failed {
+            Some(r) => {
+                let started_at = self.ports.clock.now();
+                let mut log = CallLog::new();
+                let result = run_region(
+                    self.ports.region.as_ref(),
+                    &r.ctx,
+                    &inputs,
+                    &mut log,
+                    cancel,
+                );
+                if !log.attempts.is_empty() {
+                    calls.push(StepCall {
                         step: RemoteStep::Region,
-                        failure,
-                    };
+                        started_at,
+                        finished_at: self.ports.clock.now(),
+                        log,
+                        failure: result.as_ref().err().cloned(),
+                    });
                 }
-            },
+                match result {
+                    Ok(done) => Some(done),
+                    Err(failure) => {
+                        let outcome = RemoteOutcome::Failed {
+                            step: RemoteStep::Region,
+                            failure,
+                        };
+                        return (outcome, calls);
+                    }
+                }
+            }
             None => None,
         };
         let description = match &session.description {
-            Some(d) => match run_description(
-                self.ports.llm.as_ref(),
-                &d.ctx,
-                &inputs,
-                region.as_ref(),
-                cancel,
-            ) {
-                Ok(done) => Some(done),
-                Err(failure) => {
-                    return RemoteOutcome::Failed {
+            Some(d) => {
+                let started_at = self.ports.clock.now();
+                let mut log = CallLog::new();
+                let result = run_description(
+                    self.ports.llm.as_ref(),
+                    &d.ctx,
+                    &inputs,
+                    region.as_ref(),
+                    &mut log,
+                    cancel,
+                );
+                if !log.attempts.is_empty() {
+                    calls.push(StepCall {
                         step: RemoteStep::Description,
-                        failure,
-                    };
+                        started_at,
+                        finished_at: self.ports.clock.now(),
+                        log,
+                        failure: result.as_ref().err().cloned(),
+                    });
                 }
-            },
+                match result {
+                    Ok(done) => Some(done),
+                    Err(failure) => {
+                        let outcome = RemoteOutcome::Failed {
+                            step: RemoteStep::Description,
+                            failure,
+                        };
+                        return (outcome, calls);
+                    }
+                }
+            }
             None => None,
         };
-        RemoteOutcome::Done(Box::new(RemoteDone {
+        let done = RemoteOutcome::Done(Box::new(RemoteDone {
             region,
             description,
-        }))
+        }));
+        (done, calls)
+    }
+
+    /// 一步的调用记录（新的 call_id；提议在写入之前补上）。失败时带这一步的错误；被中止（`interrupted`：熔断或
+    /// 取消）的为 cancelled，没有中止却报告了中止的同 [`item_failure`] 按失败记录。
+    fn call_record(
+        &self,
+        session: &RemoteSession,
+        job: JobId,
+        item: &JobItem,
+        asset: &AssetId,
+        call: StepCall,
+        interrupted: bool,
+    ) -> CallRecord {
+        let provider = session.provider(call.step).to_string();
+        let (outcome, error) = match &call.failure {
+            None => (CallOutcome::Ok, None),
+            Some(StepFailure::Cancelled) if interrupted => (CallOutcome::Cancelled, None),
+            Some(f) => (
+                CallOutcome::Failed,
+                Some(step_error(&provider, call.step, f)),
+            ),
+        };
+        let (provider_version, params_hash, prompt) = match call.step {
+            RemoteStep::Region => {
+                let r = session.region.as_ref().expect("region run");
+                (r.ctx.info.provider_version(), r.params_hash.clone(), None)
+            }
+            RemoteStep::Description => {
+                let d = session.description.as_ref().expect("description run");
+                let p = &d.ctx.prompt;
+                let prompt = CallPrompt {
+                    preset: p.preset,
+                    version: p.version,
+                    sha256: p.sha256.clone(),
+                    prompt_version: p.purpose.prompt_version().to_string(),
+                    body_length: p.body.encode_utf16().count() as u32,
+                };
+                (
+                    d.ctx.provider_version.clone(),
+                    d.params_hash.clone(),
+                    Some(prompt),
+                )
+            }
+        };
+        let mut record = CallRecord {
+            call_id: CallId(self.ports.ids.ulid()),
+            asset_id: asset.clone(),
+            step: call.step.call_step(),
+            job_id: job,
+            item_key: item.key.clone(),
+            provider,
+            provider_version,
+            params_hash,
+            started_at: call.started_at,
+            finished_at: call.finished_at,
+            outcome,
+            error,
+            proposal_ids: Vec::new(),
+            prompt,
+            attempts: call.log.attempts,
+            images: call.log.images,
+            truncated: false,
+            decode_edge: session.max_edge,
+        };
+        record.enforce_limit();
+        record
+    }
+
+    /// 一项的结果（None 为保持 pending 或已与提议一起写入）与调用记录在一个短事务中写入；记录在事务之外编码。
+    fn finish_remote_item(
+        &self,
+        job_id: JobId,
+        item: &JobItem,
+        result: Option<ItemResult>,
+        calls: &[CallRecord],
+    ) -> AppResult<()> {
+        if result.is_none() && calls.is_empty() {
+            return Ok(());
+        }
+        let calls = calls
+            .iter()
+            .map(|c| self.ports.store.encode_call(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tx = self.ports.store.begin()?;
+        if let Some(result) = &result {
+            let mut job = tx
+                .job(job_id)?
+                .ok_or_else(|| AppError::NotFound(format!("job {job_id}")))?;
+            tx.set_item_result(job_id, &item.key, result)?;
+            job.record(result);
+            tx.update_job(&job)?;
+        }
+        for call in &calls {
+            tx.put_annotation_call(call)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 任务整体失败（开始执行时提供方不可用，或熔断）；清掉本次执行的快照。
@@ -807,6 +1010,21 @@ impl App {
         tx.commit()?;
         self.forget_remote_session(id);
         Ok(())
+    }
+}
+
+/// 写入的提议归到产生它的步骤的调用记录：区域一步带 items 提议，画面描述一步带 nl 提议与分歧的 tags 提议。
+fn attach_proposals(records: &mut [CallRecord], written: &[(Source, ProposalId)]) {
+    for record in records {
+        let source = match record.step {
+            CallStep::Region => Source::Region,
+            CallStep::Description => Source::Description,
+        };
+        record.proposal_ids = written
+            .iter()
+            .filter(|(s, _)| *s == source)
+            .map(|(_, id)| *id)
+            .collect();
     }
 }
 
@@ -860,23 +1078,32 @@ fn item_failure(
     after_trip: bool,
     interrupted: bool,
 ) -> Option<ItemResult> {
-    let failed = |code: ErrorCode, m: &str| {
-        Some(ItemResult::Failed(JobError::remote(
-            code,
-            provider,
-            format!("{} step failed: {m}", step.as_str()),
-        )))
-    };
+    let failed = |f: &StepFailure| Some(ItemResult::Failed(step_error(provider, step, f)));
     match failure {
         // 没有中止却报告了中止（适配器的问题）：按不可用失败，避免这一项一直 pending、任务反复执行
-        StepFailure::Cancelled if !interrupted => failed(
+        StepFailure::Cancelled if !interrupted => failed(&StepFailure::Cancelled),
+        StepFailure::Cancelled | StepFailure::Fatal(_) => None,
+        _ if after_trip => None,
+        f => failed(&f),
+    }
+}
+
+/// 一步失败时的错误（失败项与调用记录的 error；失败信息写明是哪一步）。
+fn step_error(provider: &str, step: RemoteStep, failure: &StepFailure) -> JobError {
+    let (code, m) = match failure {
+        StepFailure::Cancelled => (
             step.unavailable_code(),
             "the request was interrupted without a cancel request",
         ),
-        StepFailure::Cancelled | StepFailure::Fatal(_) => None,
-        _ if after_trip => None,
-        StepFailure::Unavailable(m) => failed(step.unavailable_code(), &m),
-        StepFailure::Invalid(m) => failed(ErrorCode::ProviderOutputInvalid, &m),
-        StepFailure::Refused(m) => failed(ErrorCode::ProviderRefused, &m),
-    }
+        StepFailure::Unavailable(m) | StepFailure::Fatal(m) => {
+            (step.unavailable_code(), m.as_str())
+        }
+        StepFailure::Invalid(m) => (ErrorCode::ProviderOutputInvalid, m.as_str()),
+        StepFailure::Refused(m) => (ErrorCode::ProviderRefused, m.as_str()),
+    };
+    JobError::remote(
+        code,
+        provider,
+        format!("{} step failed: {m}", step.as_str()),
+    )
 }

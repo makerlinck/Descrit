@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use descrit_app::{
-    App, Cancel, ChatReply, ChatRequest, Clock, EndpointPolicy, Event, EventSink, ExportRoot,
-    IdGen, ImportRoot, LlmClient, LlmEndpoint, ModelListing, Ports, RegionCall, RegionClient,
-    RegionEndpoint, RemoteError, RgbaImage, UnavailableKind,
+    App, CallLog, Cancel, ChatReply, ChatRequest, Clock, EndpointPolicy, Event, EventSink,
+    ExportRoot, IdGen, ImportRoot, LlmClient, LlmEndpoint, ModelListing, Ports, RegionCall,
+    RegionClient, RegionEndpoint, RemoteError, RgbaImage, UnavailableKind,
 };
 use descrit_domain::{RegionInfo, RegionQuery, Timestamp};
 use descrit_jobs::{JobSignal, Scheduler};
@@ -563,12 +563,22 @@ fn no_network() -> RemoteError {
 }
 
 impl LlmClient for NoNetwork {
-    fn chat(&self, _: &LlmEndpoint, _: &ChatRequest, _: &Cancel) -> Result<ChatReply, RemoteError> {
+    fn chat(
+        &self,
+        _: &LlmEndpoint,
+        _: &ChatRequest,
+        _: &mut CallLog,
+        _: &Cancel,
+    ) -> Result<ChatReply, RemoteError> {
         Err(no_network())
     }
 
     fn list_models(&self, _: &LlmEndpoint, _: &Cancel) -> Result<Vec<ModelListing>, RemoteError> {
         Err(no_network())
+    }
+
+    fn encode_image(&self, image: &RgbaImage, max_edge: u32) -> Result<Vec<u8>, RemoteError> {
+        descrit_llm::image::encode_jpeg(image, max_edge).map(|e| e.jpeg)
     }
 }
 
@@ -584,9 +594,14 @@ impl RegionClient for NoNetwork {
         _: u32,
         _: &[RegionQuery],
         _: u32,
+        _: &mut CallLog,
         _: &Cancel,
     ) -> Result<RegionCall, RemoteError> {
         Err(no_network())
+    }
+
+    fn encode_image(&self, image: &RgbaImage, max_edge: u32) -> Result<Vec<u8>, RemoteError> {
+        descrit_llm::image::encode_jpeg(image, max_edge).map(|e| e.jpeg)
     }
 }
 

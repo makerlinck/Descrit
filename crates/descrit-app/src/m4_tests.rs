@@ -686,7 +686,7 @@ mod acquire {
             vec!["alice", "1girl", "solo", "long_hair"]
         );
         assert!(signals.disagreements_outside_base.is_empty());
-        assert_eq!(payload["run"]["prompt_version"], "desc.v1");
+        assert_eq!(payload["run"]["prompt_version"], "desc.v2");
         let it = find(&ps, REGION, ProposalKind::Items);
         assert_eq!(it.status, ProposalStatus::Applied);
         assert_eq!(it.provider_version, "la-model@-");

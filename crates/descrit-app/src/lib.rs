@@ -6,6 +6,7 @@ mod annotate_remote;
 mod assets;
 mod baseline;
 mod batches;
+mod calls;
 mod collections;
 mod compile;
 mod dataset_ports;
@@ -35,6 +36,8 @@ mod m2b_unify_tests;
 mod m3_tests;
 #[cfg(test)]
 mod m4_tests;
+#[cfg(test)]
+mod m4b_tests;
 mod media;
 pub mod ml;
 mod models;
@@ -42,6 +45,7 @@ mod nl;
 mod patches;
 pub mod ports;
 mod profiles;
+mod prompts;
 mod proposals;
 mod providers;
 #[cfg(test)]
@@ -72,13 +76,15 @@ use descrit_domain::{
 };
 
 pub use annotate::{
-    AnnotateRequest, AnnotatorRun, DescriptionRunRequest, RegionRunRequest, RunRequest,
+    AnnotateRequest, AnnotatorRun, DescriptionRunRequest, PromptRefRequest, RegionRunRequest,
+    RunRequest,
 };
 pub use baseline::{
     BaselineCommitRequest, CommitResult, ProposalAcceptance, ProposalRejection, canonical_json,
     empty_document_json, sha256_hex,
 };
 pub use batches::{BatchCreate, STEP_MEMBERS};
+pub use calls::RegeneratedImage;
 pub use collections::CollectionChange;
 pub use compile::{
     Preview, PreviewRequest, PreviewSample, PreviewSource, STEP_ENTRIES as COMPILE_STEP_ENTRIES,
@@ -97,6 +103,7 @@ pub use ml::*;
 pub use models::{Annotator, ModelTest, ModelTestTag};
 pub use nl::nl_language;
 pub use ports::*;
+pub use prompts::{PromptPresetSummary, PromptPresetView};
 pub use providers::*;
 pub use references::{CsvOptions, ReferenceImport, ReferencePatch};
 pub use remote::*;
@@ -142,6 +149,8 @@ pub enum Event {
     LlmProvidersChanged,
     /// 区域提供方新建、修改、删除，或它们的状态变化
     RegionProvidersChanged,
+    /// 提示词预设新建、改名、删除或保存了新版本
+    PromptsChanged,
     /// 凭据新建、替换、删除，或引用它们的提供方变化
     CredentialsChanged,
 }

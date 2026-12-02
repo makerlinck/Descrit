@@ -13,10 +13,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaselineView, EntityRef, ItemEntryView, NlEntryView, ProposalList, ProposalView, Queries,
-    QueryError, QueryResult, RatingEntryView, RevisionDetail, RevisionPage, RevisionSummary,
-    SettingsView, TagEntryView, TermBrief, TermMatch, TermPage, TermResolutionItem, TermView,
-    cursor, data_err, references,
+    BaselineView, EntityRef, ItemEntryView, NlEntryView, PromptUseView, ProposalList, ProposalView,
+    Queries, QueryError, QueryResult, RatingEntryView, RevisionDetail, RevisionPage,
+    RevisionSummary, SettingsView, TagEntryView, TermBrief, TermMatch, TermPage,
+    TermResolutionItem, TermView, cursor, data_err, references,
 };
 
 pub const TERM_PAGE_DEFAULT: u32 = 20;
@@ -341,6 +341,28 @@ struct SignalsPayload<T> {
     signals: T,
 }
 
+/// nl 提议的 payload：信号与运行记录中的提示词。
+#[derive(Deserialize)]
+struct NlPayload {
+    signals: NlSignals,
+    #[serde(default)]
+    run: Option<NlRunPayload>,
+}
+
+#[derive(Deserialize)]
+struct NlRunPayload {
+    prompt_version: String,
+    #[serde(default)]
+    prompt: Option<NlPromptPayload>,
+}
+
+#[derive(Deserialize)]
+struct NlPromptPayload {
+    preset: descrit_domain::prompt::PresetId,
+    version: u32,
+    sha256: String,
+}
+
 /// proposals 表的一行（`PROPOSAL_VIEW_COLUMNS`），条目已解析。
 struct ProposalRow {
     proposal_id: ProposalId,
@@ -451,7 +473,11 @@ fn tag_categories(conn: &Connection, rows: &[ProposalRow]) -> QueryResult<TagCat
     Ok(TagCategories { library, provider })
 }
 
-fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<ProposalView> {
+fn proposal_view(
+    conn: &Connection,
+    row: ProposalRow,
+    categories: &TagCategories,
+) -> QueryResult<ProposalView> {
     let ProposalRow {
         proposal_id,
         asset_id,
@@ -549,9 +575,18 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
             })
         }
         Some(ProposalKind::Nl) => {
-            let signals = serde_json::from_str::<SignalsPayload<NlSignals>>(&payload)
-                .map_err(data_err)?
-                .signals;
+            let NlPayload { signals, run } =
+                serde_json::from_str::<NlPayload>(&payload).map_err(data_err)?;
+            let prompt = match run.and_then(|r| Some((r.prompt?, r.prompt_version))) {
+                Some((p, prompt_version)) => Some(PromptUseView {
+                    preset: p.preset,
+                    name: crate::calls::preset_name(conn, p.preset)?,
+                    version: p.version,
+                    sha256: p.sha256,
+                    prompt_version,
+                }),
+                None => None,
+            };
             let entries = entries
                 .into_iter()
                 .map(|e| {
@@ -576,6 +611,7 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
                 base_revision,
                 entries,
                 signals,
+                prompt,
                 created_at,
             })
         }
@@ -1087,7 +1123,7 @@ impl Queries {
             let categories = tag_categories(conn, &found)?;
             let items = found
                 .into_iter()
-                .map(|r| proposal_view(r, &categories))
+                .map(|r| proposal_view(conn, r, &categories))
                 .collect::<QueryResult<Vec<_>>>()?;
             Ok(Some(ProposalList { items }))
         })
@@ -1104,7 +1140,7 @@ impl Queries {
                 None => return Ok(None),
             };
             let categories = tag_categories(conn, std::slice::from_ref(&row))?;
-            proposal_view(row, &categories).map(Some)
+            proposal_view(conn, row, &categories).map(Some)
         })
     }
 

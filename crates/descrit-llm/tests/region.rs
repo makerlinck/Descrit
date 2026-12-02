@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use common::*;
-use descrit_app::{Limiter, RegionCall, RemoteError, UnavailableKind};
+use descrit_app::{CallLog, Limiter, RegionCall, RemoteError, UnavailableKind};
 use descrit_domain::{
     REGION_PROTOCOL, RegionBox, RegionInfo, RegionQuery, RegionQueryKind, RegionStatus,
 };
@@ -40,8 +40,15 @@ fn locate(
 ) -> Result<RegionCall, RemoteError> {
     let (c, _) = clients();
     let ep = region_endpoint(mock.url(behavior), None);
-    c.region
-        .locate(&ep, &scenario.image(200, 100), 64, &queries(), 4, &cancel())
+    c.region.locate(
+        &ep,
+        &scenario.image(200, 100),
+        64,
+        &queries(),
+        4,
+        &mut CallLog::new(),
+        &cancel(),
+    )
 }
 
 #[test]
@@ -235,7 +242,15 @@ fn provider_behaviours_are_classified_and_retried() {
         let (c, sleeper) = clients();
         let mut ep = region_endpoint(mock.url(b), None);
         ep.retry = retry;
-        let r = c.region.locate(&ep, &image, 64, &queries(), 4, &cancel());
+        let r = c.region.locate(
+            &ep,
+            &image,
+            64,
+            &queries(),
+            4,
+            &mut CallLog::new(),
+            &cancel(),
+        );
         (r, sleeper.waits())
     };
     let secs = Duration::from_secs;
@@ -289,7 +304,15 @@ fn provider_behaviours_are_classified_and_retried() {
     let mut ep = region_endpoint(mock.url(RegionBehavior::Slow), None);
     ep.timeout = Duration::from_millis(200);
     assert!(matches!(
-        c.region.locate(&ep, &image, 64, &queries(), 4, &cancel()),
+        c.region.locate(
+            &ep,
+            &image,
+            64,
+            &queries(),
+            4,
+            &mut CallLog::new(),
+            &cancel()
+        ),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Timeout,
             ..
@@ -298,7 +321,9 @@ fn provider_behaviours_are_classified_and_retried() {
     // 取消挂起的请求
     let ep = region_endpoint(mock.url(RegionBehavior::Hang), None);
     let (flag, setter) = cancel_after(Duration::from_millis(300));
-    let r = c.region.locate(&ep, &image, 64, &queries(), 4, &flag);
+    let r = c
+        .region
+        .locate(&ep, &image, 64, &queries(), 4, &mut CallLog::new(), &flag);
     let cancelled_at = setter.join().unwrap();
     assert_eq!(r.unwrap_err(), RemoteError::Cancelled);
     assert!(cancelled_at.elapsed() < Duration::from_secs(1));
@@ -325,6 +350,7 @@ fn region_concurrency_is_limited() {
                     64,
                     &queries(),
                     4,
+                    &mut CallLog::new(),
                     &cancel(),
                 )
             })
@@ -335,4 +361,94 @@ fn region_concurrency_is_limited() {
     }
     assert_eq!(mock.stats().max_in_flight(), 1);
     assert_eq!(mock.stats().count("/slow/locate"), 3);
+}
+
+/// 调用记录：请求体的 `image.data` 换成占位，换回之后与发出的字节相同；回复体按原文记下；不含凭据。
+#[test]
+fn locate_records_the_call() {
+    let mock = MockRegion::start_with(MockRegionOptions {
+        api_key: Some("rk-log-secret".into()),
+        ..MockRegionOptions::default()
+    })
+    .unwrap();
+    let (c, _) = clients();
+    let ep = region_endpoint(mock.base_url(), Some("rk-log-secret"));
+    let mut log = CallLog::new();
+    let image = RegionScenario::Default.image(200, 100);
+    c.region
+        .locate(&ep, &image, 64, &queries(), 4, &mut log, &cancel())
+        .unwrap();
+    assert_eq!(log.attempts.len(), 1);
+    let a = &log.attempts[0];
+    let sent = mock.stats().calls_to("/locate")[0].body.clone();
+    let sent_json: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+    let data = &sent_json["image"]["data"];
+    let restored = a.request.body.replace(r#"{"$image":0}"#, &data.to_string());
+    assert_eq!(restored.as_bytes(), sent.as_slice());
+    assert!(a.request.url.ends_with("/locate"));
+    assert_eq!(a.response.status, Some(200));
+    assert!(a.response.body.as_deref().unwrap().contains("\"results\""));
+    assert!(a.extracted.is_none(), "区域提供方没有提取的部分");
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(data.as_str().unwrap())
+        .unwrap();
+    assert_eq!(log.images.len(), 1);
+    assert_eq!(log.images[0].sha256, descrit_domain::sha256_of(&jpeg));
+    assert_eq!(
+        (
+            log.images[0].width,
+            log.images[0].height,
+            log.images[0].max_edge
+        ),
+        (64, 32, 64)
+    );
+    assert_eq!(c.region.encode_image(&image, 64).unwrap(), jpeg);
+    assert!(!format!("{log:?}").contains("rk-log-secret"));
+
+    // 失败（500，重试）同样记下每次尝试
+    let mut ep = region_endpoint(mock.url(RegionBehavior::ServerError), Some("rk-log-secret"));
+    ep.retry = true;
+    let mut log = CallLog::new();
+    assert!(
+        c.region
+            .locate(&ep, &image, 64, &queries(), 4, &mut log, &cancel())
+            .is_err()
+    );
+    assert_eq!(log.attempts.len(), 3);
+    assert!(log.attempts.iter().all(|a| a.response.status == Some(500)));
+    assert_eq!(log.images.len(), 1);
+}
+
+/// 区域提供方在错误回复中回显整个请求体与凭据（422）：记录的回复体与错误信息中都没有图像数据（base64）与凭据。
+#[test]
+fn echoed_request_bodies_are_replaced() {
+    const KEY: &str = "rk-echo-secret-0123456789";
+    let (c, _) = clients();
+    let image = RegionScenario::Default.image(200, 100);
+    let b64 = base64::engine::general_purpose::STANDARD
+        .encode(c.region.encode_image(&image, 64).unwrap());
+    let probe = &b64[..40];
+    let ep = region_endpoint(echo_server(422, 1), Some(KEY));
+    let mut log = CallLog::new();
+    let err = c
+        .region
+        .locate(&ep, &image, 64, &queries(), 4, &mut log, &cancel())
+        .unwrap_err();
+    let RemoteError::Rejected {
+        status: 422,
+        message,
+    } = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert!(
+        !message.contains(probe) && !message.contains(KEY) && message.contains(r#"{"$image":0}"#),
+        "{message}"
+    );
+    assert_eq!((log.attempts.len(), log.images.len()), (1, 1));
+    let body = log.attempts[0].response.body.as_deref().unwrap();
+    assert!(!body.contains(probe) && !body.contains(KEY), "{body}");
+    assert!(body.contains(r#""key":"***""#) && body.contains(r#""data":"{"$image":0}""#));
+    let text = format!("{log:?} {err:?}");
+    assert!(!text.contains(probe) && !text.contains(KEY));
 }

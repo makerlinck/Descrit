@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use descrit_domain::{
-    AnnotateCounts, AssetId, CompileCounts, ExportCounts, FetchProgress, ItemStatus, JobError,
-    JobId, JobKind, JobResult, JobStatus, ResourceClass, ReviewCounts, Timestamp, UnifyCounts,
-    retryable_item_error_sql,
+    AnnotateCounts, AssetId, CompileCounts, ErrorCode, ExportCounts, FetchProgress, ItemStatus,
+    JobError, JobId, JobKind, JobResult, JobStatus, ResourceClass, ReviewCounts, Timestamp,
+    UnifyCounts, retryable_item_error_sql,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
@@ -202,10 +202,13 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
                         .transpose()
                         .map_err(data_err)?;
                 }
-                // 与 App::retry_job 一致：整体失败的任务、被取消后可以续跑的任务（compile、export 与 annotate，
-                // 继续处理剩余的项），或含有可重试失败项的已结束任务
+                // 与 App::retry_job 一致：整体失败的任务（因提示词预设已被删除而失败的除外）、被取消后可以续跑的
+                // 任务（compile、export 与 annotate，继续处理剩余的项），或含有可重试失败项的已结束任务
                 view.retryable = match view.status {
-                    JobStatus::Failed => true,
+                    JobStatus::Failed => !view
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == ErrorCode::PromptNotFound),
                     JobStatus::Cancelled if view.kind.resumable_after_cancel() => true,
                     JobStatus::Done | JobStatus::Cancelled if view.progress.failed > 0 => {
                         has_retryable.query_row([&id], |r| r.get(0))?

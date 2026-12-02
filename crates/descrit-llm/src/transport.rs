@@ -8,20 +8,25 @@
 //!   `Rejected`；是否重试按 `Call::retryable`，`Call::should_retry_header` 为 true 时（Anthropic）响应头
 //!   `x-should-retry` 优先：为 `true` 时重试、为 `false` 时不重试（401、403 与 not_found 的状态除外）；
 //! - 取消标记传给 descrit-net（在途的请求数十毫秒内中止），退避的等待也随时响应取消；
-//! - 错误信息只含脱敏的 URL、状态与上游响应体的摘录（至多 1 KiB），摘录中出现的凭据明文替换为 `***`；
-//!   日志不记录请求头与请求体。
+//! - 错误信息只含脱敏的 URL、状态与上游响应体的摘录（至多 1 KiB）；摘录中回显的凭据明文替换为 `***`、发送的
+//!   图像数据替换为占位，先替换、后截断（[`Scrub`]）；日志不记录请求头与请求体；
+//! - 给出 [`Recorder`] 时，每次尝试（含传输重试）都追加到调用记录中：方法、脱敏的 URL、请求体的原文（图像已换成
+//!   占位）、状态或错误的说明、耗时与回复体（同样替换）。请求中的图像在第一次尝试时登记；一个请求都没有发出
+//!   （发出之前就被取消）时记录中什么都没有。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use descrit_app::{Cancel, Limiter, RemoteError, Secret, UnavailableKind};
+use descrit_app::{CallLog, Cancel, Limiter, RemoteError, SentImageRecord, UnavailableKind};
+use descrit_domain::CallRequest;
 use descrit_net::{
     Client, HeaderMap, HeaderValue, Limits, NetError, Origin, Policy, Request, Response, header,
     redact_url,
 };
 
 use crate::limiter::{Limiters, Permit};
+use crate::record::{self, Scrub};
 
 /// 响应体的上限：4 MiB。超出时立即中止，按无效的响应处理（`BadResponse`）。
 pub const MAX_RESPONSE_BYTES: u64 = 4 << 20;
@@ -73,8 +78,8 @@ pub(crate) struct Call<'a> {
     pub should_retry_header: bool,
     /// 归为 `NotFound` 的状态
     pub not_found: &'static [u16],
-    /// 错误信息中要替换为 `***` 的明文
-    pub secret: Option<&'a Secret>,
+    /// 错误信息与回复中回显的凭据与图像数据的替换
+    pub scrub: &'a Scrub,
 }
 
 /// 成功（2xx）的一次调用。
@@ -84,6 +89,15 @@ pub(crate) struct Success {
     pub latency: Duration,
     /// 尝试的次数
     pub attempts: u32,
+}
+
+/// 把每次尝试追加到调用记录中。
+pub(crate) struct Recorder<'a> {
+    pub log: &'a mut CallLog,
+    /// 请求体的原文（图像数据已换成占位）
+    pub body: String,
+    /// 请求中的图像（第一次尝试时登记）
+    pub images: Vec<SentImageRecord>,
 }
 
 /// 一次尝试的失败。
@@ -134,14 +148,17 @@ impl Transport {
         }
     }
 
-    /// 发出请求（含传输重试），返回 2xx 的响应；其余按模块文档分类为错误。
+    /// 发出请求（含传输重试），返回 2xx 的响应；其余按模块文档分类为错误。给出 `recorder` 时每次尝试都记入
+    /// 调用记录（成功与失败都是）。
     pub(crate) fn execute(
         &self,
         call: &Call<'_>,
         request: Request,
+        mut recorder: Option<&mut Recorder<'_>>,
         cancel: &Cancel,
     ) -> Result<Success, RemoteError> {
         let shown = redact_url(&request.url);
+        let method = request.method.to_string();
         let max_attempts = if call.retry {
             1 + BACKOFF.len() as u32
         } else {
@@ -161,11 +178,32 @@ impl Transport {
                 max_body: MAX_RESPONSE_BYTES,
             };
             req.cancel = Some(cancel.clone());
+            let started_at = record::now();
             let started = Instant::now();
             let outcome = self.net.send(req);
             let latency = started.elapsed();
+            let mut record_attempt =
+                |status: Option<u16>, error: Option<String>, body: Option<&[u8]>| {
+                    if let Some(r) = recorder.as_deref_mut() {
+                        if attempt == 1 {
+                            r.log.add_images(&r.images);
+                        }
+                        r.log.push(
+                            attempt == 1,
+                            started_at,
+                            CallRequest {
+                                method: method.clone(),
+                                url: shown.clone(),
+                                body: r.body.clone(),
+                            },
+                            record::response(status, error, latency, body, call.scrub),
+                            None,
+                        );
+                    }
+                };
             let failure = match outcome {
                 Ok(response) if response.is_success() => {
+                    record_attempt(Some(response.status), None, Some(&response.body));
                     tracing::debug!(
                         what = call.what,
                         url = %shown,
@@ -180,10 +218,18 @@ impl Transport {
                         attempts: attempt,
                     });
                 }
-                Ok(response) => classify_status(call, &shown, &response),
-                Err(e) => classify_net(e),
+                Ok(response) => {
+                    record_attempt(Some(response.status), None, Some(&response.body));
+                    classify_status(call, &shown, &response)
+                }
+                Err(e) => {
+                    let failure = classify_net(e);
+                    let shown_error = call.scrub.error(failure.error.clone()).to_string();
+                    record_attempt(None, Some(shown_error), None);
+                    failure
+                }
             };
-            let error = redact_error(failure.error, call.secret);
+            let error = call.scrub.error(failure.error);
             if error == RemoteError::Cancelled {
                 tracing::debug!(what = call.what, url = %shown, attempt, "remote call cancelled");
                 return Err(error);
@@ -255,7 +301,7 @@ pub(crate) fn secret_header(value: String) -> Result<HeaderValue, RemoteError> {
 
 fn classify_status(call: &Call<'_>, shown: &str, response: &Response) -> Failure {
     let status = response.status;
-    let excerpt = response.excerpt();
+    let (excerpt, _) = call.scrub.excerpt(&response.body, Response::EXCERPT_LIMIT);
     let excerpt = excerpt.trim();
     let message = if excerpt.is_empty() {
         format!("HTTP {status} from {shown}")
@@ -352,58 +398,23 @@ pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Durati
     Some(when.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
-/// 把文本中出现的凭据明文替换为 `***`。
-pub(crate) fn redact_secret(text: &str, secret: Option<&Secret>) -> String {
-    match secret.map(Secret::expose) {
-        Some(plain) if !plain.is_empty() && text.contains(plain) => text.replace(plain, "***"),
-        _ => text.to_string(),
-    }
+/// 去掉开头的 BOM（U+FEFF 的 UTF-8 字节）。
+pub(crate) fn strip_bom(body: &[u8]) -> &[u8] {
+    body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body)
 }
 
-/// 错误信息中出现的凭据明文替换为 `***`。
-pub(crate) fn redact_error(error: RemoteError, secret: Option<&Secret>) -> RemoteError {
-    let r = |m: String| redact_secret(&m, secret);
-    match error {
-        RemoteError::Unavailable {
-            kind,
-            status,
-            message,
-        } => RemoteError::Unavailable {
-            kind,
-            status,
-            message: r(message),
-        },
-        RemoteError::Auth { status, message } => RemoteError::Auth {
-            status,
-            message: r(message),
-        },
-        RemoteError::NotFound { status, message } => RemoteError::NotFound {
-            status,
-            message: r(message),
-        },
-        RemoteError::Rejected { status, message } => RemoteError::Rejected {
-            status,
-            message: r(message),
-        },
-        RemoteError::BadResponse(message) => RemoteError::BadResponse(r(message)),
-        RemoteError::ProtocolUnsupported(message) => RemoteError::ProtocolUnsupported(r(message)),
-        RemoteError::Cancelled => RemoteError::Cancelled,
-    }
-}
-
-/// 响应体按 UTF-8 解码（无效的字节替换为 U+FFFD）后解析为 JSON。
+/// 响应体按 UTF-8 解码（无效的字节替换为 U+FFFD）后解析为 JSON。无效时错误信息带响应开头的摘录（至多 200 个
+/// 字符，回显的凭据与图像数据先替换、后截断）。
 pub(crate) fn parse_json_body(
     what: &str,
     body: &[u8],
-    secret: Option<&Secret>,
+    scrub: &Scrub,
 ) -> Result<serde_json::Value, RemoteError> {
-    let text = String::from_utf8_lossy(body);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    serde_json::from_str(text).map_err(|e| {
-        let head: String = text.chars().take(200).collect();
-        RemoteError::BadResponse(redact_secret(
-            &format!("{what}: the response is not valid JSON ({e}): {head}"),
-            secret,
+    let text = String::from_utf8_lossy(strip_bom(body));
+    serde_json::from_str(&text).map_err(|e| {
+        RemoteError::BadResponse(format!(
+            "{what}: the response is not valid JSON ({e}): {}",
+            scrub.head(strip_bom(body), 200)
         ))
     })
 }
@@ -411,6 +422,7 @@ pub(crate) fn parse_json_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use descrit_app::Secret;
 
     fn headers(value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -441,13 +453,10 @@ mod tests {
     #[test]
     fn secrets_are_redacted_from_errors() {
         let secret = Secret::new("sk-plain");
-        let e = redact_error(
-            RemoteError::Auth {
-                status: 401,
-                message: "bad key sk-plain (sk-plain)".into(),
-            },
-            Some(&secret),
-        );
+        let e = Scrub::new(Some(&secret)).error(RemoteError::Auth {
+            status: 401,
+            message: "bad key sk-plain (sk-plain)".into(),
+        });
         assert_eq!(
             e,
             RemoteError::Auth {
@@ -455,8 +464,47 @@ mod tests {
                 message: "bad key *** (***)".into()
             }
         );
-        assert_eq!(redact_secret("abc", Some(&Secret::new(""))), "abc");
-        assert_eq!(redact_secret("abc", None), "abc");
+        assert_eq!(Scrub::new(Some(&Secret::new(""))).text("abc"), "abc");
+        assert_eq!(Scrub::new(None).text("abc"), "abc");
+    }
+
+    /// 错误信息中的摘录：先替换、后截断，跨过 1 KiB 边界的凭据不留下一部分明文。
+    #[test]
+    fn excerpts_are_redacted_before_they_are_cut() {
+        let secret = Secret::new("sk-straddling-0123456789");
+        let scrub = Scrub::new(Some(&secret));
+        let call = Call {
+            what: "test",
+            timeout: Duration::from_secs(1),
+            retry: false,
+            retryable: &[],
+            should_retry_header: false,
+            not_found: &[],
+            scrub: &scrub,
+        };
+        let mut body = vec![b'x'; Response::EXCERPT_LIMIT - 10];
+        body.extend_from_slice(b"sk-straddling-0123456789");
+        let f = classify_status(
+            &call,
+            "http://h/x",
+            &Response {
+                status: 422,
+                headers: HeaderMap::new(),
+                body: body.clone(),
+            },
+        );
+        let RemoteError::Rejected { message, .. } = f.error else {
+            panic!("{:?}", f.error);
+        };
+        assert!(message.ends_with("x***"), "{message}");
+        assert!(!message.contains("sk-"));
+        // 解析失败的摘录（200 个字符）同样
+        let mut body = vec![b'x'; 190];
+        body.extend_from_slice(b"sk-straddling-0123456789");
+        let RemoteError::BadResponse(m) = parse_json_body("t", &body, &scrub).unwrap_err() else {
+            panic!();
+        };
+        assert!(m.ends_with("x***") && !m.contains("sk-"), "{m}");
     }
 
     #[test]
@@ -468,7 +516,7 @@ mod tests {
             retryable: &[408, 429, 500, 529],
             should_retry_header: false,
             not_found: &[404, 405],
-            secret: None,
+            scrub: &Scrub::default(),
         };
         let resp = |status| Response {
             status,
@@ -557,7 +605,7 @@ mod tests {
             retryable: crate::anthropic::RETRYABLE,
             should_retry_header: true,
             not_found: &[404],
-            secret: None,
+            scrub: &Scrub::default(),
         };
         let resp = |status, value: Option<&'static str>| {
             let mut headers = HeaderMap::new();
@@ -659,9 +707,10 @@ mod tests {
 
     #[test]
     fn json_bodies_are_decoded_leniently() {
-        let v = parse_json_body("t", b"\xef\xbb\xbf{\"a\":\"x\xffy\"}", None).unwrap();
+        let v = parse_json_body("t", b"\xef\xbb\xbf{\"a\":\"x\xffy\"}", &Scrub::default()).unwrap();
         assert_eq!(v["a"], "x\u{fffd}y");
-        let e = parse_json_body("t", b"not json sk-1", Some(&Secret::new("sk-1"))).unwrap_err();
+        let scrub = Scrub::new(Some(&Secret::new("sk-1")));
+        let e = parse_json_body("t", b"not json sk-1", &scrub).unwrap_err();
         match e {
             RemoteError::BadResponse(m) => assert!(m.contains("***") && !m.contains("sk-1")),
             other => panic!("{other:?}"),

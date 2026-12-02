@@ -13,6 +13,7 @@ base64.workspace = true
 descrit-app.workspace = true
 descrit-domain.workspace = true
 dunce.workspace = true
+flate2.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
 ring.workspace = true

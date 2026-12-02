@@ -3,6 +3,7 @@
 mod annotation;
 mod assets;
 mod batches;
+mod calls;
 mod collections;
 mod compare;
 mod cursor;
@@ -28,6 +29,10 @@ pub use annotation::{
     TERM_SUGGEST_MAX, TermListQuery, TermSort,
 };
 pub use batches::{BATCH_PAGE_DEFAULT, BATCH_PAGE_MAX, MEMBER_PAGE_DEFAULT, MEMBER_PAGE_MAX};
+pub use calls::{
+    CallPromptView, CallRecordView, CallSummaryList, CallSummaryView, JobItemCallList,
+    JobItemCallState, JobItemCallStepView,
+};
 pub use compare::*;
 pub use datasets::*;
 pub use entities::{ENTITY_PAGE_DEFAULT, ENTITY_PAGE_MAX};

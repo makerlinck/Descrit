@@ -7,8 +7,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use descrit_app::{
     AnnotateRequest, AnnotatorRun, AutofillPatch, DescriptionRunRequest, ManifestSource,
-    ModelRegistry, NlGatePatch, RegionRunRequest, RunRequest, SettingsPatch, TagCategory,
-    catalog_items,
+    ModelRegistry, NlGatePatch, PromptRefRequest, RegionRunRequest, RunRequest, SettingsPatch,
+    TagCategory, catalog_items,
 };
 use descrit_domain::{
     AssetId, ExecutionProvider, JobId, ModelProblem, PROVIDER_WD14, ProposalKind, Rating,
@@ -83,7 +83,18 @@ pub enum RunBody {
         references: Option<ReferencesBody>,
         #[serde(default)]
         max_reference_terms: Option<u32>,
+        #[serde(default)]
+        prompt: Option<PromptRefBody>,
     },
+}
+
+/// 契约 `PromptRef`（预设与版本是否存在由用例校验）。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptRefBody {
+    preset: String,
+    #[serde(default)]
+    version: Option<i64>,
 }
 
 /// 契约 `RegionRun.queries`。
@@ -152,6 +163,7 @@ fn run_request(r: RunBody) -> AnnotatorRun {
             provider,
             references,
             max_reference_terms,
+            prompt,
         } => {
             let r = references.unwrap_or_default();
             AnnotatorRun::Description(DescriptionRunRequest {
@@ -161,6 +173,10 @@ fn run_request(r: RunBody) -> AnnotatorRun {
                 other_general: r.other_general,
                 regions: r.regions,
                 max_reference_terms,
+                prompt: prompt.map(|p| PromptRefRequest {
+                    preset: p.preset,
+                    version: p.version,
+                }),
             })
         }
     }

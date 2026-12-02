@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 descrit-domain.workspace = true
+flate2.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

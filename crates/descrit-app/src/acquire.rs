@@ -5,20 +5,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use descrit_domain::prompt::ResolvedPrompt;
 use descrit_domain::prompt::desc::{
     self, DescriptionProblem, ParsedDescription, ReferenceCandidate, ReferenceOptions,
     ReferenceTerm,
 };
 use descrit_domain::{
-    BaselineContent, BaselineItem, JsonMode, LinkDrops, LinkRefs, LocalizableTerm, NlLink,
-    NlVerdict, QueryPlan, ReferenceSize, RegionInfo, RegionOutcome, RegionQueryKind, SurfaceTerm,
-    TermCategory, align_links, default_localizable, order_localizable_terms, plan_region_queries,
-    process_region_reply, surface_links,
+    BaselineContent, BaselineItem, JsonMode, LinkDrops, LinkRefs, LlmReplyVerdict, LocalizableTerm,
+    NlLink, NlVerdict, QueryPlan, ReferenceSize, RegionInfo, RegionOutcome, RegionQueryKind,
+    SurfaceTerm, TermCategory, align_links, default_localizable, order_localizable_terms,
+    plan_region_queries, process_region_reply, surface_links,
 };
 
 use crate::{
-    Cancel, ChatMessage, ChatReply, ChatRequest, Finish, LlmClient, LlmEndpoint, OutputSchema,
-    Part, RegionClient, RegionEndpoint, RemoteError, RgbaImage, Role, SentImage, Usage,
+    CallLog, Cancel, ChatMessage, ChatReply, ChatRequest, Finish, LlmClient, LlmEndpoint,
+    OutputSchema, Part, RegionClient, RegionEndpoint, RemoteError, RgbaImage, Role, SentImage,
+    Usage,
 };
 
 /// 词条在参考中需要的信息（资源库词条从词表读出；不是资源库词条的 tagger 结果按 tagger 的分类）。
@@ -170,10 +172,12 @@ fn localizable_terms(inputs: &RemoteInputs<'_>) -> Vec<String> {
     order_localizable_terms(&terms)
 }
 
+/// 区域定位：没有查询时不发出请求（`log` 不变）；否则这次 `locate` 的每次尝试记入 `log`。
 pub(crate) fn run_region(
     client: &dyn RegionClient,
     ctx: &RegionRunCtx,
     inputs: &RemoteInputs<'_>,
+    log: &mut CallLog,
     cancel: &Cancel,
 ) -> Result<RegionDone, StepFailure> {
     let terms = if ctx.localizable_terms {
@@ -216,6 +220,7 @@ pub(crate) fn run_region(
             ctx.max_image_edge,
             &queries,
             ctx.max_boxes_per_query,
+            log,
             cancel,
         )
         .map_err(from_remote)?;
@@ -254,6 +259,8 @@ pub(crate) struct DescriptionRunCtx {
     pub max_image_edge: u32,
     pub references: ReferenceOptions,
     pub regions: bool,
+    /// 开始执行时解析出的提示词（system 消息为它的正文加上输出约定）
+    pub prompt: ResolvedPrompt,
 }
 
 /// 画面描述的结果（门槛与是否自动填入在写入时按当时的设置与基准判断）。
@@ -290,6 +297,17 @@ fn region_items(base: &BaselineContent, region: Option<&RegionDone>) -> Vec<Base
     items
 }
 
+/// 回复无效的原因在调用记录中的解析结论。
+fn problem_verdict(problem: DescriptionProblem) -> LlmReplyVerdict {
+    match problem {
+        DescriptionProblem::Truncated => LlmReplyVerdict::Truncated,
+        DescriptionProblem::NotJson => LlmReplyVerdict::NotJson,
+        DescriptionProblem::NlMissing => LlmReplyVerdict::NlMissing,
+        DescriptionProblem::TooLong => LlmReplyVerdict::TooLong,
+        DescriptionProblem::NotEnglish => LlmReplyVerdict::NotEnglish,
+    }
+}
+
 /// 一次回复是否可用；不可用时给出追问的原因。
 fn check_reply(reply: &ChatReply) -> Result<(ParsedDescription, NlVerdict), DescriptionProblem> {
     if reply.finish == Finish::Truncated {
@@ -303,11 +321,13 @@ fn check_reply(reply: &ChatReply) -> Result<(ParsedDescription, NlVerdict), Desc
     Ok((parsed, verdict))
 }
 
+/// 画面描述：每次对话（含修复轮）的每次尝试记入 `log`，每个回复的解析结论在判断之后填入。
 pub(crate) fn run_description(
     client: &dyn LlmClient,
     ctx: &DescriptionRunCtx,
     inputs: &RemoteInputs<'_>,
     region: Option<&RegionDone>,
+    log: &mut CallLog,
     cancel: &Cancel,
 ) -> Result<DescriptionDone, StepFailure> {
     let candidates = inputs.candidates();
@@ -330,7 +350,7 @@ pub(crate) fn run_description(
     let mut messages = vec![
         ChatMessage {
             role: Role::System,
-            parts: vec![Part::Text(desc::system_prompt().into())],
+            parts: vec![Part::Text(ctx.prompt.system_message())],
         },
         ChatMessage {
             role: Role::User,
@@ -359,18 +379,27 @@ pub(crate) fn run_description(
     let mut sent_images = Vec::new();
     let mut repaired = None;
     let (reply, parsed, verdict) = loop {
+        if repaired.is_some() {
+            log.next_is_repair();
+        }
         let reply = client
-            .chat(&ctx.endpoint, &request(messages.clone()), cancel)
+            .chat(&ctx.endpoint, &request(messages.clone()), log, cancel)
             .map_err(from_remote)?;
         calls += 1;
         attempts += reply.attempts;
         sent_images.extend(reply.sent_images.iter().copied());
         if reply.finish == Finish::Refused {
+            log.set_verdict(LlmReplyVerdict::Refused);
             return Err(StepFailure::Refused(
                 "the model refused to describe the image".into(),
             ));
         }
-        match check_reply(&reply) {
+        let checked = check_reply(&reply);
+        log.set_verdict(match &checked {
+            Ok(_) => LlmReplyVerdict::Ok,
+            Err(problem) => problem_verdict(*problem),
+        });
+        match checked {
             Ok((parsed, verdict)) => break (reply, parsed, verdict),
             Err(problem) if repaired.is_none() => {
                 repaired = Some(problem);
@@ -512,9 +541,12 @@ mod tests {
     };
 
     use super::*;
+    use crate::testing_remote::{FakeOutcome, fake_attempts};
     use crate::{ModelListing, RegionCall};
+    use descrit_domain::prompt::{PromptPurpose, PromptVersion};
+    use descrit_domain::{CallAttemptKind, CallExtraction};
 
-    /// 按顺序返回预设回复的假 LLM，记录收到的请求。
+    /// 按顺序返回预设回复的假 LLM，记录收到的请求；每次对话记一次尝试（回复带提取的正文）。
     struct ScriptedLlm {
         replies: Mutex<Vec<Result<ChatReply, RemoteError>>>,
         requests: Mutex<Vec<ChatRequest>>,
@@ -534,14 +566,39 @@ mod tests {
             &self,
             _ep: &LlmEndpoint,
             req: &ChatRequest,
+            log: &mut CallLog,
             _cancel: &Cancel,
         ) -> Result<ChatReply, RemoteError> {
             self.requests.lock().unwrap().push(req.clone());
-            self.replies
+            let r = self
+                .replies
                 .lock()
                 .unwrap()
                 .pop()
-                .expect("no more scripted replies")
+                .expect("no more scripted replies");
+            let outcome = match &r {
+                Ok(reply) => FakeOutcome::Ok {
+                    attempts: reply.attempts,
+                    body: reply.content.clone(),
+                    extracted: Some(CallExtraction::new(
+                        Some(reply.content.clone()),
+                        None,
+                        None,
+                        None,
+                        LlmReplyVerdict::Ok,
+                    )),
+                },
+                Err(e) => FakeOutcome::Err(e),
+            };
+            fake_attempts(
+                log,
+                false,
+                "http://127.0.0.1:9/v1/chat/completions",
+                "{}",
+                &[],
+                outcome,
+            );
+            r
         }
 
         fn list_models(
@@ -550,6 +607,22 @@ mod tests {
             _cancel: &Cancel,
         ) -> Result<Vec<ModelListing>, RemoteError> {
             Ok(Vec::new())
+        }
+
+        fn encode_image(&self, _image: &RgbaImage, _max_edge: u32) -> Result<Vec<u8>, RemoteError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// 内置预设的正文。
+    fn builtin_prompt() -> ResolvedPrompt {
+        let v = PromptVersion::builtin(PromptPurpose::AcquireDescription);
+        ResolvedPrompt {
+            purpose: PromptPurpose::AcquireDescription,
+            preset: PromptPurpose::AcquireDescription.builtin(),
+            version: v.version,
+            body: v.body,
+            sha256: v.sha256,
         }
     }
 
@@ -582,6 +655,7 @@ mod tests {
             _max_edge: u32,
             queries: &[RegionQuery],
             _max: u32,
+            _log: &mut CallLog,
             _cancel: &Cancel,
         ) -> Result<RegionCall, RemoteError> {
             self.1.lock().unwrap().push(queries.to_vec());
@@ -595,6 +669,10 @@ mod tests {
                 latency: Duration::from_millis(3),
                 attempts: 1,
             })
+        }
+
+        fn encode_image(&self, _image: &RgbaImage, _max_edge: u32) -> Result<Vec<u8>, RemoteError> {
+            Ok(Vec::new())
         }
     }
 
@@ -658,6 +736,7 @@ mod tests {
                 max_terms: 48,
             },
             regions: true,
+            prompt: builtin_prompt(),
         }
     }
 
@@ -703,14 +782,22 @@ mod tests {
             facts: &facts,
         };
         let llm = ScriptedLlm::new(vec![reply(GOOD, Finish::Stop)]);
+        let mut log = CallLog::new();
         let done = run_description(
             &llm,
             &llm_ctx(JsonMode::JsonSchema),
             &inputs,
             None,
+            &mut log,
             &cancel(),
         )
         .unwrap();
+        assert_eq!(log.attempts.len(), 1);
+        assert_eq!(log.attempts[0].kind, CallAttemptKind::Initial);
+        assert_eq!(
+            log.attempts[0].extracted.as_ref().unwrap().verdict,
+            LlmReplyVerdict::Ok
+        );
         assert_eq!(
             done.reference_terms,
             ["alice", "red_umbrella", "long_hair"],
@@ -761,6 +848,31 @@ mod tests {
         let req = &llm.requests.lock().unwrap()[0];
         assert!(req.schema.is_some());
         assert_eq!(req.messages.len(), 2);
+        // system 消息：内置正文、一个换行与输出约定（与拆分之前的 desc.v1 逐字节相同）
+        let Part::Text(system) = &req.messages[0].parts[0] else {
+            panic!()
+        };
+        assert_eq!(*system, desc::system_message(desc::BUILTIN_BODY));
+        // 用户预设的正文替换输出约定之前的部分
+        let custom = ResolvedPrompt {
+            body: "Describe the picture briefly.".into(),
+            ..builtin_prompt()
+        };
+        let llm = ScriptedLlm::new(vec![reply(GOOD, Finish::Stop)]);
+        let ctx = DescriptionRunCtx {
+            prompt: custom,
+            ..llm_ctx(JsonMode::JsonSchema)
+        };
+        run_description(&llm, &ctx, &inputs, None, &mut CallLog::new(), &cancel()).unwrap();
+        let Part::Text(system) = &llm.requests.lock().unwrap()[0].messages[0].parts[0].clone()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            *system,
+            format!("Describe the picture briefly.\n{}", desc::OUTPUT_CONTRACT)
+        );
+        let req = &llm.requests.lock().unwrap()[0];
         let Part::Text(text) = &req.messages[1].parts[1] else {
             panic!()
         };
@@ -790,11 +902,32 @@ mod tests {
             reply("{\"nl\": \"A gi", Finish::Truncated),
             reply(GOOD, Finish::Stop),
         ]);
-        let done =
-            run_description(&llm, &llm_ctx(JsonMode::None), &inputs, None, &cancel()).unwrap();
+        let mut log = CallLog::new();
+        let done = run_description(
+            &llm,
+            &llm_ctx(JsonMode::None),
+            &inputs,
+            None,
+            &mut log,
+            &cancel(),
+        )
+        .unwrap();
         assert_eq!(
             (done.calls, done.repaired),
             (2, Some(DescriptionProblem::Truncated))
+        );
+        // 调用记录：第一次 initial（截断），修复轮 repair（可用）
+        let shown: Vec<_> = log
+            .attempts
+            .iter()
+            .map(|a| (a.kind, a.extracted.as_ref().unwrap().verdict))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (CallAttemptKind::Initial, LlmReplyVerdict::Truncated),
+                (CallAttemptKind::Repair, LlmReplyVerdict::Ok)
+            ]
         );
         let reqs = llm.requests.lock().unwrap();
         assert!(reqs[0].schema.is_none());
@@ -803,7 +936,7 @@ mod tests {
         let Part::Text(t) = &last.parts[0] else {
             panic!()
         };
-        assert!(t.contains("your reply was cut off; keep it under 120 words"));
+        assert!(t.contains("your reply was cut off; keep it shorter"));
         assert_eq!(reqs[1].messages[2].role, Role::Assistant);
         drop(reqs);
 
@@ -813,14 +946,25 @@ mod tests {
             reply(zh, Finish::Stop),
             reply("not json", Finish::Stop),
         ]);
+        let mut log = CallLog::new();
         let err = run_description(
             &llm,
             &llm_ctx(JsonMode::JsonObject),
             &inputs,
             None,
+            &mut log,
             &cancel(),
         )
         .unwrap_err();
+        let verdicts: Vec<_> = log
+            .attempts
+            .iter()
+            .map(|a| a.extracted.as_ref().unwrap().verdict)
+            .collect();
+        assert_eq!(
+            verdicts,
+            [LlmReplyVerdict::NotEnglish, LlmReplyVerdict::NotJson]
+        );
         assert!(
             matches!(&err, StepFailure::Invalid(m) if m.contains("not_json")),
             "{err:?}"
@@ -834,8 +978,15 @@ mod tests {
 
         // 回复的文字为空（只有推理内容）：修复轮不带 assistant 消息
         let llm = ScriptedLlm::new(vec![reply(" \n", Finish::Stop), reply(GOOD, Finish::Stop)]);
-        let done =
-            run_description(&llm, &llm_ctx(JsonMode::None), &inputs, None, &cancel()).unwrap();
+        let done = run_description(
+            &llm,
+            &llm_ctx(JsonMode::None),
+            &inputs,
+            None,
+            &mut CallLog::new(),
+            &cancel(),
+        )
+        .unwrap();
         assert_eq!(
             (done.calls, done.repaired),
             (2, Some(DescriptionProblem::NotJson))
@@ -847,10 +998,22 @@ mod tests {
 
         // 拒绝回答与传输错误
         let llm = ScriptedLlm::new(vec![reply("", Finish::Refused)]);
+        let mut log = CallLog::new();
         assert!(matches!(
-            run_description(&llm, &llm_ctx(JsonMode::None), &inputs, None, &cancel()),
+            run_description(
+                &llm,
+                &llm_ctx(JsonMode::None),
+                &inputs,
+                None,
+                &mut log,
+                &cancel()
+            ),
             Err(StepFailure::Refused(_))
         ));
+        assert_eq!(
+            log.attempts[0].extracted.as_ref().unwrap().verdict,
+            LlmReplyVerdict::Refused
+        );
         for (e, want) in [
             (
                 RemoteError::Auth {
@@ -878,8 +1041,15 @@ mod tests {
             (RemoteError::Cancelled, "cancelled"),
         ] {
             let llm = ScriptedLlm::new(vec![Err(e)]);
-            let got = run_description(&llm, &llm_ctx(JsonMode::None), &inputs, None, &cancel())
-                .unwrap_err();
+            let got = run_description(
+                &llm,
+                &llm_ctx(JsonMode::None),
+                &inputs,
+                None,
+                &mut CallLog::new(),
+                &cancel(),
+            )
+            .unwrap_err();
             let kind = match got {
                 StepFailure::Fatal(_) => "fatal",
                 StepFailure::Unavailable(_) => "unavailable",
@@ -970,7 +1140,7 @@ mod tests {
             localizable_terms: true,
             max_boxes_per_query: 4,
         };
-        let done = run_region(&region, &ctx, &inputs, &cancel()).unwrap();
+        let done = run_region(&region, &ctx, &inputs, &mut CallLog::new(), &cancel()).unwrap();
         let sent: Vec<String> = region.1.lock().unwrap()[0]
             .iter()
             .map(|q| q.text.clone())
@@ -995,6 +1165,7 @@ mod tests {
             &llm_ctx(JsonMode::None),
             &inputs,
             Some(&done),
+            &mut CallLog::new(),
             &cancel(),
         )
         .unwrap();
@@ -1008,7 +1179,7 @@ mod tests {
         }
         let failing = FixedRegion(bad, Mutex::new(Vec::new()));
         assert!(matches!(
-            run_region(&failing, &ctx, &inputs, &cancel()),
+            run_region(&failing, &ctx, &inputs, &mut CallLog::new(), &cancel()),
             Err(StepFailure::Invalid(_))
         ));
         // 没有查询：不发请求
@@ -1017,7 +1188,7 @@ mod tests {
             localizable_terms: false,
             ..ctx
         };
-        let d = run_region(&none, &quiet, &inputs, &cancel()).unwrap();
+        let d = run_region(&none, &quiet, &inputs, &mut CallLog::new(), &cancel()).unwrap();
         assert!(d.sent_image.is_none() && d.outcome.entries.is_empty());
         assert!(none.1.lock().unwrap().is_empty());
     }

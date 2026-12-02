@@ -19,9 +19,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    App, AppError, AppResult, ChatMessage, ChatRequest, ConflictDetails, Event, Finish, Limiter,
-    LlmEndpoint, ModelListing, OutputSchema, Part, RegionEndpoint, RemoteError, RgbaImage, Role,
-    Secret, Tx, UnavailableKind, read_autofill,
+    App, AppError, AppResult, CallLog, ChatMessage, ChatRequest, ConflictDetails, Event, Finish,
+    Limiter, LlmEndpoint, ModelListing, OutputSchema, Part, RegionEndpoint, RemoteError, RgbaImage,
+    Role, Secret, Tx, UnavailableKind, read_autofill,
 };
 
 // ---------- 记录 ----------
@@ -928,6 +928,8 @@ impl App {
                     model.max_output_tokens,
                     model.max_image_edge,
                 ),
+                // 测试不保存调用记录
+                &mut CallLog::new(),
                 &cancel,
             )
         };
@@ -1169,6 +1171,7 @@ impl App {
             edge,
             std::slice::from_ref(&query),
             1,
+            &mut CallLog::new(),
             &cancel,
         ) {
             Ok(call) => match call.reply.results.iter().find(|r| r.id == query.id) {

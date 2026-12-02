@@ -21,6 +21,7 @@ base64.workspace = true
 # Retry-After 的 HTTP 日期形式
 httpdate.workspace = true
 image.workspace = true
+memchr.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 

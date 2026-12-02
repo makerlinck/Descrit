@@ -66,6 +66,8 @@ enum WireEvent {
     LlmProvidersChanged,
     #[serde(rename = "region_providers.changed")]
     RegionProvidersChanged,
+    #[serde(rename = "prompts.changed")]
+    PromptsChanged,
     #[serde(rename = "credentials.changed")]
     CredentialsChanged,
 }
@@ -119,6 +121,7 @@ async fn wire(s: &ApiState, event: Event) -> ApiResult<Option<WireEvent>> {
         Event::ProfilesChanged(profile_ids) => WireEvent::ProfilesChanged { profile_ids },
         Event::LlmProvidersChanged => WireEvent::LlmProvidersChanged,
         Event::RegionProvidersChanged => WireEvent::RegionProvidersChanged,
+        Event::PromptsChanged => WireEvent::PromptsChanged,
         Event::CredentialsChanged => WireEvent::CredentialsChanged,
     }))
 }

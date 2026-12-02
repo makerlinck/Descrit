@@ -28,6 +28,16 @@ pub type StoreResult<T> = Result<T, StoreError>;
 pub trait Store: Send + Sync {
     /// 开始写事务。未调用 [`Tx::commit`] 就丢弃时回滚。
     fn begin(&self) -> StoreResult<Box<dyn Tx + '_>>;
+
+    /// 把调用记录编码为保存的形式（压缩等）。在写事务之外调用，不访问数据库。
+    fn encode_call(&self, record: &descrit_domain::CallRecord) -> StoreResult<EncodedCall>;
+}
+
+/// 编码好的调用记录（[`Store::encode_call`]）：摘要与保存的正文（格式由存储决定）。
+#[derive(Clone, Debug)]
+pub struct EncodedCall {
+    pub summary: descrit_domain::CallSummary,
+    pub body: Vec<u8>,
 }
 
 /// 词条（存储行）。
@@ -646,6 +656,55 @@ pub trait Tx: crate::DatasetTx {
     fn region_provider(&mut self, name: &str) -> StoreResult<Option<crate::RegionProviderRecord>>;
     fn put_region_provider(&mut self, provider: &crate::RegionProviderRecord) -> StoreResult<()>;
     fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool>;
+
+    // ---------- 提示词预设（只有用户预设；内置预设来自程序） ----------
+    /// 一种用途的用户预设（None 为全部），按用途、名称升序。
+    fn prompt_presets(
+        &mut self,
+        purpose: Option<descrit_domain::prompt::PromptPurpose>,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptPreset>>;
+    fn prompt_preset(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptPreset>>;
+    /// 新建或更新（名称与 updated_at）。名称的唯一性由调用方先检查。
+    fn put_prompt_preset(
+        &mut self,
+        preset: &descrit_domain::prompt::PromptPreset,
+    ) -> StoreResult<()>;
+    /// 连同全部版本删除；不存在时返回 false。
+    fn delete_prompt_preset(&mut self, id: descrit_domain::UserPresetId) -> StoreResult<bool>;
+    /// 全部版本，按版本号降序。
+    fn prompt_versions(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptVersion>>;
+    /// 最新版本（预设不存在时为 None）。
+    fn latest_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>>;
+    fn prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: u32,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>>;
+    /// 追加一个版本（`created_at` 必须有值）。
+    fn insert_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: &descrit_domain::prompt::PromptVersion,
+    ) -> StoreResult<()>;
+
+    // ---------- 调用记录 ----------
+    /// 写入资源一步的调用记录，整条替换这一步之前的记录（每个资源每步只保留最近一次）。替换别的任务项的记录时，
+    /// 记下被替换的（任务、任务项、步骤）与替换它的任务，之前指向被替换的记录所属任务的条目改为指向这个任务。
+    /// 资源已被清除（资源行不存在）时什么都不写。
+    fn put_annotation_call(&mut self, call: &EncodedCall) -> StoreResult<()>;
+    fn annotation_call(
+        &mut self,
+        id: descrit_domain::CallId,
+    ) -> StoreResult<Option<descrit_domain::CallRecord>>;
 }
 
 /// 任务项的状态（`Tx::item_states`）。

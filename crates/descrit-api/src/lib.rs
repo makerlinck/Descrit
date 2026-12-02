@@ -5,6 +5,7 @@ mod assets;
 mod auth;
 mod baselines;
 mod builds;
+mod calls;
 mod collections;
 mod datasets;
 mod entities;
@@ -17,6 +18,7 @@ mod issues;
 mod jobs;
 mod media;
 mod profiles;
+mod prompts;
 mod providers;
 mod references;
 mod review_batches;
@@ -171,6 +173,10 @@ pub fn router(state: ApiState) -> Router {
             get(jobs::get_one).delete(jobs::remove),
         )
         .route("/api/jobs/{job_id}/items", get(jobs::items))
+        .route(
+            "/api/jobs/{job_id}/items/{item_key}/calls",
+            get(calls::job_item),
+        )
         .route("/api/jobs/{job_id}/cancel", post(jobs::cancel))
         .route("/api/jobs/{job_id}/retry", post(jobs::retry))
         .route("/api/terms", get(terms::list).post(terms::create))
@@ -246,6 +252,26 @@ pub fn router(state: ApiState) -> Router {
             "/api/region/providers/{name}",
             put(providers::put_region).delete(providers::delete_region),
         )
+        .route(
+            "/api/prompts/purposes",
+            get(prompts::purposes)
+                .patch(prompts::not_a_preset)
+                .delete(prompts::not_a_preset),
+        )
+        .route("/api/prompts", get(prompts::list).post(prompts::create))
+        .route(
+            "/api/prompts/{preset_id}",
+            get(prompts::get_one)
+                .patch(prompts::patch_one)
+                .delete(prompts::delete_one),
+        )
+        .route(
+            "/api/prompts/{preset_id}/versions",
+            post(prompts::save_version),
+        )
+        .route("/api/assets/{asset_id}/calls", get(calls::asset))
+        .route("/api/calls/{call_id}", get(calls::get_one))
+        .route("/api/calls/{call_id}/images/{index}", get(calls::image))
         .route("/api/credentials", get(providers::list_credentials))
         .route(
             "/api/credentials/{name}",

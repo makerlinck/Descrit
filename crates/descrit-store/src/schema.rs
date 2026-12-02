@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。schema 改变时递增，旧库直接删除重建。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// 数据库文件名（位于数据目录下）。
 pub const DB_FILE: &str = "descrit.sqlite";
@@ -784,6 +784,53 @@ CREATE TABLE region_providers (
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
 ) WITHOUT ROWID;
+
+-- ---------- 提示词预设（M4b） ----------
+-- 只有用户预设；内置预设来自程序
+CREATE TABLE prompt_presets (
+  id          TEXT PRIMARY KEY,              -- ULID
+  purpose     TEXT NOT NULL,                 -- 'acquire.description'
+  name        TEXT NOT NULL,                 -- 同一用途中唯一（含内置预设的名称，由应用层检查）
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,                 -- 改名或保存新版本时更新
+  UNIQUE (purpose, name)
+) WITHOUT ROWID;
+-- 删除预设时一并删除；版本不能单独删除
+CREATE TABLE prompt_versions (
+  preset_id    TEXT NOT NULL REFERENCES prompt_presets(id),
+  n            INTEGER NOT NULL CHECK (n >= 1),  -- 从 1 起递增，不可变
+  body         TEXT NOT NULL,                    -- 规范化之后的正文
+  body_sha256  TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (preset_id, n)
+) WITHOUT ROWID;
+
+-- ---------- 调用记录（M4b） ----------
+-- 每个资源的每个远程步骤只保留最近一次；资源被清除时一并删除，任务被移除不影响
+CREATE TABLE annotation_calls (
+  asset_id    TEXT NOT NULL REFERENCES assets(asset_id),
+  step        TEXT NOT NULL CHECK (step IN ('region','description')),
+  call_id     TEXT NOT NULL UNIQUE,          -- ULID，每次写入新生成
+  job_id      TEXT NOT NULL,                 -- 不引用 jobs：任务被移除后记录保留
+  item_key    TEXT NOT NULL,
+  provider    TEXT NOT NULL,
+  started_at  TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('ok','failed','cancelled')),
+  summary     TEXT NOT NULL,                 -- 摘要（未压缩的 JSON），列表接口只读它
+  body        BLOB NOT NULL,                 -- deflate 压缩的完整记录（JSON）
+  PRIMARY KEY (asset_id, step)
+);
+-- 被替换的记录：(任务, 任务项, 步骤) 的记录被哪个任务的记录替换（之后再被替换时改为最新的）
+CREATE TABLE annotation_call_replacements (
+  job_id      TEXT NOT NULL,
+  item_key    TEXT NOT NULL,
+  step        TEXT NOT NULL,
+  asset_id    TEXT NOT NULL REFERENCES assets(asset_id),
+  replaced_by TEXT NOT NULL,
+  PRIMARY KEY (job_id, item_key, step)
+);
+-- 替换时改写指向被替换任务的条目、清除资源时删除，都按资源与步骤查找
+CREATE INDEX annotation_call_replacements_asset ON annotation_call_replacements (asset_id, step);
 
 -- ---------- 计数的增量维护 ----------
 CREATE TRIGGER baseline_terms_usage_add AFTER INSERT ON baseline_terms BEGIN

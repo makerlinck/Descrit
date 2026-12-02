@@ -206,6 +206,8 @@ pub enum ErrorCode {
     ProviderOutputInvalid,
     /// 模型拒绝回答，或远程提供方以其它 4xx 拒绝请求
     ProviderRefused,
+    /// 标注任务开始执行时，画面描述引用的提示词预设已被删除（任务整体失败，不可重试）
+    PromptNotFound,
     Internal,
 }
 
@@ -252,6 +254,7 @@ impl ErrorCode {
             Self::RegionUnavailable => "region_unavailable",
             Self::ProviderOutputInvalid => "provider_output_invalid",
             Self::ProviderRefused => "provider_refused",
+            Self::PromptNotFound => "prompt_not_found",
             Self::Internal => "internal",
         }
     }
@@ -786,11 +789,20 @@ impl Job {
         }
     }
 
-    /// 重试：有失败项的已结束任务、整体失败的任务，或被取消的 compile 与 export 任务（继续处理剩余的项）。
-    /// 调用方负责把失败项（以及被取消的 compile / export 任务跳过的项）置回 pending。
+    /// 整体失败可以重试：因提示词预设已被删除（prompt_not_found）而失败的不行（契约 `Job.retryable`）。
+    pub fn retryable_failure(&self) -> bool {
+        !self
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == ErrorCode::PromptNotFound)
+    }
+
+    /// 重试：有失败项的已结束任务、整体失败的任务（因 prompt_not_found 失败的除外），或被取消的 compile 与
+    /// export 任务（继续处理剩余的项）。调用方负责把失败项（以及被取消的 compile / export 任务跳过的项）置回 pending。
     pub fn retry(&mut self) -> Result<(), DomainError> {
         let allowed = match self.status {
-            JobStatus::Failed => true,
+            // 预设已被删除：重试的结果不会改变
+            JobStatus::Failed => self.retryable_failure(),
             JobStatus::Cancelled if self.kind().resumable_after_cancel() => true,
             JobStatus::Done | JobStatus::Cancelled => self.failed > 0,
             JobStatus::Queued | JobStatus::Running => false,
@@ -1094,6 +1106,17 @@ mod tests {
         j.retry().unwrap();
         assert_eq!(j.status, JobStatus::Queued);
         assert!(j.error.is_none());
+
+        // 提示词预设已被删除：整体失败不可重试
+        let mut j = job();
+        j.start(t(1)).unwrap();
+        j.fail(
+            JobError::new(ErrorCode::PromptNotFound, "preset deleted"),
+            t(2),
+        );
+        assert!(!j.retryable_failure());
+        assert!(j.retry().is_err());
+        assert_eq!(j.status, JobStatus::Failed);
     }
 
     #[test]

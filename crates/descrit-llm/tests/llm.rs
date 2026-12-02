@@ -1,5 +1,5 @@
 //! LLM 客户端对 mock 的往返：两种协议的请求形态、回复的解析、错误的分类、传输重试与 Retry-After、
-//! 取消、并发上限与列出模型。
+//! 取消、并发上限、列出模型与调用记录。
 
 mod common;
 
@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use descrit_app::{
-    ChatMessage, Finish, Limiter, ModelListing, Part, RemoteError, Role, UnavailableKind,
+    CallLog, ChatMessage, Finish, Limiter, ModelListing, Part, RemoteError, Role, UnavailableKind,
 };
-use descrit_domain::{JsonMode, LlmProtocol};
-use descrit_llm::mock::{LlmBehavior, LlmScenario, MockLlm, MockLlmOptions};
+use descrit_domain::{CallAttemptKind, JsonMode, LlmProtocol, LlmReplyVerdict, sha256_of};
+use descrit_llm::mock::{LlmBehavior, LlmScenario, MOCK_REASONING, MockLlm, MockLlmOptions};
 use descrit_llm::{ANTHROPIC_VERSION, RemoteClients};
 use serde_json::{Value, json};
 
@@ -60,7 +60,10 @@ fn openai_round_trip() {
         JsonMode::JsonSchema,
         Some(LlmScenario::Default.image(64, 48)),
     );
-    let reply = c.llm.chat(&ep, &req, &cancel()).unwrap();
+    let reply = c
+        .llm
+        .chat(&ep, &req, &mut CallLog::new(), &cancel())
+        .unwrap();
     assert_eq!(reply.finish, Finish::Stop);
     assert_eq!(reply.attempts, 1);
     assert_eq!(
@@ -128,7 +131,10 @@ fn anthropic_round_trip() {
         JsonMode::JsonSchema,
         Some(LlmScenario::Default.image(40, 80)),
     );
-    let reply = c.llm.chat(&ep, &req, &cancel()).unwrap();
+    let reply = c
+        .llm
+        .chat(&ep, &req, &mut CallLog::new(), &cancel())
+        .unwrap();
     // 两个 text 块拼接，thinking 块忽略
     assert_eq!(
         serde_json::from_str::<Value>(&reply.content).unwrap(),
@@ -190,7 +196,10 @@ fn images_come_before_text_for_anthropic_and_keep_their_order_for_openai() {
         },
     ];
     let ep = endpoint(&mock, LlmProtocol::Anthropic, None);
-    let reply = c.llm.chat(&ep, &req, &cancel()).unwrap();
+    let reply = c
+        .llm
+        .chat(&ep, &req, &mut CallLog::new(), &cancel())
+        .unwrap();
     let sizes: Vec<_> = reply
         .sent_images
         .iter()
@@ -209,7 +218,9 @@ fn images_come_before_text_for_anthropic_and_keep_their_order_for_openai() {
     assert!(body.get("output_config").is_none());
 
     let ep = endpoint(&mock, LlmProtocol::OpenAi, None);
-    c.llm.chat(&ep, &req, &cancel()).unwrap();
+    c.llm
+        .chat(&ep, &req, &mut CallLog::new(), &cancel())
+        .unwrap();
     let body = mock.stats().calls_to(OPENAI_CHAT)[0].json().unwrap();
     let types: Vec<&str> = body["messages"][1]["content"]
         .as_array()
@@ -231,6 +242,7 @@ fn json_modes_select_the_right_fields() {
         .chat(
             &ep,
             &chat_request("m", JsonMode::JsonObject, None),
+            &mut CallLog::new(),
             &cancel(),
         )
         .unwrap();
@@ -242,6 +254,7 @@ fn json_modes_select_the_right_fields() {
         .chat(
             &ep,
             &chat_request("m", JsonMode::JsonObject, None),
+            &mut CallLog::new(),
             &cancel(),
         )
         .unwrap();
@@ -265,7 +278,12 @@ fn root_base_urls_work_for_both_protocols() {
     let anthropic = llm_endpoint(LlmProtocol::Anthropic, mock.base_url(), None);
     for ep in [&openai, &anthropic] {
         c.llm
-            .chat(ep, &chat_request("m", JsonMode::None, None), &cancel())
+            .chat(
+                ep,
+                &chat_request("m", JsonMode::None, None),
+                &mut CallLog::new(),
+                &cancel(),
+            )
             .unwrap();
         let ids: Vec<String> = c
             .llm
@@ -291,6 +309,7 @@ fn truncation_and_refusal_are_detected() {
                 .chat(
                     &ep,
                     &chat_request(model, JsonMode::JsonSchema, None),
+                    &mut CallLog::new(),
                     &cancel(),
                 )
                 .unwrap()
@@ -318,6 +337,7 @@ fn statuses_are_classified() {
         c.llm.chat(
             &ep,
             &chat_request(model, JsonMode::JsonSchema, None),
+            &mut CallLog::new(),
             &cancel(),
         )
     };
@@ -378,6 +398,7 @@ fn statuses_are_classified() {
     let r = c.llm.chat(
         &ep,
         &chat_request(LlmBehavior::NoJsonMode.model(), JsonMode::None, None),
+        &mut CallLog::new(),
         &cancel(),
     );
     assert!(r.is_ok());
@@ -409,7 +430,9 @@ fn retryable_failures_are_retried_with_backoff() {
     let (c, sleeper) = clients();
     let mut ep = endpoint(&mock, LlmProtocol::OpenAi, None);
     let req = chat_request(LlmBehavior::ServerError.model(), JsonMode::None, None);
-    let r = c.llm.chat(retrying(&mut ep), &req, &cancel());
+    let r = c
+        .llm
+        .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel());
     assert!(matches!(
         r,
         Err(RemoteError::Unavailable {
@@ -429,7 +452,8 @@ fn retryable_failures_are_retried_with_backoff() {
     let mut ep = endpoint(&mock, LlmProtocol::Anthropic, None);
     let req = chat_request(LlmBehavior::Overloaded.model(), JsonMode::None, None);
     assert!(matches!(
-        c.llm.chat(retrying(&mut ep), &req, &cancel()),
+        c.llm
+            .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Server,
             status: Some(529),
@@ -442,7 +466,8 @@ fn retryable_failures_are_retried_with_backoff() {
     let mut ep = endpoint(&mock, LlmProtocol::OpenAi, None);
     mock.reset();
     assert!(matches!(
-        c.llm.chat(retrying(&mut ep), &req, &cancel()),
+        c.llm
+            .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             status: Some(529),
             ..
@@ -460,6 +485,7 @@ fn retryable_failures_are_retried_with_backoff() {
             let r = c.llm.chat(
                 retrying(&mut ep),
                 &chat_request("m", JsonMode::None, None),
+                &mut CallLog::new(),
                 &cancel(),
             );
             assert!(
@@ -477,6 +503,7 @@ fn retryable_failures_are_retried_with_backoff() {
     let _ = c.llm.chat(
         retrying(&mut ep),
         &chat_request("m", JsonMode::None, None),
+        &mut CallLog::new(),
         &cancel(),
     );
     assert_eq!(mock.stats().total(), 1);
@@ -491,7 +518,10 @@ fn retry_after_is_honoured_and_capped() {
         let (c, sleeper) = clients();
         let mut ep = endpoint(&mock, protocol, None);
         let req = chat_request(LlmBehavior::RateLimitedOnce.model(), JsonMode::None, None);
-        let reply = c.llm.chat(retrying(&mut ep), &req, &cancel()).unwrap();
+        let reply = c
+            .llm
+            .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel())
+            .unwrap();
         assert_eq!(reply.attempts, 2);
         assert_eq!(sleeper.waits(), [Duration::from_secs(3)]);
         assert_eq!(mock.stats().total(), 2);
@@ -500,7 +530,7 @@ fn retry_after_is_honoured_and_capped() {
         let (c, sleeper) = clients();
         let req = chat_request(LlmBehavior::RateLimited.model(), JsonMode::None, None);
         assert!(matches!(
-            c.llm.chat(&ep, &req, &cancel()),
+            c.llm.chat(&ep, &req, &mut CallLog::new(), &cancel()),
             Err(RemoteError::Unavailable {
                 kind: UnavailableKind::RateLimited,
                 status: Some(429),
@@ -518,7 +548,7 @@ fn retry_after_is_honoured_and_capped() {
     let ep = endpoint(&mock, LlmProtocol::OpenAi, None);
     let req = chat_request(LlmBehavior::RateLimitedOnce.model(), JsonMode::None, None);
     assert!(matches!(
-        c.llm.chat(&ep, &req, &cancel()),
+        c.llm.chat(&ep, &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::RateLimited,
             ..
@@ -541,7 +571,7 @@ fn transport_failures_are_classified() {
     );
     let req = chat_request("m", JsonMode::None, None);
     assert!(matches!(
-        c.llm.chat(&ep, &req, &cancel()),
+        c.llm.chat(&ep, &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Connect,
             status: None,
@@ -550,7 +580,8 @@ fn transport_failures_are_classified() {
     ));
     assert!(sleeper.waits().is_empty());
     assert!(matches!(
-        c.llm.chat(retrying(&mut ep), &req, &cancel()),
+        c.llm
+            .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Connect,
             ..
@@ -569,7 +600,8 @@ fn transport_failures_are_classified() {
         None,
     );
     assert!(matches!(
-        c.llm.chat(retrying(&mut ep), &req, &cancel()),
+        c.llm
+            .chat(retrying(&mut ep), &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Blocked,
             ..
@@ -584,7 +616,7 @@ fn transport_failures_are_classified() {
     ep.timeout = Duration::from_millis(200);
     let req = chat_request(LlmBehavior::Slow.model(), JsonMode::None, None);
     assert!(matches!(
-        c.llm.chat(&ep, &req, &cancel()),
+        c.llm.chat(&ep, &req, &mut CallLog::new(), &cancel()),
         Err(RemoteError::Unavailable {
             kind: UnavailableKind::Timeout,
             ..
@@ -604,14 +636,18 @@ fn local_rejections_send_nothing() {
             max_edge: 64,
         });
         assert!(matches!(
-            c.llm.chat(&ep, &req, &cancel()),
+            c.llm.chat(&ep, &req, &mut CallLog::new(), &cancel()),
             Err(RemoteError::Rejected { status: 0, .. })
         ));
         // 凭据中有换行
         let ep = endpoint(&mock, protocol, Some("sk-bad\nkey"));
         assert!(matches!(
-            c.llm
-                .chat(&ep, &chat_request("m", JsonMode::None, None), &cancel()),
+            c.llm.chat(
+                &ep,
+                &chat_request("m", JsonMode::None, None),
+                &mut CallLog::new(),
+                &cancel()
+            ),
             Err(RemoteError::Auth { status: 0, .. })
         ));
     }
@@ -628,7 +664,12 @@ fn cancelling_stops_in_flight_requests_and_backoff() {
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         c.llm
-            .chat(&ep, &chat_request("m", JsonMode::None, None), &flag)
+            .chat(
+                &ep,
+                &chat_request("m", JsonMode::None, None),
+                &mut CallLog::new(),
+                &flag
+            )
             .unwrap_err(),
         RemoteError::Cancelled
     );
@@ -641,6 +682,7 @@ fn cancelling_stops_in_flight_requests_and_backoff() {
         let r = c.llm.chat(
             &ep,
             &chat_request(LlmBehavior::Hang.model(), JsonMode::None, None),
+            &mut CallLog::new(),
             &flag,
         );
         let cancelled_at = setter.join().unwrap();
@@ -656,6 +698,7 @@ fn cancelling_stops_in_flight_requests_and_backoff() {
     let r = c.llm.chat(
         retrying(&mut ep),
         &chat_request(LlmBehavior::ServerError.model(), JsonMode::None, None),
+        &mut CallLog::new(),
         &flag,
     );
     let cancelled_at = setter.join().unwrap();
@@ -681,6 +724,7 @@ fn queued_requests_respond_to_cancel() {
             c.llm.chat(
                 &ep,
                 &chat_request(LlmBehavior::Hang.model(), JsonMode::None, None),
+                &mut CallLog::new(),
                 &flag,
             )
         })
@@ -691,19 +735,33 @@ fn queued_requests_respond_to_cancel() {
         thread::sleep(Duration::from_millis(5));
     }
     let (flag, setter) = cancel_after(Duration::from_millis(300));
-    let r = c
-        .llm
-        .chat(&ep, &chat_request("m", JsonMode::None, None), &flag);
+    let mut log = CallLog::new();
+    let r = c.llm.chat(
+        &ep,
+        &chat_request(
+            "m",
+            JsonMode::None,
+            Some(LlmScenario::Default.image(16, 16)),
+        ),
+        &mut log,
+        &flag,
+    );
     let cancelled_at = setter.join().unwrap();
     assert_eq!(r.unwrap_err(), RemoteError::Cancelled);
     assert!(cancelled_at.elapsed() < Duration::from_secs(1));
-    // 排队的请求没有到达 mock
+    // 排队的请求没有到达 mock；调用记录中什么都没有（图像在发出第一次尝试时才登记）
     assert_eq!(mock.stats().total(), 1);
+    assert!(log.attempts.is_empty() && log.images.is_empty(), "{log:?}");
     holder_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(holder.join().unwrap().unwrap_err(), RemoteError::Cancelled);
     // 许可已归还
     c.llm
-        .chat(&ep, &chat_request("m", JsonMode::None, None), &cancel())
+        .chat(
+            &ep,
+            &chat_request("m", JsonMode::None, None),
+            &mut CallLog::new(),
+            &cancel(),
+        )
         .unwrap();
 }
 
@@ -725,6 +783,7 @@ fn concurrency_is_limited_per_provider() {
                     c.llm.chat(
                         &ep,
                         &chat_request(LlmBehavior::Slow.model(), JsonMode::None, None),
+                        &mut CallLog::new(),
                         &cancel(),
                     )
                 })
@@ -804,6 +863,7 @@ fn reply_for(c: &RemoteClients, mock: &MockLlm, protocol: LlmProtocol, s: LlmSce
         .chat(
             &ep,
             &chat_request("mock/default", JsonMode::JsonSchema, Some(s.image(32, 32))),
+            &mut CallLog::new(),
             &cancel(),
         )
         .unwrap()
@@ -851,7 +911,10 @@ fn fix_on_repair_is_valid_in_the_repair_round() {
             JsonMode::None,
             Some(LlmScenario::FixOnRepair.image(16, 16)),
         );
-        let first = c.llm.chat(&ep, &req, &cancel()).unwrap();
+        let first = c
+            .llm
+            .chat(&ep, &req, &mut CallLog::new(), &cancel())
+            .unwrap();
         assert!(serde_json::from_str::<Value>(&first.content).is_err());
         req.messages.push(ChatMessage {
             role: Role::Assistant,
@@ -863,7 +926,10 @@ fn fix_on_repair_is_valid_in_the_repair_round() {
                 "That was not valid JSON. Reply with the JSON object only.".into(),
             )],
         });
-        let second = c.llm.chat(&ep, &req, &cancel()).unwrap();
+        let second = c
+            .llm
+            .chat(&ep, &req, &mut CallLog::new(), &cancel())
+            .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&second.content).unwrap(),
             default_reply_json()
@@ -887,7 +953,9 @@ fn empty_messages_are_not_sent_to_anthropic() {
         role: Role::User,
         parts: vec![Part::Text("Reply again with only the JSON object.".into())],
     });
-    c.llm.chat(&ep, &req, &cancel()).unwrap();
+    c.llm
+        .chat(&ep, &req, &mut CallLog::new(), &cancel())
+        .unwrap();
     assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
     let body = mock.stats().calls_to(ANTHROPIC_MESSAGES)[0].json().unwrap();
     let roles: Vec<&str> = body["messages"]
@@ -897,4 +965,406 @@ fn empty_messages_are_not_sent_to_anthropic() {
         .map(|m| m["role"].as_str().unwrap())
         .collect();
     assert_eq!(roles, ["user", "user"]);
+}
+
+/// 调用记录：每次尝试（含传输重试）的请求体与发出的字节逐一对应（图像换成占位）、回复体与提取出的内容；
+/// 没有请求头与凭据。
+#[test]
+fn call_logs_record_every_attempt() {
+    const KEY: &str = "sk-call-log-secret";
+    let mock = mock_with_key(KEY);
+    for protocol in LlmProtocol::ALL {
+        mock.reset();
+        let (c, _) = clients();
+        let ep = endpoint(&mock, protocol, Some(KEY));
+        let image = LlmScenario::Default.image(64, 48);
+        let req = chat_request(
+            LlmBehavior::Reasoning.model(),
+            JsonMode::JsonSchema,
+            Some(image.clone()),
+        );
+        let mut log = CallLog::new();
+        let reply = c.llm.chat(&ep, &req, &mut log, &cancel()).unwrap();
+        assert_eq!(log.attempts.len(), 1, "{protocol:?}");
+        let a = &log.attempts[0];
+        assert_eq!(a.kind, CallAttemptKind::Initial);
+        assert_eq!(a.request.method, "POST");
+        let path = match protocol {
+            LlmProtocol::OpenAi => OPENAI_CHAT,
+            LlmProtocol::Anthropic => ANTHROPIC_MESSAGES,
+        };
+        assert!(a.request.url.ends_with(path), "{}", a.request.url);
+        // 请求体：把占位换回图像数据就是发出的字节
+        let sent = mock.stats().calls_to(path)[0].body.clone();
+        let sent_json: Value = serde_json::from_slice(&sent).unwrap();
+        let data = match protocol {
+            LlmProtocol::OpenAi => {
+                sent_json["messages"][1]["content"][0]["image_url"]["url"].clone()
+            }
+            LlmProtocol::Anthropic => {
+                sent_json["messages"][0]["content"][0]["source"]["data"].clone()
+            }
+        };
+        assert!(
+            !a.request.body.contains("base64,") && !a.request.body.contains(data.as_str().unwrap())
+        );
+        let restored = a.request.body.replace(r#"{"$image":0}"#, &data.to_string());
+        assert_eq!(restored.as_bytes(), sent.as_slice(), "{protocol:?}");
+        // 图像的清单：sha256 为发出的 JPEG 字节
+        assert_eq!(log.images.len(), 1);
+        let jpeg_b64 = data
+            .as_str()
+            .unwrap()
+            .trim_start_matches("data:image/jpeg;base64,");
+        use base64::Engine;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(jpeg_b64)
+            .unwrap();
+        let img = &log.images[0];
+        assert_eq!(
+            (
+                img.index,
+                img.media_type.as_str(),
+                img.width,
+                img.height,
+                img.bytes
+            ),
+            (0, "image/jpeg", 64, 48, jpeg.len() as u64)
+        );
+        assert_eq!(img.sha256, sha256_of(&jpeg));
+        assert_eq!(img.max_edge, 1568);
+        assert_eq!(
+            c.llm.encode_image(&image, img.max_edge).unwrap(),
+            jpeg,
+            "按同样的规则重新编码得到同样的字节"
+        );
+        // 回复与提取
+        assert_eq!(a.response.status, Some(200));
+        assert_eq!(a.response.error, None);
+        let body = a.response.body.as_deref().unwrap();
+        assert_eq!(a.response.body_bytes, body.len() as u64);
+        let e = a.extracted.as_ref().unwrap();
+        assert_eq!(e.content.as_deref(), Some(reply.content.as_str()));
+        let expected_reasoning = match protocol {
+            LlmProtocol::OpenAi => MOCK_REASONING[0].to_string(),
+            LlmProtocol::Anthropic => MOCK_REASONING.join("\n\n"),
+        };
+        assert_eq!(e.reasoning.as_deref(), Some(expected_reasoning.as_str()));
+        let finish = match protocol {
+            LlmProtocol::OpenAi => "stop",
+            LlmProtocol::Anthropic => "end_turn",
+        };
+        assert_eq!(e.finish.as_deref(), Some(finish));
+        assert!(e.usage.unwrap().input_tokens > 0);
+        assert_eq!(e.verdict, LlmReplyVerdict::Ok);
+        // 不含凭据与请求头
+        let text = format!("{log:?}");
+        assert!(!text.contains(KEY), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("authorization"));
+
+        // 内联的 <think> 原样留在正文中
+        let req = chat_request(
+            LlmBehavior::Default.model(),
+            JsonMode::None,
+            Some(LlmScenario::ThinkBlock.image(32, 32)),
+        );
+        let mut log = CallLog::new();
+        c.llm.chat(&ep, &req, &mut log, &cancel()).unwrap();
+        let e = log.attempts[0].extracted.as_ref().unwrap();
+        assert!(
+            e.content.as_deref().unwrap().starts_with("<think>"),
+            "{e:?}"
+        );
+        match protocol {
+            LlmProtocol::OpenAi => assert_eq!(e.reasoning, None),
+            // mock 的 Anthropic 回复总有一个 thinking 块
+            LlmProtocol::Anthropic => assert!(e.reasoning.is_some()),
+        }
+
+        // 拒绝回答与截断：解析结论先按结束原因给出
+        for (behavior, verdict) in [
+            (LlmBehavior::Refuse, LlmReplyVerdict::Refused),
+            (LlmBehavior::Truncate, LlmReplyVerdict::Truncated),
+        ] {
+            let mut log = CallLog::new();
+            c.llm
+                .chat(
+                    &ep,
+                    &chat_request(behavior.model(), JsonMode::None, None),
+                    &mut log,
+                    &cancel(),
+                )
+                .unwrap();
+            assert_eq!(log.attempts[0].extracted.as_ref().unwrap().verdict, verdict);
+        }
+
+        // 401：上游回显的凭据在回复体中被替换
+        let mut log = CallLog::new();
+        let wrong = endpoint(&mock, protocol, Some("sk-wrong-value"));
+        let _ = c.llm.chat(
+            &wrong,
+            &chat_request("mock/default", JsonMode::None, None),
+            &mut log,
+            &cancel(),
+        );
+        let a = &log.attempts[0];
+        assert_eq!(a.response.status, Some(401));
+        assert!(a.extracted.is_none());
+        let body = a.response.body.as_deref().unwrap();
+        assert!(
+            !body.contains("sk-wrong-value") && body.contains("***"),
+            "{body}"
+        );
+    }
+
+    // 传输重试：每次尝试都记下；之后的是 retry；修复轮由调用方标记
+    let (c, _) = clients();
+    let mock = MockLlm::start().unwrap();
+    let mut ep = endpoint(&mock, LlmProtocol::OpenAi, None);
+    let req = chat_request(LlmBehavior::ServerError.model(), JsonMode::None, None);
+    let mut log = CallLog::new();
+    assert!(
+        c.llm
+            .chat(retrying(&mut ep), &req, &mut log, &cancel())
+            .is_err()
+    );
+    let kinds: Vec<_> = log.attempts.iter().map(|a| a.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            CallAttemptKind::Initial,
+            CallAttemptKind::Retry,
+            CallAttemptKind::Retry
+        ]
+    );
+    assert!(log.attempts.iter().all(|a| a.response.status == Some(500)
+        && a.extracted.is_none()
+        && a.request.body == log.attempts[0].request.body));
+    log.next_is_repair();
+    let req = chat_request(LlmBehavior::RateLimitedOnce.model(), JsonMode::None, None);
+    c.llm
+        .chat(retrying(&mut ep), &req, &mut log, &cancel())
+        .unwrap();
+    let kinds: Vec<_> = log.attempts[3..].iter().map(|a| a.kind).collect();
+    assert_eq!(kinds, [CallAttemptKind::Repair, CallAttemptKind::Retry]);
+    assert_eq!(log.attempts[3].response.status, Some(429));
+    assert_eq!(log.attempts[4].response.status, Some(200));
+    assert!(log.attempts[4].extracted.is_some());
+    log.set_verdict(LlmReplyVerdict::NotJson);
+    assert_eq!(
+        log.attempts[4].extracted.as_ref().unwrap().verdict,
+        LlmReplyVerdict::NotJson
+    );
+
+    // 连接失败：没有状态与回复体，带说明
+    let mut ep = llm_endpoint(LlmProtocol::OpenAi, "http://127.0.0.1:9/v1".into(), None);
+    ep.retry = false;
+    let mut log = CallLog::new();
+    assert!(c.llm.chat(&ep, &req, &mut log, &cancel()).is_err());
+    let a = &log.attempts[0];
+    assert_eq!(
+        (
+            a.response.status,
+            a.response.body.as_deref(),
+            a.response.body_bytes
+        ),
+        (None, None, 0)
+    );
+    assert!(a.response.error.is_some());
+
+    // 取消：发出请求之前就结束时没有尝试
+    let flag = cancel();
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut log = CallLog::new();
+    assert!(matches!(
+        c.llm.chat(&ep, &req, &mut log, &flag),
+        Err(RemoteError::Cancelled)
+    ));
+    assert!(log.attempts.is_empty());
+}
+
+/// 发出的请求体中的图像数据（按出现的顺序）：OpenAI 的 data URL，Anthropic 的 base64。
+fn sent_image_data(sent: &Value, protocol: LlmProtocol) -> Vec<String> {
+    let field = match protocol {
+        LlmProtocol::OpenAi => "/image_url/url",
+        LlmProtocol::Anthropic => "/source/data",
+    };
+    sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter_map(|part| part.pointer(field).and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 把记录的请求体中的占位换回发出的图像数据（按 sha256 对应到图像清单的下标）。
+fn restore(shown: &str, sent: &Value, protocol: LlmProtocol, log: &CallLog) -> String {
+    use base64::Engine;
+    let mut restored = shown.to_string();
+    for data in sent_image_data(sent, protocol) {
+        let b64 = data.trim_start_matches("data:image/jpeg;base64,");
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let index = log
+            .images
+            .iter()
+            .find(|i| i.sha256 == sha256_of(&jpeg))
+            .expect("the image is listed")
+            .index;
+        restored = restored.replace(
+            &json!({ "$image": index }).to_string(),
+            &Value::from(data).to_string(),
+        );
+    }
+    restored
+}
+
+/// 修复轮（带 assistant 消息）与多张图像：两种协议下每次请求的记录把占位换回图像数据，都得到发出的字节；
+/// 修复轮再次发送的图像不重复列出。
+#[test]
+fn placeholders_restore_the_sent_bytes_in_repair_rounds() {
+    let mock = MockLlm::start().unwrap();
+    let (c, _) = clients();
+    for protocol in LlmProtocol::ALL {
+        mock.reset();
+        let ep = endpoint(&mock, protocol, None);
+        let mut req = chat_request(
+            LlmBehavior::Default.model(),
+            JsonMode::JsonSchema,
+            Some(LlmScenario::FixOnRepair.image(40, 24)),
+        );
+        req.messages[1].parts.insert(
+            1,
+            Part::Image {
+                image: Arc::new(LlmScenario::Default.image(24, 40)),
+                max_edge: 1568,
+            },
+        );
+        let mut log = CallLog::new();
+        let first = c.llm.chat(&ep, &req, &mut log, &cancel()).unwrap();
+        assert!(serde_json::from_str::<Value>(&first.content).is_err());
+        log.next_is_repair();
+        req.messages.push(ChatMessage {
+            role: Role::Assistant,
+            parts: vec![Part::Text(first.content)],
+        });
+        req.messages.push(ChatMessage {
+            role: Role::User,
+            parts: vec![Part::Text(
+                "That was not valid JSON. Reply with the JSON object only.".into(),
+            )],
+        });
+        c.llm.chat(&ep, &req, &mut log, &cancel()).unwrap();
+        let kinds: Vec<_> = log.attempts.iter().map(|a| a.kind).collect();
+        assert_eq!(kinds, [CallAttemptKind::Initial, CallAttemptKind::Repair]);
+        assert_eq!(log.images.len(), 2, "{protocol:?}");
+        let path = match protocol {
+            LlmProtocol::OpenAi => OPENAI_CHAT,
+            LlmProtocol::Anthropic => ANTHROPIC_MESSAGES,
+        };
+        let calls = mock.stats().calls_to(path);
+        assert_eq!(calls.len(), 2);
+        for (attempt, call) in log.attempts.iter().zip(&calls) {
+            let sent: Value = serde_json::from_slice(&call.body).unwrap();
+            let data = sent_image_data(&sent, protocol);
+            assert_eq!(data.len(), 2);
+            for d in &data {
+                let b64 = d.trim_start_matches("data:image/jpeg;base64,");
+                assert!(!attempt.request.body.contains(b64), "{protocol:?}");
+            }
+            assert_eq!(
+                restore(&attempt.request.body, &sent, protocol, &log).as_bytes(),
+                call.body.as_slice(),
+                "{protocol:?}"
+            );
+        }
+        let repair: Value = serde_json::from_str(&log.attempts[1].request.body).unwrap();
+        assert!(
+            repair["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant"),
+            "{repair}"
+        );
+    }
+    assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
+}
+
+/// 上游在错误回复中回显整个请求体与凭据（422）：调用记录的回复体与错误信息中都没有图像数据与凭据，
+/// 图像数据换成占位。
+#[test]
+fn echoed_request_bodies_are_replaced() {
+    use base64::Engine;
+    const KEY: &str = "sk-echo-secret-0123456789";
+    let (c, _) = clients();
+    let image = LlmScenario::Default.image(64, 48);
+    let jpeg = c.llm.encode_image(&image, 1568).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    let probe = &b64[..40];
+    for protocol in LlmProtocol::ALL {
+        let base = echo_server(422, 1);
+        let base = match protocol {
+            LlmProtocol::OpenAi => format!("{base}/v1"),
+            LlmProtocol::Anthropic => base,
+        };
+        let ep = llm_endpoint(protocol, base, Some(KEY));
+        let req = descrit_app::ChatRequest {
+            model: "m".into(),
+            json_mode: JsonMode::None,
+            schema: None,
+            max_output_tokens: 64,
+            messages: vec![ChatMessage {
+                role: Role::User,
+                parts: vec![
+                    Part::Image {
+                        image: Arc::new(image.clone()),
+                        max_edge: 1568,
+                    },
+                    Part::Text("Describe the image.".into()),
+                ],
+            }],
+        };
+        let mut log = CallLog::new();
+        let err = c.llm.chat(&ep, &req, &mut log, &cancel()).unwrap_err();
+        let RemoteError::Rejected {
+            status: 422,
+            message,
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert!(
+            !message.contains(probe)
+                && !message.contains(KEY)
+                && message.contains(r#"{"$image":0}"#),
+            "{message}"
+        );
+        assert_eq!(log.attempts.len(), 1);
+        assert_eq!(log.images.len(), 1);
+        let body = log.attempts[0].response.body.as_deref().unwrap();
+        assert!(
+            !body.contains(probe) && !body.contains(KEY) && !body.contains("base64,"),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#""key":"***""#) && body.contains(r#"{"$image":0}"#),
+            "{body}"
+        );
+        // 回显的请求体与记录的请求体只差在图像数据所在的字符串（回显中占位在原来的引号之内）
+        let echo = body.split_once(r#","echo":"#).unwrap().1;
+        let echo = echo.strip_suffix('}').unwrap();
+        let shown = &log.attempts[0].request.body;
+        assert_eq!(
+            echo,
+            shown.replace(r#"{"$image":0}"#, r#""{"$image":0}""#),
+            "{protocol:?}"
+        );
+        let text = format!("{log:?} {err:?}");
+        assert!(!text.contains(probe) && !text.contains(KEY));
+    }
 }

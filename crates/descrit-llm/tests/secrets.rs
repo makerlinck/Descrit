@@ -1,5 +1,5 @@
-//! 凭据的明文不进日志、错误信息与 Debug 输出：全局订阅者（DEBUG 级别，含依赖经 `log` 记录的日志）收下
-//! 这个测试进程的全部日志，走一遍成功、失败（上游在错误信息中回显凭据）、重试与列出模型的路径之后检查。
+//! 凭据的明文不进日志、错误信息、Debug 输出与调用记录：全局订阅者（DEBUG 级别，含依赖经 `log` 记录的日志）
+//! 收下这个测试进程的全部日志，走一遍成功、失败（上游在错误信息中回显凭据）、重试与列出模型的路径之后检查。
 //! 这个文件只有一个测试，全局订阅者不影响其它测试。
 
 mod common;
@@ -8,7 +8,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use descrit_app::{RemoteError, Secret};
+use descrit_app::{CallLog, RemoteError, Secret};
 use descrit_domain::{JsonMode, LlmProtocol};
 use descrit_llm::mock::{
     LlmBehavior, LlmScenario, MockLlm, MockLlmOptions, MockRegion, MockRegionOptions,
@@ -71,28 +71,35 @@ fn plaintext_credentials_never_reach_logs_errors_or_debug() {
         ep.retry = true;
         let image = Some(LlmScenario::Default.image(16, 16));
         // 成功
+        let mut log = CallLog::new();
         let reply = c
             .llm
             .chat(
                 &ep,
                 &chat_request("mock/default", JsonMode::JsonSchema, image.clone()),
+                &mut log,
                 &cancel(),
             )
             .unwrap();
         check("reply", format!("{reply:?}"));
+        check("call log", format!("{log:?}"));
         // 上游在 401 的错误信息中回显凭据
         for model in [
             LlmBehavior::Unauthorized.model(),
             LlmBehavior::ServerError.model(),
         ] {
+            let mut log = CallLog::new();
             let e = c
                 .llm
                 .chat(
                     &ep,
                     &chat_request(model, JsonMode::None, image.clone()),
+                    &mut log,
                     &cancel(),
                 )
                 .unwrap_err();
+            assert!(!log.attempts.is_empty());
+            check("failed call log", format!("{log:?}"));
             check("error display", e.to_string());
             check("error debug", format!("{e:?}"));
             if let RemoteError::Auth { message, .. } = &e {
@@ -127,11 +134,13 @@ fn plaintext_credentials_never_reach_logs_errors_or_debug() {
         kind: descrit_domain::RegionQueryKind::Watermark,
     }];
     let image = RegionScenario::Default.image(16, 16);
+    let mut log = CallLog::new();
     let call = c
         .region
-        .locate(&ep, &image, 64, &queries, 4, &cancel())
+        .locate(&ep, &image, 64, &queries, 4, &mut log, &cancel())
         .unwrap();
     check("region call", format!("{call:?}"));
+    check("region call log", format!("{log:?}"));
     for b in [
         RegionBehavior::Unauthorized,
         RegionBehavior::ServerError,
@@ -139,11 +148,13 @@ fn plaintext_credentials_never_reach_logs_errors_or_debug() {
     ] {
         let mut ep = region_endpoint(region.url(b), Some(PLAIN));
         ep.retry = true;
+        let mut log = CallLog::new();
         let e = c
             .region
-            .locate(&ep, &image, 64, &queries, 4, &cancel())
+            .locate(&ep, &image, 64, &queries, 4, &mut log, &cancel())
             .unwrap_err();
         check("region error", format!("{e} {e:?}"));
+        check("failed region call log", format!("{log:?}"));
     }
     check(
         "secret",

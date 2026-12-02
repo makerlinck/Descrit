@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use descrit_domain::prompt::{PresetId, PromptPurpose, PromptRef};
 use descrit_domain::{
     AnnotateCounts, AnnotateRun, AssetId, AssetStatus, BaselineContent, CommitKind,
     DescriptionRunSpec, EntryResolution, ErrorCode, GateInput, ItemOutcome, ItemResult, Job,
@@ -20,6 +21,7 @@ use serde_json::json;
 use crate::annotate_remote::{RemoteResults, items_payload, nl_payload, nl_signals};
 use crate::baseline::{BaselineCommitter, canonical_json, load_content, sha256_hex};
 use crate::issues::IssueChanges;
+use crate::prompts::resolve_prompt;
 use crate::vocabulary::Resolver;
 use crate::{
     App, AppError, AppResult, Event, MediaErrorKind, ModelError, ModelRegistry, PreparedInput,
@@ -56,6 +58,16 @@ pub struct DescriptionRunRequest {
     pub other_general: Option<bool>,
     pub regions: Option<bool>,
     pub max_reference_terms: Option<u32>,
+    /// 所用的提示词预设与版本（契约 `PromptRef`）；省略时为内置预设
+    pub prompt: Option<PromptRefRequest>,
+}
+
+/// 契约 `PromptRef`（未校验）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRefRequest {
+    pub preset: String,
+    /// None 为跟随最新版本
+    pub version: Option<i64>,
 }
 
 /// 一个运行（契约 `AnnotatorRun`）。
@@ -238,6 +250,24 @@ fn description_run(
             format!("max_reference_terms must be in 0..={MAX_REFERENCE_TERMS}"),
         ));
     }
+    let prompt = match &r.prompt {
+        None => PromptRef::builtin(PromptPurpose::AcquireDescription),
+        Some(p) => {
+            let version = match p.version {
+                None => None,
+                Some(v) => Some(u32::try_from(v).ok().filter(|v| *v >= 1).ok_or_else(|| {
+                    invalid_at(at("prompt.version"), "version must be a positive integer")
+                })?),
+            };
+            let preset = PresetId::parse(&p.preset).map_err(|_| {
+                invalid_at(
+                    at("prompt"),
+                    format!("prompt preset {} does not exist", p.preset),
+                )
+            })?;
+            PromptRef { preset, version }
+        }
+    };
     Ok(DescriptionRunSpec {
         provider: r.provider.clone(),
         character: r.character.unwrap_or(true),
@@ -245,6 +275,7 @@ fn description_run(
         other_general: r.other_general.unwrap_or(true),
         regions: r.regions.unwrap_or(true),
         max_reference_terms: max_terms,
+        prompt,
     })
 }
 
@@ -302,7 +333,7 @@ pub(crate) struct ProviderTag {
 
 /// 结果的来源：第几个 tagger run，或远程 run。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
     Tagger(usize),
     Region,
     Description,
@@ -425,6 +456,7 @@ impl App {
         let mut runs = Vec::with_capacity(req.runs.len());
         let mut region = None;
         let mut description = None;
+        let mut description_index = 0;
         for (i, r) in req.runs.iter().enumerate() {
             let at = |field: &str| format!("runs[{i}].{field}");
             if !providers.insert(r.provider()) {
@@ -449,6 +481,7 @@ impl App {
                         ));
                     }
                     description = Some(description_run(r, &at)?);
+                    description_index = i;
                 }
             }
         }
@@ -464,6 +497,23 @@ impl App {
                     problem,
                     message: format!("model {} is unavailable", run.model_id),
                 });
+            }
+        }
+        // 引用的提示词预设与版本存在、用途是画面描述（不存在时 400，在提供方的检查之前）
+        if let Some(d) = &description {
+            let mut tx = self.ports.store.begin()?;
+            if resolve_prompt(tx.as_mut(), PromptPurpose::AcquireDescription, &d.prompt)?.is_none()
+            {
+                return Err(invalid_at(
+                    format!("runs[{description_index}].prompt"),
+                    format!(
+                        "prompt preset {} has no version {} for acquire.description",
+                        d.prompt.preset,
+                        d.prompt
+                            .version
+                            .map_or_else(|| "(latest)".to_string(), |v| v.to_string())
+                    ),
+                ));
             }
         }
         self.check_remote_runs(region.as_ref(), description.as_ref())?;
@@ -757,15 +807,18 @@ impl App {
                 Err(e) => return Err(e.into()),
             }
         }
-        match self.write_annotation(
-            job.id,
-            runs,
-            &sessions,
-            &outputs,
-            item,
-            &asset,
-            &RemoteResults::default(),
-        ) {
+        match self
+            .write_annotation(
+                job.id,
+                runs,
+                &sessions,
+                &outputs,
+                item,
+                &asset,
+                &RemoteResults::default(),
+            )
+            .map(|(step, _)| step)
+        {
             // 只取决于内容的校验失败（写事务已回滚）：这一项不可重试地失败，任务继续；不能让整个任务失败
             // （重试同样会失败）
             Err(e @ (AppError::Invalid(_) | AppError::InvalidAt { .. })) => {
@@ -792,7 +845,7 @@ impl App {
         item: &JobItem,
         asset: &AssetId,
         remote: &RemoteResults<'_>,
-    ) -> AppResult<Step> {
+    ) -> AppResult<(Step, Vec<(Source, ProposalId)>)> {
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
         let mut job = tx
@@ -807,7 +860,7 @@ impl App {
                 job.record(&result);
                 tx.update_job(&job)?;
                 tx.commit()?;
-                return Ok(Step::Continue(StepReport::default()));
+                return Ok((Step::Continue(StepReport::default()), Vec::new()));
             }
         };
         let settings = read_autofill(tx.as_mut())?;
@@ -989,6 +1042,8 @@ impl App {
         let mut usage_changed = Vec::new();
         let mut base = content.clone();
         let mut base_revision = current.revision;
+        // 这次写入的提议（调用记录中带上各步产生的）
+        let mut written: Vec<(Source, ProposalId)> = Vec::new();
 
         // 自动填充：同一提供方、同一类型的待审提议一律被替代
         for (src, kind) in &autofill {
@@ -1104,6 +1159,7 @@ impl App {
                         };
                         tx.insert_proposal(&proposal)?;
                         applied.push(proposal.id);
+                        written.push((*src, proposal.id));
                     }
                     let actor = provider_of(changed_kinds[0].0).to_string();
                     let written = BaselineCommitter::write(
@@ -1164,8 +1220,9 @@ impl App {
                 }
                 continue;
             }
+            let id = ProposalId(self.ports.ids.ulid());
             tx.insert_proposal(&Proposal {
-                id: ProposalId(self.ports.ids.ulid()),
+                id,
                 asset_id: asset.clone(),
                 provider: provider.to_string(),
                 provider_version: version,
@@ -1178,6 +1235,7 @@ impl App {
                 created_at: now,
                 closed_at: None,
             })?;
+            written.push((*src, id));
             proposals_changed = true;
             counts.proposed += 1;
         }
@@ -1197,7 +1255,7 @@ impl App {
         tx.update_job(&job)?;
         tx.commit()?;
         let changed = new_revision.is_some() || proposals_changed || !issues.assets.is_empty();
-        Ok(Step::Continue(StepReport {
+        let report = Step::Continue(StepReport {
             asset: changed.then(|| asset.clone()),
             collections_changed: false,
             baseline: new_revision.map(|r| (asset.clone(), r)),
@@ -1207,7 +1265,8 @@ impl App {
             issues_changed: issues.changed,
             // 自动填充可以覆盖 open 批次中未保护的草稿成员：修订改变后它不再有升级资格，批次的计数不变
             ..StepReport::default()
-        }))
+        });
+        Ok((report, written))
     }
 }
 

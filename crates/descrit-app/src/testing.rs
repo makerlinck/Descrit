@@ -74,6 +74,12 @@ pub struct MemState {
     pub settings: BTreeMap<String, String>,
     pub llm_providers: BTreeMap<String, crate::LlmProviderRecord>,
     pub region_providers: BTreeMap<String, crate::RegionProviderRecord>,
+    pub prompt_presets:
+        BTreeMap<descrit_domain::UserPresetId, descrit_domain::prompt::PromptPreset>,
+    pub prompt_versions:
+        BTreeMap<(descrit_domain::UserPresetId, u32), descrit_domain::prompt::PromptVersion>,
+    /// 调用记录：(资源, 步骤) → 最近一次
+    pub annotation_calls: BTreeMap<(AssetId, descrit_domain::CallStep), descrit_domain::CallRecord>,
     pub vocabularies: BTreeMap<VocabularyId, ReferenceVocabularyRecord>,
     pub reference_terms: BTreeMap<ReferenceTermId, ReferenceTermRecord>,
     /// 上一个分配的 reference_term_id（与 SQLite 的 AUTOINCREMENT 一样不复用）
@@ -118,6 +124,14 @@ impl Store for MemStore {
             shared: self.0.clone(),
             s,
         }))
+    }
+
+    /// 正文为记录的 JSON（与 SQLite 一样经 JSON 往返，记录的字段都要能读回）。
+    fn encode_call(&self, record: &descrit_domain::CallRecord) -> StoreResult<crate::EncodedCall> {
+        Ok(crate::EncodedCall {
+            summary: record.summary(),
+            body: serde_json::to_vec(record).map_err(|e| StoreError(e.to_string()))?,
+        })
     }
 }
 
@@ -251,6 +265,9 @@ impl Tx for MemTx {
         g.settings = s.settings;
         g.llm_providers = s.llm_providers;
         g.region_providers = s.region_providers;
+        g.prompt_presets = s.prompt_presets;
+        g.prompt_versions = s.prompt_versions;
+        g.annotation_calls = s.annotation_calls;
         g.vocabularies = s.vocabularies;
         g.reference_terms = s.reference_terms;
         g.last_reference_term = s.last_reference_term;
@@ -332,6 +349,7 @@ impl Tx for MemTx {
         }
         self.purge_dataset_rows(id);
         self.s.assets.remove(id);
+        self.s.annotation_calls.retain(|(a, _), _| a != id);
         self.s.sources.retain(|s| &s.asset_id != id);
         self.s.members.retain(|(_, a)| a != id);
         self.s.baselines.remove(id);
@@ -1795,6 +1813,145 @@ impl Tx for MemTx {
 
     fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool> {
         Ok(self.s.region_providers.remove(name).is_some())
+    }
+
+    fn prompt_presets(
+        &mut self,
+        purpose: Option<descrit_domain::prompt::PromptPurpose>,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptPreset>> {
+        use descrit_domain::prompt::PromptPurpose;
+        let mut out: Vec<_> = self
+            .s
+            .prompt_presets
+            .values()
+            .filter(|p| purpose.is_none_or(|x| x == p.purpose))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            let rank = |p: PromptPurpose| PromptPurpose::ALL.iter().position(|x| *x == p);
+            rank(a.purpose)
+                .cmp(&rank(b.purpose))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    fn prompt_preset(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptPreset>> {
+        Ok(self.s.prompt_presets.get(&id).cloned())
+    }
+
+    fn put_prompt_preset(
+        &mut self,
+        preset: &descrit_domain::prompt::PromptPreset,
+    ) -> StoreResult<()> {
+        // 与 SQLite 的 UNIQUE (purpose, name) 一致
+        if self
+            .s
+            .prompt_presets
+            .values()
+            .any(|p| p.id != preset.id && p.purpose == preset.purpose && p.name == preset.name)
+        {
+            return Err(crate::StoreError(format!(
+                "UNIQUE constraint failed: prompt_presets.name {}",
+                preset.name
+            )));
+        }
+        let created_at = self
+            .s
+            .prompt_presets
+            .get(&preset.id)
+            .map_or(preset.created_at, |p| p.created_at);
+        self.s.prompt_presets.insert(
+            preset.id,
+            descrit_domain::prompt::PromptPreset {
+                created_at,
+                ..preset.clone()
+            },
+        );
+        Ok(())
+    }
+
+    fn delete_prompt_preset(&mut self, id: descrit_domain::UserPresetId) -> StoreResult<bool> {
+        self.s.prompt_versions.retain(|(p, _), _| *p != id);
+        Ok(self.s.prompt_presets.remove(&id).is_some())
+    }
+
+    fn prompt_versions(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptVersion>> {
+        Ok(self
+            .s
+            .prompt_versions
+            .range((id, 0)..=(id, u32::MAX))
+            .rev()
+            .map(|(_, v)| v.clone())
+            .collect())
+    }
+
+    fn latest_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>> {
+        Ok(self.prompt_versions(id)?.into_iter().next())
+    }
+
+    fn prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: u32,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>> {
+        Ok(self.s.prompt_versions.get(&(id, version)).cloned())
+    }
+
+    fn insert_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: &descrit_domain::prompt::PromptVersion,
+    ) -> StoreResult<()> {
+        if !self.s.prompt_presets.contains_key(&id)
+            || self.s.prompt_versions.contains_key(&(id, version.version))
+            || version.created_at.is_none()
+        {
+            return Err(crate::StoreError(format!(
+                "cannot insert version {} of prompt preset {id}",
+                version.version
+            )));
+        }
+        self.s
+            .prompt_versions
+            .insert((id, version.version), version.clone());
+        Ok(())
+    }
+
+    fn put_annotation_call(&mut self, call: &crate::EncodedCall) -> StoreResult<()> {
+        if !self.s.assets.contains_key(&call.summary.asset_id) {
+            return Ok(());
+        }
+        let record: descrit_domain::CallRecord =
+            serde_json::from_slice(&call.body).map_err(|e| crate::StoreError(e.to_string()))?;
+        if record.summary() != call.summary {
+            return Err(StoreError("the summary does not match the record".into()));
+        }
+        self.s
+            .annotation_calls
+            .insert((record.asset_id.clone(), record.step), record);
+        Ok(())
+    }
+
+    fn annotation_call(
+        &mut self,
+        id: descrit_domain::CallId,
+    ) -> StoreResult<Option<descrit_domain::CallRecord>> {
+        Ok(self
+            .s
+            .annotation_calls
+            .values()
+            .find(|r| r.call_id == id)
+            .cloned())
     }
 }
 
@@ -4111,5 +4268,228 @@ pub fn batch_port_conformance(store: &dyn Store) {
     tx.update_batch_member(&skipped).unwrap();
     assert_eq!(counts(&mut tx).skipped, 1);
     assert!(tx.update_batch_member(&d3).is_err(), "skipped 之后不再改变");
+    tx.commit().unwrap();
+}
+
+/// 一条调用记录（测试用）：一次 503 之后成功、一张图像。
+pub fn sample_call(
+    n: u128,
+    asset: &AssetId,
+    step: descrit_domain::CallStep,
+    job: JobId,
+) -> descrit_domain::CallRecord {
+    use descrit_domain::{
+        CallAttempt, CallAttemptKind, CallExtraction, CallId, CallImage, CallOutcome, CallPrompt,
+        CallRecord, CallRequest, CallResponse, CallStep, CallUsage, LlmReplyVerdict,
+    };
+    let t = Timestamp::from_unix_millis(1_795_581_060_000 + n as i64);
+    let attempt = |kind: CallAttemptKind, status: u16, body: &str| CallAttempt {
+        kind,
+        started_at: t,
+        request: CallRequest {
+            method: "POST".into(),
+            url: "http://10.0.0.5:9000/v1/chat/completions".into(),
+            body: r#"{"image":{"$image":0},"text":"描述"}"#.into(),
+        },
+        response: CallResponse {
+            status: Some(status),
+            error: None,
+            latency_ms: 12.5,
+            body: Some(body.into()),
+            body_bytes: body.len() as u64,
+            truncated: false,
+        },
+        extracted: (status == 200 && step == CallStep::Description).then(|| {
+            CallExtraction::new(
+                Some("{\"nl\":\"A cat.\"}".into()),
+                Some("thinking".into()),
+                Some("stop".into()),
+                Some(CallUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                }),
+                LlmReplyVerdict::Ok,
+            )
+        }),
+    };
+    CallRecord {
+        call_id: CallId(ulid::Ulid(n)),
+        asset_id: asset.clone(),
+        step,
+        job_id: job,
+        item_key: asset.to_string(),
+        provider: "llm:local/qwen".into(),
+        provider_version: "qwen@-".into(),
+        params_hash: "a".repeat(64),
+        started_at: t,
+        finished_at: t,
+        outcome: CallOutcome::Ok,
+        error: None,
+        proposal_ids: vec![ProposalId(ulid::Ulid(n + 1000))],
+        prompt: (step == CallStep::Description).then(|| CallPrompt {
+            preset: descrit_domain::prompt::PresetId::Builtin(
+                descrit_domain::prompt::PromptPurpose::AcquireDescription,
+            ),
+            version: 1,
+            sha256: "b".repeat(64),
+            prompt_version: "desc.v2".into(),
+            body_length: 42,
+        }),
+        attempts: vec![
+            attempt(CallAttemptKind::Initial, 503, "{\"error\":\"busy\"}"),
+            attempt(CallAttemptKind::Retry, 200, "{\"ok\":true}"),
+        ],
+        images: vec![CallImage {
+            index: 0,
+            media_type: "image/jpeg".into(),
+            width: 10,
+            height: 20,
+            bytes: 100,
+            sha256: "c".repeat(64),
+            max_edge: 1568,
+        }],
+        truncated: false,
+        decode_edge: 1568,
+    }
+}
+
+/// 提示词预设与调用记录的端口一致性：名称唯一、版本不可变且随预设删除、调用记录每个资源每步一条（整条替换、
+/// 资源不存在时不写、随资源清除）。
+pub fn prompt_call_port_conformance(store: &dyn Store) {
+    use descrit_domain::prompt::{PromptPreset, PromptPurpose, PromptVersion};
+    use descrit_domain::{CallId, CallStep, UserPresetId};
+    let t = Timestamp::from_unix_millis;
+    let purpose = PromptPurpose::AcquireDescription;
+    let preset = |n: u128, name: &str| PromptPreset {
+        id: UserPresetId(ulid::Ulid(n)),
+        purpose,
+        name: name.into(),
+        created_at: t(1),
+        updated_at: t(1),
+    };
+    let version = |n: u32, body: &str| PromptVersion {
+        version: n,
+        body: body.into(),
+        sha256: descrit_domain::prompt::body_sha256(body),
+        created_at: Some(t(i64::from(n) * 10)),
+    };
+    let mut tx = store.begin().unwrap();
+    let b = preset(2, "b");
+    let a = preset(3, "a");
+    tx.put_prompt_preset(&b).unwrap();
+    tx.put_prompt_preset(&a).unwrap();
+    assert!(
+        tx.put_prompt_preset(&preset(4, "a")).is_err(),
+        "同一用途中名称唯一"
+    );
+    assert_eq!(
+        tx.prompt_presets(None).unwrap(),
+        [a.clone(), b.clone()],
+        "按名称"
+    );
+    assert_eq!(tx.prompt_presets(Some(purpose)).unwrap().len(), 2);
+    // 改名：created_at 不变
+    let renamed = PromptPreset {
+        name: "c".into(),
+        created_at: t(99),
+        updated_at: t(5),
+        ..b.clone()
+    };
+    tx.put_prompt_preset(&renamed).unwrap();
+    let stored = tx.prompt_preset(b.id).unwrap().unwrap();
+    assert_eq!(
+        (stored.name.as_str(), stored.created_at, stored.updated_at),
+        ("c", t(1), t(5))
+    );
+    assert_eq!(
+        tx.prompt_preset(UserPresetId(ulid::Ulid(99))).unwrap(),
+        None
+    );
+    // 版本：降序；同一版本号不能再写；预设不存在时失败
+    assert_eq!(tx.latest_prompt_version(b.id).unwrap(), None);
+    tx.insert_prompt_version(b.id, &version(1, "one")).unwrap();
+    tx.insert_prompt_version(b.id, &version(2, "two\nlines"))
+        .unwrap();
+    tx.insert_prompt_version(a.id, &version(1, "other"))
+        .unwrap();
+    assert!(
+        tx.insert_prompt_version(b.id, &version(2, "again"))
+            .is_err()
+    );
+    assert!(
+        tx.insert_prompt_version(UserPresetId(ulid::Ulid(99)), &version(1, "x"))
+            .is_err()
+    );
+    assert_eq!(
+        tx.prompt_versions(b.id).unwrap(),
+        [version(2, "two\nlines"), version(1, "one")]
+    );
+    assert_eq!(
+        tx.latest_prompt_version(b.id).unwrap(),
+        Some(version(2, "two\nlines"))
+    );
+    assert_eq!(tx.prompt_version(b.id, 1).unwrap(), Some(version(1, "one")));
+    assert_eq!(tx.prompt_version(b.id, 3).unwrap(), None);
+    // 删除：连同版本；再删为 false
+    assert!(tx.delete_prompt_preset(b.id).unwrap());
+    assert!(!tx.delete_prompt_preset(b.id).unwrap());
+    assert_eq!(tx.prompt_preset(b.id).unwrap(), None);
+    assert!(tx.prompt_versions(b.id).unwrap().is_empty());
+    assert_eq!(
+        tx.prompt_versions(a.id).unwrap().len(),
+        1,
+        "其它预设的版本不受影响"
+    );
+    // 删除后同名可以再建
+    tx.put_prompt_preset(&preset(5, "c")).unwrap();
+
+    // 调用记录
+    let asset = Asset {
+        id: AssetId::parse(&"d".repeat(64)).unwrap(),
+        media: MediaType::Png,
+        byte_size: 1,
+        width: 1,
+        height: 1,
+        origin: AssetOrigin::Imported,
+        title: "d".into(),
+        imported_at: t(0),
+    };
+    tx.insert_asset(&asset).unwrap();
+    let job = JobId(ulid::Ulid(50));
+    let first = sample_call(1, &asset.id, CallStep::Description, job);
+    let encode = |r: &descrit_domain::CallRecord| store.encode_call(r).unwrap();
+    tx.put_annotation_call(&encode(&first)).unwrap();
+    assert_eq!(
+        tx.annotation_call(first.call_id).unwrap(),
+        Some(first.clone())
+    );
+    // 同一资源同一步：整条替换（旧的 call_id 不再存在）
+    let second = sample_call(2, &asset.id, CallStep::Description, JobId(ulid::Ulid(51)));
+    tx.put_annotation_call(&encode(&second)).unwrap();
+    assert_eq!(tx.annotation_call(first.call_id).unwrap(), None);
+    assert_eq!(
+        tx.annotation_call(second.call_id).unwrap(),
+        Some(second.clone())
+    );
+    let region = sample_call(3, &asset.id, CallStep::Region, job);
+    tx.put_annotation_call(&encode(&region)).unwrap();
+    assert_eq!(
+        tx.annotation_call(region.call_id).unwrap(),
+        Some(region.clone())
+    );
+    assert_eq!(
+        tx.annotation_call(second.call_id).unwrap(),
+        Some(second.clone())
+    );
+    // 资源不存在：不写
+    let gone = AssetId::parse(&"e".repeat(64)).unwrap();
+    let orphan = sample_call(4, &gone, CallStep::Region, job);
+    tx.put_annotation_call(&encode(&orphan)).unwrap();
+    assert_eq!(tx.annotation_call(orphan.call_id).unwrap(), None);
+    // 资源被清除：一并删除
+    tx.delete_asset(&asset.id).unwrap();
+    assert_eq!(tx.annotation_call(second.call_id).unwrap(), None);
+    assert_eq!(tx.annotation_call(region.call_id).unwrap(), None);
+    assert_eq!(tx.annotation_call(CallId(ulid::Ulid(77))).unwrap(), None);
     tx.commit().unwrap();
 }

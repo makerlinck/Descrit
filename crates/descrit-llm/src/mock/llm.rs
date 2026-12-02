@@ -24,6 +24,9 @@
 //!
 //! 回复：模型名选择提供方级的行为（[`LlmBehavior`]），第一张图片的颜色选择内容的场景（[`LlmScenario`]）。
 //! Anthropic 的回复以一个 thinking 块开头，文字分成两个 text 块。用量按请求体与内容的长度估算。
+//! 思考链：`mock/reasoning` 时 OpenAI 的 message 带 `reasoning_content`（另有一个不同的 `reasoning`，前者优先），
+//! Anthropic 的回复以两个 thinking 块与一个 redacted_thinking 块开头；内联的 `<think>…</think>` 见
+//! [`LlmScenario::ThinkBlock`]。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,10 +71,12 @@ pub enum LlmBehavior {
     Truncate,
     /// `mock/content-filter`：OpenAI `finish_reason: content_filter`（Anthropic 同 `Refuse`）
     ContentFilter,
+    /// `mock/reasoning`：正常回复，另带思考链（OpenAI `reasoning_content`，Anthropic 多个 thinking 块）
+    Reasoning,
 }
 
 impl LlmBehavior {
-    pub const ALL: [LlmBehavior; 12] = [
+    pub const ALL: [LlmBehavior; 13] = [
         Self::Default,
         Self::Slow,
         Self::Hang,
@@ -84,6 +89,7 @@ impl LlmBehavior {
         Self::Refuse,
         Self::Truncate,
         Self::ContentFilter,
+        Self::Reasoning,
     ];
 
     /// 选择这个行为的模型名。
@@ -101,6 +107,7 @@ impl LlmBehavior {
             Self::Refuse => "mock/refuse",
             Self::Truncate => "mock/truncate",
             Self::ContentFilter => "mock/content-filter",
+            Self::Reasoning => "mock/reasoning",
         }
     }
 
@@ -785,6 +792,11 @@ fn openai_reply(
         _ => (json!(content), Value::Null, "stop"),
     };
     let output_tokens = content.as_str().map_or(0, |c| c.len() as u64 / 4 + 1);
+    let mut message = json!({"role": "assistant", "content": content, "refusal": refusal});
+    if behavior == LlmBehavior::Reasoning {
+        message["reasoning_content"] = json!(MOCK_REASONING[0]);
+        message["reasoning"] = json!("(the reasoning field; reasoning_content takes precedence)");
+    }
     json!({
         "id": format!("chatcmpl-mock-{id}"),
         "object": "chat.completion",
@@ -792,7 +804,7 @@ fn openai_reply(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": content, "refusal": refusal},
+            "message": message,
             "finish_reason": finish,
         }],
         "usage": {
@@ -801,6 +813,23 @@ fn openai_reply(
             "total_tokens": input_tokens + output_tokens,
         },
     })
+}
+
+/// `mock/reasoning` 的思考链：OpenAI 的 `reasoning_content` 为第一段；Anthropic 为两个 thinking 块。
+pub const MOCK_REASONING: [&str; 2] = [
+    "The user wants a description. The image is a solid color.",
+    "Check the references before writing the JSON.",
+];
+
+/// `mock/reasoning` 的 Anthropic 回复：两个 thinking 块与一个 redacted_thinking 块，之后是正常的块。
+fn reasoning_blocks(text: &str) -> Vec<Value> {
+    let mut out = vec![
+        json!({"type": "thinking", "thinking": MOCK_REASONING[0], "signature": "mock-signature-1"}),
+        json!({"type": "redacted_thinking", "data": "bW9jay1yZWRhY3RlZA=="}),
+        json!({"type": "thinking", "thinking": MOCK_REASONING[1], "signature": "mock-signature-2"}),
+    ];
+    out.extend(blocks(text).into_iter().skip(1));
+    out
 }
 
 /// thinking 块与分成两半的 text 块。
@@ -834,6 +863,7 @@ fn anthropic_reply(
             json!({"type": "refusal", "category": null, "explanation": "The request was declined."}),
         ),
         LlmBehavior::Truncate => (blocks(&half(content)), "max_tokens", Value::Null),
+        LlmBehavior::Reasoning => (reasoning_blocks(content), "end_turn", Value::Null),
         _ => (blocks(content), "end_turn", Value::Null),
     };
     let output_tokens = content

@@ -3,13 +3,20 @@
 //! 端口只传消息与图像，不认识「描述」之类的用途：提示词、解析、对齐、门槛与区域条目的生成都在 domain 与
 //! app 中。调用是同步阻塞的，由任务的执行线程（或接口的阻塞线程）调用；取消标记可以从别的线程设置，
 //! 在途的请求在 1 秒内中止。
+//!
+//! `chat` 与 `locate` 无论成功还是失败，都把本次调用的每次 HTTP 尝试（含传输重试）与发送的图像追加到调用方
+//! 给出的 [`CallLog`] 中（docs/05 §6.5）：请求体中的图像数据换成占位，不含请求头与凭据；回复体与错误信息中
+//! 回显的凭据与图像数据先替换、后截断。
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use descrit_domain::{JsonMode, LlmProtocol, RegionInfo, RegionQuery, RegionReply};
+use descrit_domain::{
+    CallAttempt, CallAttemptKind, CallExtraction, CallImage, CallRequest, CallResponse, JsonMode,
+    LlmProtocol, LlmReplyVerdict, RegionInfo, RegionQuery, RegionReply, Timestamp,
+};
 
 use crate::RgbaImage;
 
@@ -212,12 +219,109 @@ pub enum RemoteError {
     Cancelled,
 }
 
+/// 一步（一个资源的区域定位或画面描述）的调用记录：适配器逐次追加 HTTP 尝试与发送的图像。图像在发出请求的
+/// 第一次尝试时才登记，所以一个请求都没有发出（排队时被取消、图像无法编码等）时尝试与图像都为空。
+#[derive(Clone, Debug, Default)]
+pub struct CallLog {
+    pub attempts: Vec<CallAttempt>,
+    /// 发送的图像，按首次出现的顺序；同样的字节只列一次
+    pub images: Vec<CallImage>,
+    /// 下一个请求的第一次尝试的类型（None 为 initial）
+    next: Option<CallAttemptKind>,
+}
+
+impl CallLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 下一个请求是修复轮（它的第一次尝试记为 repair）。
+    pub fn next_is_repair(&mut self) {
+        self.next = Some(CallAttemptKind::Repair);
+    }
+
+    /// 适配器：一个请求的一次尝试（`first` 为这个请求的第一次，否则为传输重试）。
+    pub fn push(
+        &mut self,
+        first: bool,
+        started_at: Timestamp,
+        request: CallRequest,
+        response: CallResponse,
+        extracted: Option<CallExtraction>,
+    ) {
+        let kind = if first {
+            self.next.take().unwrap_or(CallAttemptKind::Initial)
+        } else {
+            CallAttemptKind::Retry
+        };
+        self.attempts.push(CallAttempt {
+            kind,
+            started_at,
+            request,
+            response,
+            extracted,
+        });
+    }
+
+    /// 适配器：一个请求中的图像登记之后在清单中的下标（sha256 相同的只列一次；不改变清单）。
+    pub fn image_indices(&self, images: &[SentImageRecord]) -> Vec<u32> {
+        let mut seen: Vec<&str> = self.images.iter().map(|i| i.sha256.as_str()).collect();
+        images
+            .iter()
+            .map(|image| match seen.iter().position(|s| *s == image.sha256) {
+                Some(i) => i as u32,
+                None => {
+                    seen.push(&image.sha256);
+                    (seen.len() - 1) as u32
+                }
+            })
+            .collect()
+    }
+
+    /// 适配器：登记一个请求中的图像（在发出它的第一次尝试时；下标同 [`CallLog::image_indices`]）。
+    pub fn add_images(&mut self, images: &[SentImageRecord]) {
+        for image in images {
+            if self.images.iter().any(|i| i.sha256 == image.sha256) {
+                continue;
+            }
+            self.images.push(CallImage {
+                index: self.images.len() as u32,
+                media_type: image.media_type.clone(),
+                width: image.sent.width,
+                height: image.sent.height,
+                bytes: image.sent.bytes,
+                sha256: image.sha256.clone(),
+                max_edge: image.max_edge,
+            });
+        }
+    }
+
+    /// 最后一次尝试的回复的解析结论（调用方判断之后填入；没有提取出内容时不变）。
+    pub fn set_verdict(&mut self, verdict: LlmReplyVerdict) {
+        if let Some(e) = self.attempts.last_mut().and_then(|a| a.extracted.as_mut()) {
+            e.verdict = verdict;
+        }
+    }
+}
+
+/// 适配器编码好的一张图像（记入 [`CallLog`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentImageRecord {
+    pub sent: SentImage,
+    pub media_type: String,
+    /// 发送的字节的 SHA-256
+    pub sha256: String,
+    /// 编码时的长边上限
+    pub max_edge: u32,
+}
+
 pub trait LlmClient: Send + Sync {
-    /// 一次对话（`retry` 为 true 时含传输重试）。
+    /// 一次对话（`retry` 为 true 时含传输重试）。每次尝试追加到 `log`（成功与失败都是）。
     fn chat(
         &self,
         ep: &LlmEndpoint,
         req: &ChatRequest,
+        log: &mut CallLog,
         cancel: &Cancel,
     ) -> Result<ChatReply, RemoteError>;
 
@@ -227,6 +331,10 @@ pub trait LlmClient: Send + Sync {
         ep: &LlmEndpoint,
         cancel: &Cancel,
     ) -> Result<Vec<ModelListing>, RemoteError>;
+
+    /// 按发送时同样的规则编码图像（长边不超过 `max_edge`，只缩小；合成到白底、编码为 JPEG），返回发送的字节。
+    /// 用于按调用记录重新生成发送的图像。
+    fn encode_image(&self, image: &RgbaImage, max_edge: u32) -> Result<Vec<u8>, RemoteError>;
 }
 
 /// 一个区域提供方的连接参数。
@@ -255,6 +363,8 @@ pub trait RegionClient: Send + Sync {
     fn info(&self, ep: &RegionEndpoint, cancel: &Cancel) -> Result<RegionInfo, RemoteError>;
 
     /// `POST {base}/locate`：一张图片（先缩小到长边不超过 `max_edge`，合成到白底、编码为 JPEG）与全部查询。
+    /// 每次尝试追加到 `log`（成功与失败都是）。
+    #[allow(clippy::too_many_arguments)]
     fn locate(
         &self,
         ep: &RegionEndpoint,
@@ -262,8 +372,12 @@ pub trait RegionClient: Send + Sync {
         max_edge: u32,
         queries: &[RegionQuery],
         max_boxes_per_query: u32,
+        log: &mut CallLog,
         cancel: &Cancel,
     ) -> Result<RegionCall, RemoteError>;
+
+    /// 同 [`LlmClient::encode_image`]（区域提供方收到的图像）。
+    fn encode_image(&self, image: &RgbaImage, max_edge: u32) -> Result<Vec<u8>, RemoteError>;
 }
 
 #[cfg(test)]

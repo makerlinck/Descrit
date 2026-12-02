@@ -21,6 +21,7 @@ mod llm;
 #[cfg(feature = "mock")]
 pub mod mock;
 mod openai;
+mod record;
 mod region;
 mod transport;
 

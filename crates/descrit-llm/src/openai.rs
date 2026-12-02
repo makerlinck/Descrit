@@ -11,19 +11,22 @@
 //! - 不发送 temperature、top_p、seed 等采样参数；
 //! - 回复取 `choices[0].message.content`（个别兼容服务给出部件数组时，按顺序拼接其中的 `text`）；
 //!   `message.refusal` 非空或 `finish_reason = content_filter` 为拒绝回答，`finish_reason = length` 为截断；
-//!   用量为 `usage.prompt_tokens`、`usage.completion_tokens`；
+//!   用量为 `usage.prompt_tokens`、`usage.completion_tokens`；调用记录另取思考链：`message.reasoning_content`
+//!   或 `message.reasoning`（OpenAI 兼容的本地服务常用，前者优先；空字符串按没有，两者都空时为 null）；
 //! - 模型列表为 `{object: "list", data: [{id, object, created, owned_by}]}`，没有分页参数；
 //! - 可重试的状态：408、429、500、502、503、504。
 
 use descrit_app::{
-    ChatRequest, Finish, LlmEndpoint, ModelListing, Part, RemoteError, Role, SentImage, Usage,
+    CallLog, ChatRequest, Finish, LlmEndpoint, ModelListing, Part, RemoteError, Role, SentImage,
+    Usage,
 };
-use descrit_domain::JsonMode;
+use descrit_domain::{CallExtraction, JsonMode};
 use descrit_net::{HeaderValue, Policy, Request, header};
 use serde_json::{Value, json};
 
 use crate::image::encode_jpeg;
-use crate::llm::{Parsed, Prepared, bad_shape, local_rejection};
+use crate::llm::{Parsed, Prepared, bad_shape, extraction_usage, local_rejection, verdict_of};
+use crate::record::{JsonBody, Scrub, extraction, sent_image};
 use crate::transport::{join, json_headers, secret_header};
 
 pub(crate) const RETRYABLE: &[u16] = &[408, 429, 500, 502, 503, 504];
@@ -42,8 +45,10 @@ pub(crate) fn chat_request(
     ep: &LlmEndpoint,
     req: &ChatRequest,
     policy: Policy,
+    log: &CallLog,
 ) -> Result<Prepared, RemoteError> {
     let mut sent_images: Vec<SentImage> = Vec::new();
+    let mut image_at = Vec::new();
     let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let role = match m.role {
@@ -65,6 +70,14 @@ pub(crate) fn chat_request(
                                 ));
                             }
                             let encoded = encode_jpeg(image, *max_edge)?;
+                            image_at.push((
+                                format!(
+                                    "/messages/{}/content/{}/image_url/url",
+                                    messages.len(),
+                                    out.len()
+                                ),
+                                sent_image(&encoded, *max_edge),
+                            ));
                             out.push(json!({
                                 "type": "image_url",
                                 "image_url": {"url": format!("data:image/jpeg;base64,{}", encoded.base64())},
@@ -97,25 +110,60 @@ pub(crate) fn chat_request(
         }
         (JsonMode::None, _) => {}
     }
-    let body = serde_json::to_vec(&body).map_err(|e| local_rejection(&e.to_string()))?;
-    let mut request = Request::post(join(&ep.base_url, "/chat/completions"), policy, body);
+    let mut body = JsonBody {
+        value: body,
+        images: image_at,
+    }
+    .finish(log, ep.secret.as_ref())?;
+    let sent = std::mem::take(&mut body.sent);
+    let mut request = Request::post(join(&ep.base_url, "/chat/completions"), policy, sent);
     json_headers(&mut request.headers);
     auth_headers(&mut request, ep)?;
     Ok(Prepared {
         request,
+        body,
         sent_images,
     })
+}
+
+/// 调用记录中提取的部分（回复的形状已由 [`parse_chat`] 确认）。思考链取非空的 `reasoning_content`，否则取非空的
+/// `reasoning`，都没有时为 None。
+pub(crate) fn extract(v: &Value, parsed: &Parsed, scrub: &Scrub) -> CallExtraction {
+    let choice = v.get("choices").and_then(|c| c.get(0));
+    let message = choice.and_then(|c| c.get("message"));
+    let content = match message.and_then(|m| m.get("content")) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(_)) => Some(parsed.content.as_str()),
+        _ => None,
+    };
+    let reasoning = message.and_then(|m| {
+        ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|k| m.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+    });
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    extraction(
+        scrub,
+        content,
+        reasoning,
+        finish,
+        extraction_usage(v.get("usage"), "prompt_tokens", "completion_tokens"),
+        verdict_of(parsed.finish),
+    )
 }
 
 pub(crate) fn parse_chat(v: &Value) -> Result<Parsed, RemoteError> {
     let choice = v
         .get("choices")
         .and_then(|c| c.get(0))
-        .ok_or_else(|| bad_shape("openai chat", "no choices[0]", v))?;
+        .ok_or_else(|| bad_shape("openai chat", "no choices[0]"))?;
     let message = choice
         .get("message")
         .filter(|m| m.is_object())
-        .ok_or_else(|| bad_shape("openai chat", "no choices[0].message", v))?;
+        .ok_or_else(|| bad_shape("openai chat", "no choices[0].message"))?;
     let content = match message.get("content") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -127,7 +175,6 @@ pub(crate) fn parse_chat(v: &Value) -> Result<Parsed, RemoteError> {
             return Err(bad_shape(
                 "openai chat",
                 "choices[0].message.content is not a string",
-                v,
             ));
         }
     };
@@ -167,7 +214,7 @@ pub(crate) fn parse_models(v: &Value) -> Result<Vec<ModelListing>, RemoteError> 
     let data = v
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| bad_shape("openai models", "no data array", v))?;
+        .ok_or_else(|| bad_shape("openai models", "no data array"))?;
     Ok(data
         .iter()
         .filter_map(|m| {
@@ -186,6 +233,23 @@ pub(crate) fn parse_models(v: &Value) -> Result<Vec<ModelListing>, RemoteError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 思考链：非空的 `reasoning_content` 优先；空字符串按没有，退回到 `reasoning`；都空时为 None。
+    #[test]
+    fn empty_reasoning_falls_back() {
+        let reasoning = |message: Value| {
+            let v = json!({"choices": [{"message": message, "finish_reason": "stop"}]});
+            let parsed = parse_chat(&v).unwrap();
+            extract(&v, &parsed, &Scrub::default()).reasoning
+        };
+        let m =
+            |rc: Value, r: Value| json!({"content": "x", "reasoning_content": rc, "reasoning": r});
+        assert_eq!(reasoning(m(json!("a"), json!("b"))).as_deref(), Some("a"));
+        assert_eq!(reasoning(m(json!(""), json!("b"))).as_deref(), Some("b"));
+        assert_eq!(reasoning(m(json!(null), json!("b"))).as_deref(), Some("b"));
+        assert_eq!(reasoning(m(json!(""), json!(""))), None);
+        assert_eq!(reasoning(json!({"content": "x"})), None);
+    }
 
     #[test]
     fn replies_are_classified() {

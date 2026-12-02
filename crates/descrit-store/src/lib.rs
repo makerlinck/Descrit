@@ -2,12 +2,14 @@
 
 mod annotation;
 mod batch;
+mod calls;
 mod checkpoint;
 mod dataset;
 mod entity;
 mod fs;
 mod issue;
 mod media;
+mod prompts;
 mod reference;
 mod remote;
 mod schema;

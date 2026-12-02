@@ -1,6 +1,7 @@
-//! 画面描述的提示词 `desc.v1`：看图写 1–4 句英文描述，并标出表达参考词条或区域的片段（docs/05 §6.3）。
+//! 画面描述的提示词 `desc.v2`：看图写 1–4 句英文描述，并标出表达参考词条或区域的片段（docs/05 §6.3、§6.4）。
 //!
-//! - system：要求（客观、不猜作者、沿用参考写法、链接与分歧的输出、只回复 JSON）；
+//! - system：预设的正文（可以编辑；内置的为 [`BUILTIN_BODY`]：客观、不猜作者、沿用参考写法）、一个换行与固定的
+//!   输出约定（[`OUTPUT_CONTRACT`]：链接与分歧的输出、只回复 JSON），见 [`system_message`]；
 //! - user：图像，然后是文字 `References:` 加一行规范化的 JSON（键按字典序）：
 //!   `{"regions": [{"box": [x0, y0, x1, y1], "id": "R1", "label": "object", "terms": [...]}],
 //!     "terms": [{"name": "red_umbrella", "wording": "red umbrella"}]}`，box 为相对于发送图像的 0–1000 整数；
@@ -13,8 +14,9 @@ use crate::{
     TermCategory, surface_form, to_permille_box,
 };
 
-/// 提示词的版本：提示词文本、修复模板、输出 schema、解析的宽容度与参考的选择规则，任何一项改变都换新的版本号。
-pub const PROMPT_VERSION: &str = "desc.v1";
+/// 固定部分的版本：正文之外的全部（输出约定、user 消息的格式、修复轮的追问、输出 schema、解析的宽容度与参考的
+/// 选择规则），任何一项改变都换新的版本号。正文另以 SHA-256 标识。
+pub const PROMPT_VERSION: &str = "desc.v2";
 /// 结构化输出的 schema 名称（OpenAI 的 `json_schema.name`）。
 pub const SCHEMA_NAME: &str = "image_description";
 /// 解析时至多保留的模型链接数。
@@ -26,22 +28,30 @@ pub const MAX_REFERENCE_REGIONS: usize = 24;
 /// 参考词条数的默认上限（`DescriptionRun.max_reference_terms`）。
 pub const DEFAULT_MAX_REFERENCE_TERMS: usize = 48;
 
-const SYSTEM: &str = "\
+/// 内置预设的正文（system 消息中输出约定之前的部分）。
+pub const BUILTIN_BODY: &str = "\
 You write descriptions of images for an image dataset.
 Describe objectively what is visible in the image, in English, in 1 to 4 sentences and at most 120 words.
 Do not guess the artist, the source or the title of the work.
 After \"References:\" the user gives JSON with reference terms and regions found in the image by other tools.
 A term has a \"name\" and a \"wording\". A region has an \"id\", a \"label\", the \"terms\" it shows and a \"box\" [x0, y0, x1, y1] on a 0-1000 scale of the image width and height.
 When you mention what a reference term refers to, use its wording.
-Mention only what you can see; a reference does not have to be mentioned.
+Mention only what you can see; a reference does not have to be mentioned.";
+
+/// 输出约定：Descrit 固定附加在正文与一个换行之后（逐字固定，改动要换 [`PROMPT_VERSION`]）。
+pub const OUTPUT_CONTRACT: &str = "\
 For every phrase of your description that expresses reference terms or a region, add a link: \"text\" is the phrase copied exactly from \"nl\", \"terms\" are the names of the terms it expresses, \"region\" is the region id or null.
 If a reference term clearly contradicts the image, add it to \"disagreements\" with a one-sentence reason.
 Reply with only this JSON object and nothing else:
 {\"nl\": \"<description>\", \"links\": [{\"text\": \"<phrase>\", \"terms\": [\"<name>\"], \"region\": null}], \"disagreements\": [{\"term\": \"<name>\", \"reason\": \"<reason>\"}]}";
 
-/// system 消息（逐字固定，改动要换 [`PROMPT_VERSION`]）。
-pub fn system_prompt() -> &'static str {
-    SYSTEM
+/// system 消息：预设的正文（已规范化）、一个换行与输出约定。
+pub fn system_message(body: &str) -> String {
+    let mut out = String::with_capacity(body.len() + 1 + OUTPUT_CONTRACT.len());
+    out.push_str(body);
+    out.push('\n');
+    out.push_str(OUTPUT_CONTRACT);
+    out
 }
 
 /// 一个参考词条。
@@ -199,10 +209,10 @@ impl DescriptionProblem {
 /// 修复轮的追问（附在模型上一次的输出之后，作为新的 user 消息）。
 pub fn repair_instruction(problem: DescriptionProblem) -> String {
     let issue = match problem {
-        DescriptionProblem::Truncated => "your reply was cut off; keep it under 120 words",
+        DescriptionProblem::Truncated => "your reply was cut off; keep it shorter",
         DescriptionProblem::NotJson => "reply with only the JSON object",
         DescriptionProblem::NlMissing => "nl is missing",
-        DescriptionProblem::TooLong => "nl is too long; keep it under 120 words",
+        DescriptionProblem::TooLong => "nl is too long; keep it shorter",
         DescriptionProblem::NotEnglish => "the description must be in English",
     };
     format!("Your reply could not be used: {issue}. Reply again with only the JSON object.")
@@ -450,7 +460,8 @@ pub fn salient_terms(references: &[ReferenceCandidate]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// system 与 user 文字的逐字金样：改动它们必须换 PROMPT_VERSION。
+    /// system 与 user 文字的逐字金样：改动输出约定或 user 文字必须换 PROMPT_VERSION。内置正文加上输出约定
+    /// 与 `desc.v1` 的 system 消息逐字节相同（内置预设的描述结果不因拆分而改变）。
     #[test]
     fn golden_prompt() {
         let expected_system = concat!(
@@ -466,8 +477,14 @@ mod tests {
             "Reply with only this JSON object and nothing else:\n",
             "{\"nl\": \"<description>\", \"links\": [{\"text\": \"<phrase>\", \"terms\": [\"<name>\"], \"region\": null}], \"disagreements\": [{\"term\": \"<name>\", \"reason\": \"<reason>\"}]}"
         );
-        assert_eq!(system_prompt(), expected_system);
-        assert_eq!(PROMPT_VERSION, "desc.v1");
+        assert_eq!(system_message(BUILTIN_BODY), expected_system);
+        assert_eq!(PROMPT_VERSION, "desc.v2");
+        assert!(!BUILTIN_BODY.ends_with('\n') && !OUTPUT_CONTRACT.ends_with('\n'));
+        assert_eq!(
+            system_message("Be brief."),
+            format!("Be brief.\n{OUTPUT_CONTRACT}"),
+            "正文、一个换行与输出约定"
+        );
         let text = user_text(
             &[
                 ReferenceTerm::new("long_hair"),
@@ -489,12 +506,13 @@ mod tests {
             user_text(&[], &[]),
             "References:\n{\"regions\":[],\"terms\":[]}"
         );
-        // 修复轮的全部追问（逐字固定）：改动任何一条都要换 PROMPT_VERSION，再更新这里
+        // 修复轮的全部追问（逐字固定）：改动任何一条都要换 PROMPT_VERSION，再更新这里。不写具体的字数
+        // （字数的要求在可以编辑的正文中）
         let expected_repair = |p: DescriptionProblem| match p {
-            DescriptionProblem::Truncated => "your reply was cut off; keep it under 120 words",
+            DescriptionProblem::Truncated => "your reply was cut off; keep it shorter",
             DescriptionProblem::NotJson => "reply with only the JSON object",
             DescriptionProblem::NlMissing => "nl is missing",
-            DescriptionProblem::TooLong => "nl is too long; keep it under 120 words",
+            DescriptionProblem::TooLong => "nl is too long; keep it shorter",
             DescriptionProblem::NotEnglish => "the description must be in English",
         };
         for p in [

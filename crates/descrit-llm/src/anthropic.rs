@@ -10,21 +10,24 @@
 //!   不需要 beta 头）；`none` 只靠提示词；本协议没有 `json_object`（保存配置时已拒绝，这里按 `none` 处理）；
 //! - `max_tokens` 必填；不发送 temperature、top_p、top_k：自 `2026-10-21` 起任何模型收到它们都返回 400；
 //!   也不做 assistant 预填（新模型返回 400），最后一条消息总是 user；
-//! - 回复按顺序拼接 `content` 中所有 `text` 块（忽略 thinking、redacted_thinking 等块）；
+//! - 回复按顺序拼接 `content` 中所有 `text` 块（忽略 thinking、redacted_thinking 等块；调用记录另取 thinking
+//!   块的 `thinking`，以空行连接，作为思考链）；
 //!   `stop_reason = refusal` 为拒绝回答（HTTP 200，可能带 `stop_details`），`max_tokens` 与
 //!   `model_context_window_exceeded` 为截断；用量为 `usage.input_tokens`、`usage.output_tokens`；
 //! - 模型列表分页：`limit`（1–1000，默认 20）与 `after_id`，响应为 `{data, has_more, first_id, last_id}`；
 //! - 可重试的状态：408、429、500、502、503、504、529（overloaded），并遵从响应头 `x-should-retry`。
 
 use descrit_app::{
-    ChatRequest, Finish, LlmEndpoint, ModelListing, Part, RemoteError, Role, SentImage, Usage,
+    CallLog, ChatRequest, Finish, LlmEndpoint, ModelListing, Part, RemoteError, Role, SentImage,
+    Usage,
 };
-use descrit_domain::JsonMode;
+use descrit_domain::{CallExtraction, JsonMode};
 use descrit_net::{HeaderName, HeaderValue, Policy, Request, header};
 use serde_json::{Value, json};
 
 use crate::image::encode_jpeg;
-use crate::llm::{Parsed, Prepared, bad_shape, local_rejection};
+use crate::llm::{Parsed, Prepared, bad_shape, extraction_usage, local_rejection, verdict_of};
+use crate::record::{JsonBody, Scrub, extraction, sent_image};
 use crate::transport::{join, json_headers, secret_header};
 
 /// 请求头 `anthropic-version` 的值（API 版本）。
@@ -53,8 +56,10 @@ pub(crate) fn chat_request(
     ep: &LlmEndpoint,
     req: &ChatRequest,
     policy: Policy,
+    log: &CallLog,
 ) -> Result<Prepared, RemoteError> {
     let mut sent_images: Vec<SentImage> = Vec::new();
+    let mut image_at = Vec::new();
     let mut system: Vec<&str> = Vec::new();
     let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
@@ -77,6 +82,7 @@ pub(crate) fn chat_request(
             Role::Assistant => "assistant",
         };
         let mut images = Vec::new();
+        let mut recorded = Vec::new();
         let mut texts = Vec::new();
         for p in &m.parts {
             match p {
@@ -89,6 +95,7 @@ pub(crate) fn chat_request(
                         return Err(local_rejection("images can only be sent in user messages"));
                     }
                     let encoded = encode_jpeg(image, *max_edge)?;
+                    recorded.push((images.len(), sent_image(&encoded, *max_edge)));
                     images.push(json!({
                         "type": "image",
                         "source": {"type": "base64", "media_type": "image/jpeg", "data": encoded.base64()},
@@ -101,6 +108,12 @@ pub(crate) fn chat_request(
         // 内容为空的消息（例如空的 assistant 回复）不发送：API 拒绝它；相邻的同角色消息由 API 合并
         if images.is_empty() {
             continue;
+        }
+        for (block, image) in recorded {
+            image_at.push((
+                format!("/messages/{}/content/{block}/source/data", messages.len()),
+                image,
+            ));
         }
         messages.push(json!({"role": role, "content": images}));
     }
@@ -115,24 +128,59 @@ pub(crate) fn chat_request(
     if let (JsonMode::JsonSchema, Some(schema)) = (req.json_mode, &req.schema) {
         body["output_config"] = json!({"format": {"type": "json_schema", "schema": schema.schema}});
     }
-    let body = serde_json::to_vec(&body).map_err(|e| local_rejection(&e.to_string()))?;
-    let mut request = Request::post(join(&ep.base_url, "/v1/messages"), policy, body);
+    let mut body = JsonBody {
+        value: body,
+        images: image_at,
+    }
+    .finish(log, ep.secret.as_ref())?;
+    let sent = std::mem::take(&mut body.sent);
+    let mut request = Request::post(join(&ep.base_url, "/v1/messages"), policy, sent);
     json_headers(&mut request.headers);
     headers(&mut request, ep)?;
     Ok(Prepared {
         request,
+        body,
         sent_images,
     })
 }
 
+/// 调用记录中提取的部分（回复的形状已由 [`parse_chat`] 确认）：全部 text 块按顺序拼接为正文，全部 thinking
+/// 块的 thinking 按顺序以空行连接为思考链（redacted_thinking 不可读，不取）。
+pub(crate) fn extract(v: &Value, parsed: &Parsed, scrub: &Scrub) -> CallExtraction {
+    let blocks = v.get("content").and_then(Value::as_array);
+    let of_type = |kind: &str, field: &str| -> Vec<String> {
+        blocks
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
+            .filter_map(|b| b.get(field).and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    };
+    let texts = of_type("text", "text");
+    let thinking = of_type("thinking", "thinking");
+    let content = (!texts.is_empty()).then(|| texts.concat());
+    let reasoning = (!thinking.is_empty()).then(|| thinking.join("\n\n"));
+    extraction(
+        scrub,
+        content.as_deref(),
+        reasoning.as_deref(),
+        v.get("stop_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        extraction_usage(v.get("usage"), "input_tokens", "output_tokens"),
+        verdict_of(parsed.finish),
+    )
+}
+
 pub(crate) fn parse_chat(v: &Value) -> Result<Parsed, RemoteError> {
     if v.get("type").and_then(Value::as_str) == Some("error") {
-        return Err(bad_shape("anthropic messages", "an error object", v));
+        return Err(bad_shape("anthropic messages", "an error object"));
     }
     let blocks = v
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| bad_shape("anthropic messages", "no content array", v))?;
+        .ok_or_else(|| bad_shape("anthropic messages", "no content array"))?;
     let content: String = blocks
         .iter()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
@@ -182,7 +230,7 @@ pub(crate) fn parse_models_page(
     let data = v
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| bad_shape("anthropic models", "no data array", v))?;
+        .ok_or_else(|| bad_shape("anthropic models", "no data array"))?;
     let models: Vec<ModelListing> = data
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str))

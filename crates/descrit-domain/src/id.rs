@@ -172,6 +172,14 @@ ulid_id!(
     /// 导出记录 ID
     ExportId
 );
+ulid_id!(
+    /// 调用记录 ID（每次写入时新生成）
+    CallId
+);
+ulid_id!(
+    /// 用户提示词预设 ID（内置预设的 id 为 `builtin:<用途>`，见 `prompt::PresetId`）
+    UserPresetId
+);
 
 #[cfg(test)]
 mod tests {

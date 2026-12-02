@@ -28,6 +28,8 @@ base64 = "0.22"
 clap = { version = "4.6", features = ["derive", "env"] }
 csv = "1.4"
 dunce = "1"
+# 调用记录的压缩（descrit-store 写入、descrit-query 读取）：deflate，纯 Rust 的后端
+flate2 = "1.1"
 getrandom = "0.4"
 # 远程推理（descrit-llm）：Retry-After 的 HTTP 日期形式
 httpdate = "1"
@@ -39,6 +41,8 @@ http = "1"
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 kamadak-exif = "0.6"
+# 调用记录中回显的凭据与图像数据的查找（descrit-llm）：子串搜索
+memchr = "2"
 # 动态加载 ONNX Runtime：构建期不下载、不链接原生库（不启用 download-binaries / copy-dylibs / TLS）
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std", "tracing"] }
 # 凭据文件的加密（descrit-store）：ChaCha20-Poly1305 与系统随机数；与 rustls 用同一个加密库

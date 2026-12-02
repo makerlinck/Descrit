@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::prompt::{PromptPurpose, PromptRef};
 use crate::{
     GateResult, JsonMode, LinkDrops, MAX_REASON_CHARS, ProposalEntry, RegionQueryKind, RegionStatus,
 };
@@ -77,6 +78,13 @@ pub struct DescriptionRunSpec {
     pub other_general: bool,
     pub regions: bool,
     pub max_reference_terms: u32,
+    /// 所用的提示词预设与版本（省略时为内置预设）；每次开始执行时解析为具体的版本与正文
+    #[serde(default = "builtin_description_prompt")]
+    pub prompt: PromptRef,
+}
+
+fn builtin_description_prompt() -> PromptRef {
+    PromptRef::builtin(PromptPurpose::AcquireDescription)
 }
 
 impl DescriptionRunSpec {
@@ -85,16 +93,22 @@ impl DescriptionRunSpec {
         parse_llm_provider_id(&self.provider).unwrap_or((&self.provider, ""))
     }
 
-    /// 参数的哈希：参考的配置、提示词版本，以及模型的结构化输出方式、图像长边上限与最大输出 token。
-    /// 提示词、解析规则或模型的这些参数变化后不沿用上次拒绝的条目。
+    /// 参数的哈希：参考的配置、提示词（固定部分的版本与开始执行时解析出的正文的 SHA-256，不计预设的 id、名称与
+    /// 版本号），以及模型的结构化输出方式、图像长边上限与最大输出 token。提示词、解析规则或模型的这些参数变化后
+    /// 不沿用上次拒绝的条目；内容相同的两个预设（或版本）参数相同。
     pub fn params_hash(
         &self,
+        prompt_sha256: &str,
         json_mode: JsonMode,
         max_image_edge: u32,
         max_output_tokens: u32,
     ) -> String {
         let mut v = serde_json::to_value(self).expect("serializable");
+        if let Some(o) = v.as_object_mut() {
+            o.remove("prompt");
+        }
         v["prompt_version"] = crate::prompt::desc::PROMPT_VERSION.into();
+        v["prompt_sha256"] = prompt_sha256.into();
         v["json_mode"] = serde_json::to_value(json_mode).expect("serializable");
         v["max_image_edge"] = max_image_edge.into();
         v["max_output_tokens"] = max_output_tokens.into();
@@ -241,25 +255,55 @@ mod tests {
             other_general: true,
             regions: true,
             max_reference_terms: 48,
+            prompt: PromptRef::builtin(PromptPurpose::AcquireDescription),
         };
         assert_eq!(d.names(), ("local", "qwen"));
-        let base = d.params_hash(JsonMode::JsonSchema, 1568, 4096);
+        let sha = crate::prompt::body_sha256(crate::prompt::desc::BUILTIN_BODY);
+        let base = d.params_hash(&sha, JsonMode::JsonSchema, 1568, 4096);
         assert_eq!(
             base,
-            d.clone().params_hash(JsonMode::JsonSchema, 1568, 4096)
+            d.clone()
+                .params_hash(&sha, JsonMode::JsonSchema, 1568, 4096)
         );
         for other in [
             DescriptionRunSpec {
                 regions: false,
                 ..d.clone()
             }
-            .params_hash(JsonMode::JsonSchema, 1568, 4096),
-            d.params_hash(JsonMode::JsonObject, 1568, 4096),
-            d.params_hash(JsonMode::JsonSchema, 1024, 4096),
-            d.params_hash(JsonMode::JsonSchema, 1568, 2048),
+            .params_hash(&sha, JsonMode::JsonSchema, 1568, 4096),
+            d.params_hash(&sha, JsonMode::JsonObject, 1568, 4096),
+            d.params_hash(&sha, JsonMode::JsonSchema, 1024, 4096),
+            d.params_hash(&sha, JsonMode::JsonSchema, 1568, 2048),
+            // 正文的内容不同
+            d.params_hash(
+                &crate::prompt::body_sha256("Be brief."),
+                JsonMode::JsonSchema,
+                1568,
+                4096,
+            ),
         ] {
             assert_ne!(base, other);
         }
+        // 只计正文的内容：引用的预设与版本号（以及名称）不进入参数
+        let user = DescriptionRunSpec {
+            prompt: PromptRef {
+                preset: crate::prompt::PresetId::parse("01J00000000000000000000000").unwrap(),
+                version: Some(3),
+            },
+            ..d.clone()
+        };
+        assert_eq!(
+            user.params_hash(&sha, JsonMode::JsonSchema, 1568, 4096),
+            base,
+            "内容相同的两个预设参数相同"
+        );
+        // 任务参数中省略 prompt 时为内置预设
+        let parsed: DescriptionRunSpec = serde_json::from_value(serde_json::json!({
+            "provider": "llm:local/qwen", "character": true, "localizable": true,
+            "other_general": true, "regions": true, "max_reference_terms": 48
+        }))
+        .unwrap();
+        assert_eq!(parsed, d);
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"provider": "region:la", "localizable_terms": true, "custom": [],

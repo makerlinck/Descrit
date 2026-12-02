@@ -91,6 +91,13 @@ impl Store for SqliteStore {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
         Ok(Box::new(SqliteTx { conn, open: true }))
     }
+
+    fn encode_call(
+        &self,
+        record: &descrit_domain::CallRecord,
+    ) -> StoreResult<descrit_app::EncodedCall> {
+        crate::calls::encode(record)
+    }
 }
 
 pub(crate) struct SqliteTx<'a> {
@@ -386,6 +393,8 @@ impl Tx for SqliteTx<'_> {
             "DELETE FROM dataset_members WHERE rid = (SELECT rid FROM assets WHERE asset_id = ?1)",
             "DELETE FROM collection_members WHERE asset_id = ?1",
             "DELETE FROM sources WHERE asset_id = ?1",
+            "DELETE FROM annotation_calls WHERE asset_id = ?1",
+            "DELETE FROM annotation_call_replacements WHERE asset_id = ?1",
             "DELETE FROM assets WHERE asset_id = ?1",
         ] {
             self.conn
@@ -1305,6 +1314,74 @@ impl Tx for SqliteTx<'_> {
 
     fn delete_region_provider(&mut self, name: &str) -> StoreResult<bool> {
         crate::remote::delete_region_provider(&self.conn, name)
+    }
+
+    fn prompt_presets(
+        &mut self,
+        purpose: Option<descrit_domain::prompt::PromptPurpose>,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptPreset>> {
+        crate::prompts::presets(&self.conn, purpose)
+    }
+
+    fn prompt_preset(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptPreset>> {
+        crate::prompts::preset(&self.conn, id)
+    }
+
+    fn put_prompt_preset(
+        &mut self,
+        preset: &descrit_domain::prompt::PromptPreset,
+    ) -> StoreResult<()> {
+        crate::prompts::put_preset(&self.conn, preset)
+    }
+
+    fn delete_prompt_preset(&mut self, id: descrit_domain::UserPresetId) -> StoreResult<bool> {
+        crate::prompts::delete_preset(&self.conn, id)
+    }
+
+    fn prompt_versions(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Vec<descrit_domain::prompt::PromptVersion>> {
+        crate::prompts::versions(&self.conn, id, None)
+    }
+
+    fn latest_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>> {
+        Ok(crate::prompts::versions(&self.conn, id, Some(1))?
+            .into_iter()
+            .next())
+    }
+
+    fn prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: u32,
+    ) -> StoreResult<Option<descrit_domain::prompt::PromptVersion>> {
+        crate::prompts::version(&self.conn, id, version)
+    }
+
+    fn insert_prompt_version(
+        &mut self,
+        id: descrit_domain::UserPresetId,
+        version: &descrit_domain::prompt::PromptVersion,
+    ) -> StoreResult<()> {
+        crate::prompts::insert_version(&self.conn, id, version)
+    }
+
+    fn put_annotation_call(&mut self, call: &descrit_app::EncodedCall) -> StoreResult<()> {
+        crate::calls::put(&self.conn, call)
+    }
+
+    fn annotation_call(
+        &mut self,
+        id: descrit_domain::CallId,
+    ) -> StoreResult<Option<descrit_domain::CallRecord>> {
+        crate::calls::get(&self.conn, id)
     }
 }
 

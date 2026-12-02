@@ -1521,7 +1521,11 @@ async fn every_protected_operation_requires_auth() {
                 .replace("{run_id}", MISSING_ULID)
                 .replace("{export_id}", MISSING_ULID)
                 .replace("{item_id}", "onnxruntime-cpu")
-                .replace("{name}", "missing");
+                .replace("{name}", "missing")
+                .replace("{preset_id}", MISSING_ULID)
+                .replace("{item_key}", MISSING_ASSET)
+                .replace("{call_id}", MISSING_ULID)
+                .replace("{index}", "0");
             let mut rb = s.client.request(method.clone(), s.url(&path));
             if matches!(method, Method::POST | Method::PATCH | Method::PUT) {
                 rb = rb.json(&json!({}));
@@ -1533,9 +1537,10 @@ async fn every_protected_operation_requires_auth() {
         }
     }
     assert_eq!(
-        checked, 132,
+        checked, 143,
         "受保护的接口数（M1 32、M2a 16、M2b 参考词库 7、等价与统一 5、实体 5、问题 5、批次 8、M3 profile 9、\
-         数据集与目标 12、构建与产物 15、导出 5、自动获取 1、远程提供方与凭据 12）：契约中的全部接口"
+         数据集与目标 12、构建与产物 15、导出 5、自动获取 1、远程提供方与凭据 12、提示词预设 7、调用记录 4）：\
+         契约中的全部接口"
     );
     server.stop().await;
 }
