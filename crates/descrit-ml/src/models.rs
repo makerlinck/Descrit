@@ -1,20 +1,37 @@
 //! `descrit_app::Models` 的实现：模型注册表与会话缓存。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use descrit_app::{
-    LoadedSession, ModelError, ModelInfo, ModelRegistry, Models, TagTable, TaggerSession,
+    CatalogEntry, CatalogFile, CatalogKind, CatalogState, FetchDone, FetchError, FetchObserver,
+    FetchRequest, LoadedSession, ManifestSource, ModelError, ModelInfo, ModelRegistry, Models,
+    TagTable, TaggerSession,
 };
-use descrit_domain::{ExecutionProvider, ModelProblem};
+use descrit_domain::{ExecutionProvider, JobId, ModelProblem};
 
+use crate::catalog::{self, Catalog, RuntimeSpec};
 use crate::config::MlConfig;
+use crate::fetch::{self, Fetcher, Fs, ManagedCheck, Occupancy, StdFs};
+use crate::files::{Stamp, stamp_at};
 use crate::registry::{self, ModelEntry};
-use crate::runtime::{self, RuntimeState};
+use crate::runtime::{self, ManagedRuntime, RuntimeState};
 use crate::session::{self, LoadRequest, OrtTaggerSession, ShaCache};
+
+/// 按清单安装过、但出现这些问题时，清单项为 damaged（可以重新获取并替换）。
+const DAMAGED_PROBLEMS: [ModelProblem; 5] = [
+    ModelProblem::FilesMissing,
+    ModelProblem::FileRejected,
+    ModelProblem::ManifestInvalid,
+    ModelProblem::TagsInvalid,
+    ModelProblem::ChecksumMismatch,
+];
 
 /// 基于 ONNX Runtime 的模型注册表（`descrit_app::Models`）。
 ///
@@ -32,11 +49,22 @@ pub struct OrtModels {
     load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     sha_cache: ShaCache,
     epoch: Instant,
+    /// 内置清单（测试可以替换）
+    catalog: Catalog,
+    /// 出站 HTTP 客户端（由组合根注入）；没有时获取总是失败
+    net: Option<descrit_net::Client>,
+    fs: Arc<dyn Fs>,
+    /// 托管运行库的 sha256，按（路径, 文件戳）缓存：扫描时计算清单项状态用（加载前的核对不用缓存）
+    managed_sha: Mutex<Option<(PathBuf, Stamp, String)>>,
 }
 
 struct State {
     models_dir: PathBuf,
     slots: BTreeMap<String, Slot>,
+    /// 扫描时运行库清单项的状态（本平台没有运行库项时为 None）
+    runtime_item: Option<CatalogState>,
+    /// 扫描时安装位置已被占用、但不是模型目录的清单模型（符号链接、文件或 model_id 不合法的项）
+    occupied: BTreeSet<String>,
 }
 
 struct Slot {
@@ -86,6 +114,19 @@ impl Slot {
 
     fn problem(&self) -> Option<&(ModelProblem, String)> {
         self.entry.problem.as_ref().or(self.load_problem.as_ref())
+    }
+
+    /// 清单模型的状态：manifest 指向清单中的 sha256 时为 installed（有文件类问题时 damaged），否则 present。
+    fn catalog_state(&self, expected_sha256: &str) -> CatalogState {
+        let from_catalog = self.entry.manifest == ManifestSource::File
+            && self.entry.declared_sha256.as_deref() == Some(expected_sha256);
+        if !from_catalog {
+            return CatalogState::Present;
+        }
+        match self.problem() {
+            Some((p, _)) if DAMAGED_PROBLEMS.contains(p) => CatalogState::Damaged,
+            _ => CatalogState::Installed,
+        }
     }
 
     fn info(&self) -> ModelInfo {
@@ -153,30 +194,235 @@ impl OrtModels {
         env_ort_dylib_path: Option<OsString>,
         exe_dir: Option<PathBuf>,
     ) -> Self {
+        Self::open_full(
+            config,
+            env_ort_dylib_path,
+            exe_dir,
+            Catalog::builtin(),
+            Arc::new(StdFs),
+        )
+    }
+
+    /// 同 `open_with`，清单与文件系统操作也由调用方给出（测试用）。
+    pub(crate) fn open_full(
+        config: MlConfig,
+        env_ort_dylib_path: Option<OsString>,
+        exe_dir: Option<PathBuf>,
+        catalog: Catalog,
+        fs: Arc<dyn Fs>,
+    ) -> Self {
         let gpu_eps = runtime::configured_gpu_eps(&config.execution_providers);
-        let runtime = runtime::locate_and_load(
-            config.onnxruntime.as_deref(),
-            env_ort_dylib_path.as_deref(),
-            &config.data_dir,
-            exe_dir.as_deref(),
-        );
-        let (models_dir, entries) = registry::scan(&config.models_dir);
-        tracing::info!(models_dir = %models_dir.display(), models = entries.len(), "scanned models");
-        let slots = entries
-            .into_iter()
-            .map(|e| (e.id.clone(), Slot::new(e)))
-            .collect();
-        Self {
+        let models = Self {
             config,
             env_ort_dylib_path,
             exe_dir,
             gpu_eps,
-            runtime: Mutex::new(runtime),
-            state: Mutex::new(State { models_dir, slots }),
+            runtime: Mutex::new(RuntimeState::Missing),
+            state: Mutex::new(State {
+                models_dir: PathBuf::new(),
+                slots: BTreeMap::new(),
+                runtime_item: None,
+                occupied: BTreeSet::new(),
+            }),
             load_locks: Mutex::new(HashMap::new()),
             sha_cache: ShaCache::default(),
             epoch: Instant::now(),
+            catalog,
+            net: None,
+            fs,
+            managed_sha: Mutex::new(None),
+        };
+        *lock(&models.runtime) = models.locate_runtime();
+        let (models_dir, entries) = registry::scan(&models.config.models_dir);
+        tracing::info!(models_dir = %models_dir.display(), models = entries.len(), "scanned models");
+        {
+            let mut state = lock(&models.state);
+            state.slots = entries
+                .into_iter()
+                .map(|e| (e.id.clone(), Slot::new(e)))
+                .collect();
+            state.models_dir = models_dir;
+            models.scan_catalog(&mut state);
         }
+        models
+    }
+
+    /// 注入出站 HTTP 客户端（自动获取用）。
+    #[must_use]
+    pub fn with_net(mut self, client: descrit_net::Client) -> Self {
+        self.net = Some(client);
+        self
+    }
+
+    fn managed_library(&self) -> Option<(PathBuf, &RuntimeSpec)> {
+        let spec = self.catalog.runtime.as_ref()?;
+        Some((fetch::managed_library(&self.config.data_dir, spec), spec))
+    }
+
+    /// 查找并加载运行库（托管的运行库加载前核对 SHA-256）。
+    fn locate_runtime(&self) -> RuntimeState {
+        let managed = self.managed_library();
+        runtime::locate_and_load(&runtime::Lookup {
+            configured: self.config.onnxruntime.as_deref(),
+            env_ort_dylib_path: self.env_ort_dylib_path.as_deref(),
+            data_dir: &self.config.data_dir,
+            managed: managed.as_ref().map(|(path, spec)| ManagedRuntime {
+                path,
+                sha256: &spec.library.sha256,
+            }),
+            exe_dir: self.exe_dir.as_deref(),
+        })
+    }
+
+    /// 扫描时计算清单项的状态：运行库（托管目录不存在 → not_installed；动态库与清单一致 → installed；
+    /// 否则 damaged）与安装位置被别的内容占用的模型。运行库与查找时用同一个判断（`check_managed_library`，
+    /// 跟随符号链接）。
+    fn scan_catalog(&self, state: &mut State) {
+        state.runtime_item = self.managed_library().map(|(path, spec)| {
+            let dir = path
+                .parent()
+                .expect("the managed library is in a directory");
+            if fs::symlink_metadata(dir).is_err() {
+                return CatalogState::NotInstalled;
+            }
+            match fetch::check_managed_library(&path, &spec.library.sha256, &|p| {
+                self.managed_sha256(p)
+            }) {
+                ManagedCheck::Matches => CatalogState::Installed,
+                ManagedCheck::Unreadable(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "cannot read the managed ONNX Runtime library");
+                    CatalogState::Damaged
+                }
+                _ => CatalogState::Damaged,
+            }
+        });
+        state.occupied = self
+            .catalog
+            .models
+            .iter()
+            .filter(|m| {
+                !state.slots.contains_key(&m.item_id)
+                    && fs::symlink_metadata(state.models_dir.join(&m.item_id)).is_ok()
+            })
+            .map(|m| m.item_id.clone())
+            .collect();
+    }
+
+    /// 托管动态库的 SHA-256，按文件戳（大小与修改时间，跟随符号链接）缓存，`rescan` 不必每次重读约 20 MB。
+    ///
+    /// 局限：大小不变、修改时间在同一个时间戳刻度内的改动，以及运行期间的静默损坏，在文件戳变化或进程重启之前
+    /// 看不出来，清单状态可能仍是 installed。这只影响显示的状态：加载前的核对（`runtime::locate_and_load`）
+    /// 与获取前的判断不用这个缓存，每次重新计算。
+    fn managed_sha256(&self, path: &Path) -> io::Result<String> {
+        let stamp = stamp_at(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a regular file"))?;
+        let mut cache = lock(&self.managed_sha);
+        if let Some((p, s, sha)) = &*cache
+            && p == path
+            && *s == stamp
+        {
+            return Ok(sha.clone());
+        }
+        let sha = fetch::file_sha256(path)?;
+        *cache = Some((path.to_path_buf(), stamp, sha.clone()));
+        Ok(sha)
+    }
+
+    fn catalog_entries(&self, state: &State) -> Vec<CatalogEntry> {
+        let mut out = Vec::new();
+        if let (Some((path, spec)), Some(item_state)) = (self.managed_library(), state.runtime_item)
+        {
+            out.push(CatalogEntry {
+                item_id: spec.item_id.clone(),
+                kind: CatalogKind::Runtime,
+                name: spec.name.clone(),
+                version: spec.version.clone(),
+                size: spec.package_size,
+                license: Some(spec.license.clone()),
+                homepage: Some(spec.homepage.clone()),
+                sources: self.config.nuget_sources.clone(),
+                destination: path.to_string_lossy().into_owned(),
+                recommended: true,
+                state: item_state,
+                files: vec![CatalogFile {
+                    name: spec.package_file.clone(),
+                    size: spec.package_size,
+                }],
+            });
+        }
+        for m in &self.catalog.models {
+            let item_state = match state.slots.get(&m.item_id) {
+                Some(slot) => slot.catalog_state(&m.model.sha256),
+                None if state.occupied.contains(&m.item_id) => CatalogState::Present,
+                None => CatalogState::NotInstalled,
+            };
+            let files = m.files();
+            out.push(CatalogEntry {
+                item_id: m.item_id.clone(),
+                kind: CatalogKind::Model,
+                name: m.name.clone(),
+                version: m.revision.clone(),
+                size: files.iter().map(|f| f.size).sum(),
+                license: Some(m.license.clone()),
+                homepage: Some(m.homepage()),
+                sources: self.config.huggingface_endpoints.clone(),
+                destination: state
+                    .models_dir
+                    .join(&m.item_id)
+                    .to_string_lossy()
+                    .into_owned(),
+                recommended: m.recommended,
+                state: item_state,
+                files: files
+                    .iter()
+                    .map(|f| CatalogFile {
+                        name: f.name.clone(),
+                        size: f.size,
+                    })
+                    .collect(),
+            });
+        }
+        out
+    }
+
+    /// 放置模型前（执行时）判断安装位置：不存在 → 可以放置；是按清单安装过、但已损坏的模型目录 → 可以替换；
+    /// 其余（手动放置的模型、符号链接、文件、完好的已安装模型）→ 占用。重新扫描这个目录，不依赖上次扫描的结果；
+    /// 加载时才发现的 sha256 不符沿用注册表中的记录（文件没有变化时）。
+    fn occupancy(&self, spec: &catalog::ModelSpec, target: &Path) -> Occupancy {
+        let Ok(meta) = fs::symlink_metadata(target) else {
+            return Occupancy::Free;
+        };
+        if !meta.is_dir() {
+            return Occupancy::Occupied;
+        }
+        let entry = registry::scan_model(target.to_path_buf(), spec.item_id.clone());
+        let mut slot = Slot::new(entry);
+        if let Some(prev) = lock(&self.state).slots.get(&spec.item_id)
+            && prev.entry.stamps == slot.entry.stamps
+            && prev.entry.spec == slot.entry.spec
+        {
+            slot.load_problem.clone_from(&prev.load_problem);
+        }
+        match slot.catalog_state(&spec.model.sha256) {
+            CatalogState::Installed => Occupancy::Installed,
+            CatalogState::Damaged => Occupancy::Damaged,
+            _ => Occupancy::Occupied,
+        }
+    }
+
+    fn fetcher(&self) -> Fetcher<'_> {
+        Fetcher {
+            client: self.net.as_ref(),
+            fs: &*self.fs,
+        }
+    }
+
+    /// 两处 staging 的根目录。
+    fn staging_roots(&self) -> Vec<PathBuf> {
+        vec![
+            lock(&self.state).models_dir.join(fetch::MODEL_STAGING),
+            fetch::managed_root(&self.config.data_dir).join(fetch::RUNTIME_STAGING),
+        ]
     }
 
     fn load_lock(&self, model_id: &str) -> Arc<Mutex<()>> {
@@ -298,19 +544,16 @@ impl Models for OrtModels {
             models_dir: state.models_dir.to_string_lossy().into_owned(),
             runtime,
             models: state.slots.values().map(Slot::info).collect(),
+            catalog: self.catalog_entries(&state),
         }
     }
 
     fn rescan(&self) -> ModelRegistry {
         {
+            // 已加载的运行库在进程内不会更换：新安装的托管运行库只在运行库仍不可用时立即生效
             let mut runtime = lock(&self.runtime);
             if !matches!(*runtime, RuntimeState::Ready(_)) {
-                *runtime = runtime::locate_and_load(
-                    self.config.onnxruntime.as_deref(),
-                    self.env_ort_dylib_path.as_deref(),
-                    &self.config.data_dir,
-                    self.exe_dir.as_deref(),
-                );
+                *runtime = self.locate_runtime();
             }
         }
         let (models_dir, entries) = registry::scan(&self.config.models_dir);
@@ -330,6 +573,7 @@ impl Models for OrtModels {
                 }
             }
             state.models_dir = models_dir;
+            self.scan_catalog(&mut state);
         }
         self.registry()
     }
@@ -384,5 +628,56 @@ impl Models for OrtModels {
             }
         }
         out
+    }
+
+    fn fetch(
+        &self,
+        request: &FetchRequest<'_>,
+        observer: &mut dyn FetchObserver,
+        cancel: &AtomicBool,
+    ) -> Result<FetchDone, FetchError> {
+        if let Some(spec) = self
+            .catalog
+            .runtime
+            .as_ref()
+            .filter(|r| r.item_id == request.item_id)
+        {
+            return self
+                .fetcher()
+                .runtime(spec, &self.config.data_dir, request, observer, cancel);
+        }
+        let spec = self
+            .catalog
+            .model(request.item_id)
+            .ok_or_else(|| FetchError::UnknownItem(request.item_id.to_string()))?;
+        let models_dir = lock(&self.state).models_dir.clone();
+        self.fetcher().model(
+            spec,
+            &models_dir,
+            &|target| self.occupancy(spec, target),
+            request,
+            observer,
+            cancel,
+        )
+    }
+
+    fn discard_fetch(&self, job_id: JobId) {
+        self.fetcher().discard(&self.staging_roots(), job_id);
+    }
+
+    fn sweep_fetch_staging(&self, keep: &[JobId]) -> usize {
+        let fetcher = self.fetcher();
+        let removed = fetcher.sweep(&self.staging_roots(), keep);
+        // 上次没能删除的旧版本（例如当时仍被加载）。只在当前版本已经安装好时删除：否则旧版本可能是唯一能用的
+        if let Some((path, spec)) = self.managed_library()
+            && matches!(
+                fetch::check_managed_library(&path, &spec.library.sha256, &|p| self
+                    .managed_sha256(p)),
+                ManagedCheck::Matches
+            )
+        {
+            fetcher.remove_other_versions(&fetch::managed_root(&self.config.data_dir), &spec.dir);
+        }
+        removed
     }
 }

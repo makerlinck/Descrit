@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use descrit_domain::{
-    AnnotateCounts, AssetId, CompileCounts, ExportCounts, ItemStatus, JobError, JobId, JobKind,
-    JobResult, JobStatus, ResourceClass, ReviewCounts, Timestamp, UnifyCounts,
+    AnnotateCounts, AssetId, CompileCounts, ExportCounts, FetchProgress, ItemStatus, JobError,
+    JobId, JobKind, JobResult, JobStatus, ResourceClass, ReviewCounts, Timestamp, UnifyCounts,
     retryable_item_error_sql,
 };
 use rusqlite::types::Value;
@@ -37,6 +37,8 @@ struct StoredProgress {
     unify: UnifyCounts,
     compile: CompileCounts,
     export: ExportCounts,
+    #[serde(default)]
+    fetch: Option<FetchProgress>,
 }
 
 const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progress_json, error, held, \
@@ -45,6 +47,9 @@ const JOB_COLUMNS: &str = "job_id, kind, subject, status, resource_class, progre
 struct JobRow {
     view: JobView,
     held: bool,
+    /// 获取任务最近的下载速率（字节 / 秒）与最近一次收到数据的时间
+    rate: Option<f64>,
+    received_at: Option<Timestamp>,
 }
 
 fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
@@ -59,7 +64,9 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
     let status = JobStatus::parse(&text(3)?).ok_or_else(|| data_err("job status"))?;
     let p: StoredProgress = serde_json::from_str(&text(5)?).map_err(data_err)?;
     let error: Option<String> = row.get(6)?;
-    let result = status.is_finished().then_some(match kind {
+    // fetch 的结果描述一次完成的安装：失败与取消时没有结果（与 Job::result 一致）
+    let has_result = status.is_finished() && (kind != JobKind::Fetch || status == JobStatus::Done);
+    let result = has_result.then_some(match kind {
         JobKind::Import => JobResult::Import {
             added: p.added,
             duplicates: p.duplicates,
@@ -98,7 +105,21 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             skipped: p.export.skipped,
             failed: p.failed,
         },
+        JobKind::Fetch => {
+            let f = p.fetch.clone().unwrap_or_default();
+            JobResult::Fetch {
+                item_id: f.item_id,
+                version: f.version,
+                source: f.source,
+                downloaded: f.downloaded,
+                path: f.path,
+            }
+        }
     });
+    let (rate, received_at) = p
+        .fetch
+        .as_ref()
+        .map_or((None, None), |f| (f.rate, f.received_at));
     Ok(JobRow {
         view: JobView {
             job_id: JobId::parse(&text(0)?).map_err(data_err)?,
@@ -127,16 +148,20 @@ fn job_row(row: &Row<'_>) -> QueryResult<JobRow> {
             finished_at: opt_ts(10)?,
         },
         held: row.get(7)?,
+        rate,
+        received_at,
     })
 }
 
 /// 补全派生字段：排队位置、预计剩余时间、第一条失败项的错误。
 fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
+    // 各资源类有各自的槽位：按类分别排队，位置是在同类排队任务中的序号
     let positions: HashMap<String, u64> = conn
-        .prepare_cached("SELECT job_id FROM jobs WHERE status = 'queued' AND held = 0 ORDER BY created_at, job_id")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .enumerate()
-        .map(|(i, id)| id.map(|id| (id, i as u64 + 1)))
+        .prepare_cached(
+            "SELECT job_id, ROW_NUMBER() OVER (PARTITION BY resource_class ORDER BY created_at, job_id)
+               FROM jobs WHERE status = 'queued' AND held = 0",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
         .collect::<rusqlite::Result<_>>()?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -151,35 +176,45 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
         retryable_item_error_sql("(SELECT kind FROM jobs WHERE job_id = ?1)", "error")
     ))?;
     rows.into_iter()
-        .map(|JobRow { mut view, held }| {
-            let id = view.job_id.to_string();
-            if view.status == JobStatus::Queued && !held {
-                view.queue_position = positions.get(&id).copied();
-            }
-            if view.status == JobStatus::Running {
-                view.eta_seconds = eta(&view, now_ms);
-            }
-            if view.progress.failed > 0 {
-                let e: Option<Option<String>> =
-                    first_error.query_row([&id], |r| r.get(0)).optional()?;
-                view.first_item_error = e
-                    .flatten()
-                    .map(|e| serde_json::from_str::<JobError>(&e))
-                    .transpose()
-                    .map_err(data_err)?;
-            }
-            // 与 App::retry_job 一致：整体失败的任务、被取消的 compile / export 任务（继续处理剩余的项），或含有
-            // 可重试失败项的已结束任务
-            view.retryable = match view.status {
-                JobStatus::Failed => true,
-                JobStatus::Cancelled if view.kind.resumable_after_cancel() => true,
-                JobStatus::Done | JobStatus::Cancelled if view.progress.failed > 0 => {
-                    has_retryable.query_row([&id], |r| r.get(0))?
+        .map(
+            |JobRow {
+                 mut view,
+                 held,
+                 rate,
+                 received_at,
+             }| {
+                let id = view.job_id.to_string();
+                if view.status == JobStatus::Queued && !held {
+                    view.queue_position = positions.get(&id).copied();
                 }
-                _ => false,
-            };
-            Ok(view)
-        })
+                if view.status == JobStatus::Running {
+                    view.eta_seconds = match view.kind {
+                        JobKind::Fetch => fetch_eta(&view, rate, received_at, now_ms),
+                        _ => eta(&view, now_ms),
+                    };
+                }
+                if view.progress.failed > 0 {
+                    let e: Option<Option<String>> =
+                        first_error.query_row([&id], |r| r.get(0)).optional()?;
+                    view.first_item_error = e
+                        .flatten()
+                        .map(|e| serde_json::from_str::<JobError>(&e))
+                        .transpose()
+                        .map_err(data_err)?;
+                }
+                // 与 App::retry_job 一致：整体失败的任务、被取消的 compile / export 任务（继续处理剩余的项），或含有
+                // 可重试失败项的已结束任务
+                view.retryable = match view.status {
+                    JobStatus::Failed => true,
+                    JobStatus::Cancelled if view.kind.resumable_after_cancel() => true,
+                    JobStatus::Done | JobStatus::Cancelled if view.progress.failed > 0 => {
+                        has_retryable.query_row([&id], |r| r.get(0))?
+                    }
+                    _ => false,
+                };
+                Ok(view)
+            },
+        )
         .collect()
 }
 
@@ -193,6 +228,25 @@ fn eta(view: &JobView, now_ms: i64) -> Option<f64> {
     }
     let per_item = (now_ms - started) as f64 / 1000.0 / processed as f64;
     Some((total.saturating_sub(processed) as f64 * per_item).max(0.0))
+}
+
+/// 获取任务的下载超过这么久没有新数据时（停滞）不估计剩余时间。
+const FETCH_STALL_MS: i64 = 10_000;
+
+/// 获取任务按最近的下载速率估计剩余时间（续传前已有的字节与排队、重启的停顿不影响估计）；没有速率或停滞时为
+/// None。
+fn fetch_eta(
+    view: &JobView,
+    rate: Option<f64>,
+    received_at: Option<Timestamp>,
+    now_ms: i64,
+) -> Option<f64> {
+    let total = view.progress.total?;
+    let rate = rate.filter(|r| r.is_finite() && *r > 0.0)?;
+    if now_ms.saturating_sub(received_at?.unix_millis()) > FETCH_STALL_MS {
+        return None;
+    }
+    Some((total.saturating_sub(view.progress.done) as f64 / rate).max(0.0))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,6 +328,23 @@ impl Queries {
                 items: complete(conn, out)?,
                 next_cursor,
             })
+        })
+    }
+
+    /// 排队中或进行中的获取任务：清单项（item_id，即任务的 subject）→ 任务。同一清单项至多一个。
+    pub fn active_fetches(&self) -> QueryResult<HashMap<String, JobId>> {
+        self.with(|conn| {
+            let mut st = conn.prepare_cached(
+                "SELECT subject, job_id FROM jobs
+                  WHERE kind = 'fetch' AND status IN ('queued', 'running') AND subject IS NOT NULL",
+            )?;
+            let mut rows = st.query([])?;
+            let mut out = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(1)?;
+                out.insert(r.get(0)?, JobId::parse(&id).map_err(data_err)?);
+            }
+            Ok(out)
         })
     }
 

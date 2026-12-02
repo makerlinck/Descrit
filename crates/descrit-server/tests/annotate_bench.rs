@@ -164,6 +164,7 @@ async fn annotate_throughput_real_model() {
         execution_providers: ml.execution_providers.clone(),
         intra_threads: threads,
         model_idle_unload: ml.model_idle_unload,
+        ..descrit_ml::MlConfig::new(data.clone())
     }));
     let timing = Arc::new(Timing {
         infer_ns: AtomicU64::new(0),

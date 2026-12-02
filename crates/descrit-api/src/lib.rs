@@ -211,6 +211,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/annotate", post(annotate::annotate))
         .route("/api/models", get(annotate::models))
         .route("/api/models/rescan", post(annotate::rescan))
+        .route("/api/models/catalog/{item_id}/fetch", post(annotate::fetch))
         .route("/api/models/{model_id}/test", post(annotate::test_model))
         .route(
             "/api/settings",

@@ -552,8 +552,19 @@ fn job_views() {
     held.held = true;
     let queued_b = mk(4, 3);
     let mut done = mk(5, 4);
+    // net 类（获取）与 cpu 类分别排队
+    let mut fetch = Job::new(
+        JobId(ulid::Ulid(60)),
+        JobParams::Fetch {
+            item_id: "wd-vit-tagger-v3".into(),
+            source: None,
+        },
+        Some("wd-vit-tagger-v3".into()),
+        t(2),
+    );
+    fetch.resource_class = descrit_domain::ResourceClass::Net;
     let mut tx = f.store.begin().unwrap();
-    for j in [&running, &queued_a, &held, &queued_b, &done] {
+    for j in [&running, &queued_a, &held, &queued_b, &done, &fetch] {
         tx.insert_job(j).unwrap();
     }
     let items: Vec<JobItem> = (0..3)
@@ -588,12 +599,24 @@ fn job_views() {
     let ids: Vec<_> = page.items.iter().map(|j| j.job_id).collect();
     assert_eq!(
         ids,
-        vec![done.id, queued_b.id, held.id, queued_a.id, running.id],
-        "created_at 倒序"
+        vec![
+            done.id,
+            queued_b.id,
+            fetch.id,
+            held.id,
+            queued_a.id,
+            running.id
+        ],
+        "created_at 倒序（相同时按 job_id 倒序）"
     );
     let by_id = |id: JobId| page.items.iter().find(|j| j.job_id == id).unwrap().clone();
     assert_eq!(by_id(queued_a.id).queue_position, Some(1));
     assert_eq!(by_id(queued_b.id).queue_position, Some(2));
+    assert_eq!(
+        by_id(fetch.id).queue_position,
+        Some(1),
+        "net 类从 1 开始，与 cpu 类分别编号"
+    );
     assert_eq!(by_id(held.id).queue_position, None, "finish 前不参与排队");
     assert!(by_id(running.id).eta_seconds.is_some());
     let d = by_id(done.id);
@@ -664,8 +687,19 @@ fn job_views() {
             second.next_cursor.as_deref(),
         )
         .unwrap();
-    assert_eq!(third.items.len(), 1);
-    assert!(third.next_cursor.is_none());
+    let fourth =
+        f.q.jobs(
+            &[JobStatus::Queued],
+            false,
+            Some(1),
+            third.next_cursor.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(fourth.items.len(), 1);
+    assert!(
+        fourth.next_cursor.is_none(),
+        "排队中的 4 个（含 held 与 net 类）"
+    );
     assert!(matches!(
         f.q.jobs(&[], false, Some(0), None),
         Err(QueryError::Invalid(_))
@@ -693,6 +727,50 @@ fn job_views() {
             .is_none()
     );
     assert!(f.q.job(JobId(ulid::Ulid(77))).unwrap().is_none());
+}
+
+/// 获取任务按最近的速率估计剩余时间；超过 10 秒没有新数据（停滞）或没有速率时不估计。
+#[test]
+fn fetch_eta_is_null_when_the_download_stalls() {
+    let f = fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let cases = [
+        (Some(100.0), Some(now - 1_000), Some(5.0)),
+        (Some(100.0), Some(now - 60_000), None),
+        (Some(100.0), None, None),
+        (None, Some(now - 1_000), None),
+    ];
+    let mut tx = f.store.begin().unwrap();
+    let mut ids = Vec::new();
+    for (n, (rate, received_at, _)) in cases.iter().enumerate() {
+        let item = format!("item-{n}");
+        let mut job = Job::new(
+            JobId(ulid::Ulid(100 + n as u128)),
+            JobParams::Fetch {
+                item_id: item.clone(),
+                source: None,
+            },
+            Some(item),
+            t(0),
+        );
+        job.resource_class = ResourceClass::Net;
+        job.start(t(1)).unwrap();
+        job.total = Some(1000);
+        job.done = 500;
+        job.fetch.rate = *rate;
+        job.fetch.received_at = received_at.map(Timestamp::from_unix_millis);
+        tx.insert_job(&job).unwrap();
+        ids.push(job.id);
+    }
+    tx.commit().unwrap();
+    let page = f.q.jobs(&[], false, None, None).unwrap();
+    for (id, (.., eta)) in ids.iter().zip(cases) {
+        let view = page.items.iter().find(|j| j.job_id == *id).unwrap();
+        assert_eq!(view.eta_seconds, eta, "{id}");
+    }
 }
 
 /// 每种排序都应直接走索引，不需要临时排序。

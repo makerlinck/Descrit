@@ -136,6 +136,14 @@ impl ModelSpec {
     }
 }
 
+/// manifest 中 `files.model.sha256` 的值（小写），manifest 不合法时也尽量读出（只要求是 JSON）：判断模型目录是不是
+/// 按内置清单安装的（docs/05 §6.2）。
+pub(crate) fn declared_model_sha256(bytes: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let s = v.get("files")?.get("model")?.get("sha256")?.as_str()?;
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+}
+
 fn file_ref(
     f: Option<FileRef>,
     default: &str,

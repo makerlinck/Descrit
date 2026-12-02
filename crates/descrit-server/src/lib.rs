@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use descrit_api::{ApiConfig, ApiState};
 use descrit_runtime::{
-    DEFAULT_SESSION_IDLE_MINUTES, FileConfig, MlSettings, Runtime, RuntimeOptions,
+    DEFAULT_SESSION_IDLE_MINUTES, FetchSettings, FileConfig, MlSettings, Runtime, RuntimeOptions,
     SESSION_IDLE_MINUTES, SchedulerConfig, SchedulerHandle, default_data_dir,
 };
 use tokio::net::TcpListener;
@@ -118,6 +118,8 @@ pub struct Settings {
     /// 多久检查一次 WebSocket 连接的会话是否已过期
     pub session_sweep: Duration,
     pub ml: MlSettings,
+    /// 出站网络（代理）与自动获取的来源
+    pub fetch: FetchSettings,
     pub models: Option<ModelsOverride>,
 }
 
@@ -174,7 +176,10 @@ impl Settings {
         if let Some(m) = cli.model_idle_unload_minutes {
             ml.model_idle_unload = Duration::from_secs(m * 60);
         }
+        let hf_endpoint = std::env::var("HF_ENDPOINT").ok();
+        let fetch = FetchSettings::resolve(&file.net, &file.fetch, hf_endpoint.as_deref())?;
         Ok(Self {
+            fetch,
             session_idle: Duration::from_secs(idle * 60),
             session_sweep: descrit_api::DEFAULT_SESSION_SWEEP,
             ml,
@@ -315,6 +320,7 @@ fn runtime_options(settings: &Settings) -> RuntimeOptions {
         import_roots: settings.import_roots.clone(),
         export_roots: settings.export_roots.clone(),
         ml: settings.ml.clone(),
+        fetch: settings.fetch.clone(),
         models: settings.models.as_ref().map(|m| m.0.clone()),
     }
 }

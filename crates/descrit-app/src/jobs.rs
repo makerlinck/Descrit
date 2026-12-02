@@ -99,6 +99,14 @@ impl App {
         {
             self.remove_export_temps(export_id);
         }
+        // 获取任务：queued 时（例如失败后重试、重启后回到 queued）删除已下载的部分；running 时立即中止下载，
+        // 由下一步结束任务并删除
+        if matches!(job.params, JobParams::Fetch { .. }) {
+            match effect {
+                CancelEffect::Immediate => self.discard_fetch(&job),
+                CancelEffect::Deferred => self.abort_fetch(id),
+            }
+        }
         self.publish(Event::JobUpdated(id));
         for e in subject_events {
             self.publish(e);
@@ -120,6 +128,12 @@ impl App {
         {
             self.check_export_retry(export_id)?;
         }
+        // 获取任务：清单项已是 installed 或 present 时 409（details.state）
+        if let JobParams::Fetch { item_id, .. } = &pre.params
+            && pre.status == JobStatus::Failed
+        {
+            self.check_fetch_retry(item_id)?;
+        }
         let mut tx = self.ports.store.begin()?;
         let mut job = tx
             .job(id)?
@@ -134,6 +148,13 @@ impl App {
             return Err(AppError::Conflict(format!(
                 "the compile run or export record of job {id} has been deleted"
             )));
+        }
+        // 获取任务：同一清单项已有另一个排队中或进行中的获取任务时 409（details.job_id）
+        if let JobParams::Fetch { item_id, .. } = &job.params
+            && job.status == JobStatus::Failed
+        {
+            self.check_fetch_retry_tx(tx.as_mut(), &job, item_id)?;
+            job.fetch.clear_rate();
         }
         let (was_failed, failed_before) = (job.status == JobStatus::Failed, job.failed);
         // 被取消的 compile 与 export 任务：跳过的项重新置为 pending，继续处理剩余的项
@@ -195,6 +216,8 @@ impl App {
         {
             self.remove_staged_session(*session_id);
         }
+        // 失败的获取任务保留的下载部分随任务一起删除
+        self.discard_fetch(&job);
         Ok(())
     }
 
@@ -219,6 +242,7 @@ impl App {
             {
                 self.remove_staged_session(*session_id);
             }
+            self.discard_fetch(job);
         }
         // 顺带清理其它不再需要的暂存文件（例如被取消的上传中跳过的项）
         if let Err(e) = self.sweep_upload_staging(false) {
@@ -323,6 +347,11 @@ impl App {
             }
             return self.plan_job(job);
         }
+        // 获取任务一步下载全部文件并安装（文件在下载过程中逐个记为完成，安装在最后）
+        if matches!(job.params, JobParams::Fetch { .. }) {
+            drop(tx);
+            return self.fetch_job_step(job);
+        }
         let Some(item) = tx.next_pending_item(id)? else {
             job.finish(now);
             let subject_events = sync_job_subject(tx.as_mut(), &job, now)?;
@@ -379,6 +408,7 @@ impl App {
             } => self.unify_job_step(id, *representative, others),
             JobParams::Compile { run_id } => self.compile_job_step(id, *run_id),
             JobParams::Export { export_id } => self.export_job_step(id, *export_id),
+            JobParams::Fetch { .. } => self.fetch_job_step(job.clone()),
         }
     }
 
@@ -390,6 +420,10 @@ impl App {
         // 导出结束（完成、失败或取消）：删除本次导出留下的临时文件（完成时也可能有：失败或跳过的项写到一半的，N3）
         if let JobParams::Export { export_id } = job.params {
             self.remove_export_temps(export_id);
+        }
+        // 被取消的获取任务：删除已下载的部分（失败的保留，重试时续传）
+        if job.status == JobStatus::Cancelled {
+            self.discard_fetch(job);
         }
         for e in events {
             self.publish(e);
@@ -415,6 +449,8 @@ impl App {
     }
 
     fn plan_job(&self, job: Job) -> AppResult<Step> {
+        // 获取任务按字节计数：total 为清单中的总字节数
+        let mut bytes = None;
         let planned: Result<Vec<JobItem>, JobError> = match &job.params {
             JobParams::Import {
                 source: ImportSource::Paths { paths, recursive },
@@ -447,6 +483,12 @@ impl App {
             // 编译任务：每个快照条目一项；导出任务：每个要导出的产物一项（新建构建与导出的请求与成员数无关）
             JobParams::Compile { run_id } => Ok(self.plan_compile_items(*run_id)?),
             JobParams::Export { export_id } => Ok(self.plan_export_items(*export_id)?),
+            JobParams::Fetch { item_id, .. } => {
+                self.plan_fetch_items(item_id).map(|(items, total)| {
+                    bytes = Some(total);
+                    items
+                })
+            }
         };
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
@@ -458,7 +500,7 @@ impl App {
             Ok(items) => {
                 tx.insert_items(job.id, &items)?;
                 let total = tx.item_count(job.id)?;
-                fresh.plan(total);
+                fresh.plan(bytes.unwrap_or(total));
                 tx.update_job(&fresh)?;
                 tx.commit()?;
                 Ok(Step::Continue(StepReport::default()))

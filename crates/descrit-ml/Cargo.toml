@@ -16,6 +16,7 @@ gpu = ["ort/cuda", "ort/directml", "ort/coreml"]
 [dependencies]
 descrit-app.workspace = true
 descrit-domain.workspace = true
+descrit-net.workspace = true
 csv.workspace = true
 dunce.workspace = true
 ort.workspace = true
@@ -24,12 +25,15 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# 运行库的 NuGet 包（zip，deflate）：纯 Rust 的 zlib 实现，不需要 C 编译器
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 
 # Windows：比较打开的文件与路径是否同一个（标准库的文件 ID 接口在 Windows 上尚未稳定）
 [target.'cfg(windows)'.dependencies]
 same-file.workspace = true
 
 [dev-dependencies]
+descrit-net = { workspace = true, features = ["testing"] }
 descrit-store.workspace = true
 image.workspace = true
 tempfile.workspace = true

@@ -23,10 +23,12 @@ pub enum JobKind {
     Compile,
     /// 把一个运行的产物导出到服务器目录
     Export,
+    /// 自动获取运行库或模型（内置清单中的一项）
+    Fetch,
 }
 
 impl JobKind {
-    pub const ALL: [JobKind; 8] = [
+    pub const ALL: [JobKind; 9] = [
         Self::Import,
         Self::TrashPurge,
         Self::Annotate,
@@ -35,6 +37,7 @@ impl JobKind {
         Self::TermUnify,
         Self::Compile,
         Self::Export,
+        Self::Fetch,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -47,6 +50,7 @@ impl JobKind {
             Self::TermUnify => "term_unify",
             Self::Compile => "compile",
             Self::Export => "export",
+            Self::Fetch => "fetch",
         }
     }
 
@@ -188,6 +192,10 @@ pub enum ErrorCode {
     TermExists,
     NearDuplicate,
     ModelUnavailable,
+    /// 自动获取：所有来源都无法完成下载
+    NetworkError,
+    /// 自动获取：所有来源都失败，且至少一个来源下载到的内容与内置的哈希不符
+    ChecksumMismatch,
     Internal,
 }
 
@@ -216,6 +224,8 @@ impl ErrorCode {
             Self::TermExists => "term_exists",
             Self::NearDuplicate => "near_duplicate",
             Self::ModelUnavailable => "model_unavailable",
+            Self::NetworkError => "network_error",
+            Self::ChecksumMismatch => "checksum_mismatch",
             Self::Internal => "internal",
         }
     }
@@ -249,7 +259,8 @@ pub fn non_retryable_item_errors(kind: JobKind) -> &'static [ErrorCode] {
         | JobKind::TrashPurge
         | JobKind::ReviewPromote
         | JobKind::ReviewRevoke
-        | JobKind::Export => &ErrorCode::CONTENT_ERRORS,
+        | JobKind::Export
+        | JobKind::Fetch => &ErrorCode::CONTENT_ERRORS,
     }
 }
 
@@ -334,6 +345,11 @@ pub enum JobParams {
     Export {
         export_id: ExportId,
     },
+    /// 获取内置清单中的一项；任务项（每个要下载的文件一项）在开始时生成。`source` 为请求中先尝试的来源
+    Fetch {
+        item_id: String,
+        source: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +372,7 @@ impl JobParams {
             Self::TermUnify { .. } => JobKind::TermUnify,
             Self::Compile { .. } => JobKind::Compile,
             Self::Export { .. } => JobKind::Export,
+            Self::Fetch { .. } => JobKind::Fetch,
         }
     }
 
@@ -417,6 +434,14 @@ pub enum JobResult {
         skipped: u64,
         failed: u64,
     },
+    /// 契约 `FetchResult`
+    Fetch {
+        item_id: String,
+        version: String,
+        source: String,
+        downloaded: u64,
+        path: String,
+    },
 }
 
 /// 编译任务的计数（契约 `CompileResult`）：`skipped` 为各跳过原因之和（被跳过的产物，不是取消时跳过的项）。
@@ -434,6 +459,34 @@ pub struct CompileCounts {
 pub struct ExportCounts {
     pub exported: u64,
     pub skipped: u64,
+}
+
+/// 获取任务的状态（契约 `FetchResult` 与按字节计的进度）。任务的 `done` / `total` 为字节数（契约 `JobProgress`），
+/// 这里是结果中的其余字段与估计剩余时间用的速率。
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct FetchProgress {
+    pub item_id: String,
+    /// 运行库的版本号或模型的 revision
+    pub version: String,
+    /// 安装位置的绝对路径
+    pub path: String,
+    /// 最近一次使用（下载完成或正在下载）的来源根地址；还没有开始下载时为空串
+    pub source: String,
+    /// 本任务实际经网络下载的字节数（不含续传前已有的部分）：每次执行（重试、重启后的续跑）重新计数
+    pub downloaded: u64,
+    /// 最近的下载速率（字节 / 秒），用于估计剩余时间；没有下载时为 None
+    pub rate: Option<f64>,
+    /// 最近一次收到数据的时间：停滞（较长时间没有新数据）时不估计剩余时间
+    #[serde(default)]
+    pub received_at: Option<Timestamp>,
+}
+
+impl FetchProgress {
+    /// 没有下载在进行（完成、失败、重试前）：不再估计剩余时间。
+    pub fn clear_rate(&mut self) {
+        self.rate = None;
+        self.received_at = None;
+    }
 }
 
 /// 编译一个快照条目的结果（计入任务的 `CompileCounts`）。
@@ -494,6 +547,8 @@ pub enum ItemOutcome {
     ExportSkipped,
     /// 写出了 metadata.jsonl（不计入产物数）
     ExportMetadata,
+    /// 下载并校验了一个文件（获取任务按字节计数，不计入项数）
+    Fetched,
 }
 
 /// 单项的处理结果。
@@ -559,6 +614,8 @@ pub struct Job {
     pub compile: CompileCounts,
     /// 导出任务的计数
     pub export: ExportCounts,
+    /// 获取任务的状态（其它任务为默认值）
+    pub fetch: FetchProgress,
     /// status=failed 时的整体错误
     pub error: Option<JobError>,
     pub cancel_requested: bool,
@@ -591,6 +648,7 @@ impl Job {
             unify: UnifyCounts::default(),
             compile: CompileCounts::default(),
             export: ExportCounts::default(),
+            fetch: FetchProgress::default(),
             error: None,
             cancel_requested: false,
             held: false,
@@ -662,9 +720,11 @@ impl Job {
         }
     }
 
-    /// 剩余的 pending 项被标记为 skipped。
+    /// 剩余的 pending 项被标记为 skipped。获取任务按字节计数（契约 `JobProgress`），跳过的项不计入。
     pub fn skip_pending(&mut self, count: u64) {
-        self.skipped += count;
+        if self.kind() != JobKind::Fetch {
+            self.skipped += count;
+        }
     }
 
     /// 重试：有失败项的已结束任务、整体失败的任务，或被取消的 compile 与 export 任务（继续处理剩余的项）。
@@ -718,7 +778,7 @@ impl Job {
                     }
                     ItemOutcome::Exported => self.export.exported += 1,
                     ItemOutcome::ExportSkipped => self.export.skipped += 1,
-                    ItemOutcome::ExportMetadata => {}
+                    ItemOutcome::ExportMetadata | ItemOutcome::Fetched => {}
                 }
             }
             ItemResult::Failed(_) => self.failed += 1,
@@ -758,6 +818,10 @@ impl Job {
 
     pub fn result(&self) -> Option<JobResult> {
         if !self.status.is_finished() {
+            return None;
+        }
+        // fetch 的结果描述一次完成的安装（来源、安装位置）：失败与取消时没有结果
+        if self.kind() == JobKind::Fetch && self.status != JobStatus::Done {
             return None;
         }
         Some(match self.kind() {
@@ -800,6 +864,13 @@ impl Job {
                 exported: self.export.exported,
                 skipped: self.export.skipped,
                 failed: self.failed,
+            },
+            JobKind::Fetch => JobResult::Fetch {
+                item_id: self.fetch.item_id.clone(),
+                version: self.fetch.version.clone(),
+                source: self.fetch.source.clone(),
+                downloaded: self.fetch.downloaded,
+                path: self.fetch.path.clone(),
             },
         })
     }
@@ -1093,6 +1164,77 @@ mod tests {
         assert!(!JobKind::TermUnify.exclusive_with(JobKind::TermUnify));
         assert!(!JobKind::TermUnify.exclusive_with(JobKind::ReviewPromote));
         assert!(JobKind::TermUnify.exclusive_with(JobKind::TrashPurge));
+    }
+
+    /// 获取任务：按字节计数，取消时跳过的项不计入；结果的形状同契约 `FetchResult`；被取消后不可重试。
+    #[test]
+    fn fetch_job_counts_and_result() {
+        let params = JobParams::Fetch {
+            item_id: "wd-vit-tagger-v3".into(),
+            source: Some("https://hf-mirror.com".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({"kind": "fetch", "item_id": "wd-vit-tagger-v3", "source": "https://hf-mirror.com"})
+        );
+        let mut j = Job::new(
+            JobId(ulid::Ulid(5)),
+            params,
+            Some("wd-vit-tagger-v3".into()),
+            t(0),
+        );
+        assert_eq!(j.kind(), JobKind::Fetch);
+        assert!(j.kind().cancellable());
+        assert!(!j.kind().resumable_after_cancel());
+        assert!(!JobKind::Fetch.exclusive_with(JobKind::Annotate));
+        assert!(JobKind::Fetch.exclusive_with(JobKind::TrashPurge));
+        j.start(t(1)).unwrap();
+        j.total = Some(1000);
+        j.done = 400;
+        j.fetch = FetchProgress {
+            item_id: "wd-vit-tagger-v3".into(),
+            version: "7f6b584d0bd3f55c4531f14ba3d4761b2bccdc0f".into(),
+            path: "/data/models/wd-vit-tagger-v3".into(),
+            source: "https://hf-mirror.com".into(),
+            downloaded: 300,
+            rate: Some(10.0),
+            received_at: Some(t(2)),
+        };
+        j.request_cancel(t(2)).unwrap();
+        j.skip_pending(2);
+        j.finish(t(3));
+        assert_eq!(
+            (j.status, j.done, j.skipped, j.failed),
+            (JobStatus::Cancelled, 400, 0, 0)
+        );
+        assert!(j.result().is_none(), "被取消的获取任务没有结果");
+        assert!(j.retry().is_err(), "被取消的获取任务不可重试");
+        let mut done = Job::new(
+            JobId(ulid::Ulid(6)),
+            JobParams::Fetch {
+                item_id: "wd-vit-tagger-v3".into(),
+                source: None,
+            },
+            Some("wd-vit-tagger-v3".into()),
+            t(0),
+        );
+        done.start(t(1)).unwrap();
+        done.fetch = j.fetch.clone();
+        done.finish(t(3));
+        assert_eq!(done.status, JobStatus::Done);
+        assert_eq!(
+            serde_json::to_value(done.result().unwrap()).unwrap(),
+            serde_json::json!({"kind": "fetch", "item_id": "wd-vit-tagger-v3",
+                               "version": "7f6b584d0bd3f55c4531f14ba3d4761b2bccdc0f",
+                               "source": "https://hf-mirror.com", "downloaded": 300,
+                               "path": "/data/models/wd-vit-tagger-v3"})
+        );
+        assert_eq!(ErrorCode::NetworkError.as_str(), "network_error");
+        assert_eq!(ErrorCode::ChecksumMismatch.as_str(), "checksum_mismatch");
+        assert_eq!(
+            serde_json::to_value(ErrorCode::ChecksumMismatch).unwrap(),
+            serde_json::json!("checksum_mismatch")
+        );
     }
 
     #[test]

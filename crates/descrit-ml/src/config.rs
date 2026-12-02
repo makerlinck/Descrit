@@ -18,13 +18,23 @@ pub struct MlConfig {
     pub intra_threads: usize,
     /// 会话空闲多久后卸载（`ml.model_idle_unload_minutes`）
     pub model_idle_unload: Duration,
+    /// 自动获取运行库的来源：NuGet v3 flat container 的根地址（https），按顺序尝试（`fetch.nuget_sources`）
+    pub nuget_sources: Vec<String>,
+    /// 自动获取模型的来源：Hugging Face 端点（https），按顺序尝试（`fetch.huggingface_endpoints` 与 `HF_ENDPOINT`）
+    pub huggingface_endpoints: Vec<String>,
 }
+
+/// NuGet 官方的 v3 flat container。
+pub const DEFAULT_NUGET_SOURCE: &str = "https://api.nuget.org/v3-flatcontainer";
+/// Hugging Face 官方端点。
+pub const DEFAULT_HUGGINGFACE_ENDPOINT: &str = "https://huggingface.co";
 
 impl MlConfig {
     /// 会话默认的空闲卸载时间：10 分钟。
     pub const DEFAULT_IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
 
-    /// 默认配置：`<data>/models`、不指定动态库、只用 CPU、线程数由 ONNX Runtime 决定、空闲 10 分钟后卸载。
+    /// 默认配置：`<data>/models`、不指定动态库、只用 CPU、线程数由 ONNX Runtime 决定、空闲 10 分钟后卸载，
+    /// 自动获取只用官方来源。
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             models_dir: data_dir.join("models"),
@@ -33,6 +43,8 @@ impl MlConfig {
             execution_providers: vec!["cpu".into()],
             intra_threads: 0,
             model_idle_unload: Self::DEFAULT_IDLE_UNLOAD,
+            nuget_sources: vec![DEFAULT_NUGET_SOURCE.into()],
+            huggingface_endpoints: vec![DEFAULT_HUGGINGFACE_ENDPOINT.into()],
         }
     }
 }

@@ -116,6 +116,112 @@ impl MlSettings {
     }
 }
 
+/// 配置文件的 `[net]` 表（出站 HTTP）。
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetFileConfig {
+    /// 不设置：环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY 与系统代理设置；`"none"`：不用代理；
+    /// 否则为代理 URL（http、https、socks5 或 socks5h）
+    pub proxy: Option<String>,
+}
+
+/// 配置文件的 `[fetch]` 表（自动获取的来源）。
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchFileConfig {
+    /// NuGet v3 flat container 的根地址，按顺序尝试
+    pub nuget_sources: Option<Vec<String>>,
+    /// Hugging Face 端点，按顺序尝试
+    pub huggingface_endpoints: Option<Vec<String>>,
+}
+
+/// 出站网络与自动获取的设置（配置文件 `[net]`、`[fetch]` 与环境变量 `HF_ENDPOINT` 合并、校验之后）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchSettings {
+    pub proxy: descrit_net::ProxySetting,
+    /// 都是 https，没有末尾的 `/`，至少一个
+    pub nuget_sources: Vec<String>,
+    /// 同上；`HF_ENDPOINT` 设置时排在最前（去重）
+    pub huggingface_endpoints: Vec<String>,
+}
+
+impl Default for FetchSettings {
+    fn default() -> Self {
+        Self {
+            proxy: descrit_net::ProxySetting::System,
+            nuget_sources: vec![descrit_ml::DEFAULT_NUGET_SOURCE.into()],
+            huggingface_endpoints: vec![descrit_ml::DEFAULT_HUGGINGFACE_ENDPOINT.into()],
+        }
+    }
+}
+
+impl FetchSettings {
+    /// 合并并校验：来源必须是 https（不带凭据、查询串与片段），主机不能是字面 IP 或 `localhost`（与下载时的
+    /// 出站防护一致：它们一定会被拦截），列表不能为空，代理必须是 URL 或 `"none"`。解析到内网的域名在启动时看不出来，
+    /// 下载时被拦截：内网镜像只能经代理使用。`hf_endpoint` 为环境变量 `HF_ENDPOINT` 的值：它也被其它工具使用，
+    /// 不合法时记一条警告后忽略，不阻止启动。
+    pub fn resolve(
+        net: &NetFileConfig,
+        fetch: &FetchFileConfig,
+        hf_endpoint: Option<&str>,
+    ) -> Result<Self, RuntimeError> {
+        let proxy = descrit_net::ProxySetting::parse(net.proxy.as_deref()).map_err(|message| {
+            RuntimeError::Setting {
+                name: "net.proxy",
+                message,
+            }
+        })?;
+        let defaults = Self::default();
+        let sources =
+            |name: &'static str, configured: &Option<Vec<String>>, default: Vec<String>| {
+                let Some(list) = configured else {
+                    return Ok(default);
+                };
+                if list.is_empty() {
+                    return Err(RuntimeError::Setting {
+                        name,
+                        message: "at least one source is required".into(),
+                    });
+                }
+                let mut out: Vec<String> = Vec::new();
+                for raw in list {
+                    let base = descrit_net::validate_https_base(raw)
+                        .map_err(|message| RuntimeError::Setting { name, message })?;
+                    if !out.contains(&base) {
+                        out.push(base);
+                    }
+                }
+                Ok(out)
+            };
+        let nuget_sources = sources(
+            "fetch.nuget_sources",
+            &fetch.nuget_sources,
+            defaults.nuget_sources,
+        )?;
+        let mut huggingface_endpoints = sources(
+            "fetch.huggingface_endpoints",
+            &fetch.huggingface_endpoints,
+            defaults.huggingface_endpoints,
+        )?;
+        if let Some(raw) = hf_endpoint.map(str::trim).filter(|v| !v.is_empty()) {
+            match descrit_net::validate_https_base(raw) {
+                Ok(base) => {
+                    huggingface_endpoints.retain(|e| *e != base);
+                    huggingface_endpoints.insert(0, base);
+                }
+                Err(message) => {
+                    tracing::warn!(%message, "ignoring HF_ENDPOINT: not a valid download source");
+                }
+            }
+        }
+        Ok(Self {
+            proxy,
+            nuget_sources,
+            huggingface_endpoints,
+        })
+    }
+}
+
 /// 打开数据目录时的选项。
 #[derive(Clone)]
 pub struct RuntimeOptions {
@@ -124,6 +230,8 @@ pub struct RuntimeOptions {
     /// 导出根目录（`<data>/exports` 总是可用，不必列出）
     pub export_roots: Vec<PathBuf>,
     pub ml: MlSettings,
+    /// 出站网络与自动获取
+    pub fetch: FetchSettings,
     /// 测试注入点：替换推理端口（例如 `descrit_app::testing::FakeModels`），不需要 ONNX Runtime
     pub models: Option<Arc<dyn Models>>,
 }
@@ -147,6 +255,10 @@ pub struct FileConfig {
     pub session_idle_minutes: Option<u64>,
     #[serde(default)]
     pub ml: MlFileConfig,
+    #[serde(default)]
+    pub net: NetFileConfig,
+    #[serde(default)]
+    pub fetch: FetchFileConfig,
 }
 
 impl FileConfig {
@@ -229,6 +341,7 @@ impl Runtime {
             import_roots: import_roots.to_vec(),
             export_roots: Vec::new(),
             ml: MlSettings::default(),
+            fetch: FetchSettings::default(),
             models: None,
         })
     }
@@ -296,7 +409,7 @@ impl Runtime {
         let thumbs = Arc::new(thumbs);
         let models: Arc<dyn Models> = match options.models {
             Some(models) => models,
-            None => open_models(&options.ml, &data_dir)?,
+            None => open_models(&options.ml, &options.fetch, &data_dir)?,
         };
 
         let (events, _) = broadcast::channel(EVENT_BUFFER);
@@ -325,10 +438,12 @@ impl Runtime {
     }
 
     /// 启动前的整理，必须在开始接受请求与启动调度器之前调用：清理上传暂存区中不再需要的数据
-    /// （包括进程中断时尚未提交的批次；此时没有正在接收的批次，所以也清理仍打开的会话），并把模型标签表
-    /// 登记为参考词库。返回清理的暂存数据数。
+    /// （包括进程中断时尚未提交的批次；此时没有正在接收的批次，所以也清理仍打开的会话）与不再需要的下载
+    /// staging，并把模型标签表登记为参考词库。返回清理的暂存数据数（不含下载 staging）。
     pub fn prepare(&self) -> Result<u64, descrit_app::AppError> {
         let removed = self.app.sweep_upload_staging(true)?;
+        // 排队中、进行中（重启后续跑）与失败（可以重试）的获取任务保留 staging，其余删除
+        self.app.sweep_fetch_staging()?;
         // 扫描到的模型标签表登记为参考词库（默认启用、booru 分类），新用户不需要任何设置
         self.app.register_model_references()?;
         Ok(removed)
@@ -346,8 +461,13 @@ impl Runtime {
     }
 }
 
-/// 推理端口：模型目录默认为 `<data>/models`（不存在时创建）。
-fn open_models(ml: &MlSettings, data_dir: &Path) -> Result<Arc<dyn Models>, RuntimeError> {
+/// 推理端口：模型目录默认为 `<data>/models`（不存在时创建）。出站 HTTP 客户端无法创建时（例如系统的根证书
+/// 无法读取）记一条警告，服务照常运行，只是自动获取总是失败。
+fn open_models(
+    ml: &MlSettings,
+    fetch: &FetchSettings,
+    data_dir: &Path,
+) -> Result<Arc<dyn Models>, RuntimeError> {
     let models_dir = ml
         .models_dir
         .clone()
@@ -361,16 +481,28 @@ fn open_models(ml: &MlSettings, data_dir: &Path) -> Result<Arc<dyn Models>, Runt
             path: models_dir.clone(),
             source,
         })?;
-    Ok(Arc::new(descrit_ml::OrtModels::open(
-        descrit_ml::MlConfig {
-            models_dir,
-            data_dir: data_dir.to_path_buf(),
-            onnxruntime: ml.onnxruntime.clone(),
-            execution_providers: ml.execution_providers.clone(),
-            intra_threads: ml.intra_threads,
-            model_idle_unload: ml.model_idle_unload,
-        },
-    )))
+    let models = descrit_ml::OrtModels::open(descrit_ml::MlConfig {
+        models_dir,
+        data_dir: data_dir.to_path_buf(),
+        onnxruntime: ml.onnxruntime.clone(),
+        execution_providers: ml.execution_providers.clone(),
+        intra_threads: ml.intra_threads,
+        model_idle_unload: ml.model_idle_unload,
+        nuget_sources: fetch.nuget_sources.clone(),
+        huggingface_endpoints: fetch.huggingface_endpoints.clone(),
+    });
+    let net = descrit_net::NetConfig {
+        proxy: fetch.proxy.clone(),
+        ..descrit_net::NetConfig::new(format!("Descrit/{}", env!("CARGO_PKG_VERSION")))
+    };
+    let models = match descrit_net::Client::new(net) {
+        Ok(client) => models.with_net(client),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot create the HTTP client; fetching runtimes and models is unavailable");
+            models
+        }
+    };
+    Ok(Arc::new(models))
 }
 
 #[cfg(test)]
@@ -394,6 +526,125 @@ mod tests {
         assert!(matches!(
             FileConfig::load(&path),
             Err(RuntimeError::ConfigParse { .. })
+        ));
+        std::fs::write(
+            &path,
+            "[net]\nproxy = \"none\"\n[fetch]\nnuget_sources = [\"https://nuget.example/v3-flatcontainer/\"]\n",
+        )
+        .unwrap();
+        let c = FileConfig::load(&path).unwrap();
+        assert_eq!(c.net.proxy.as_deref(), Some("none"));
+        let s = FetchSettings::resolve(&c.net, &c.fetch, None).unwrap();
+        assert_eq!(s.proxy, descrit_net::ProxySetting::Disabled);
+        assert_eq!(s.nuget_sources, ["https://nuget.example/v3-flatcontainer"]);
+        assert_eq!(s.huggingface_endpoints, ["https://huggingface.co"]);
+        std::fs::write(&path, "[fetch]\nmirrors = []\n").unwrap();
+        assert!(matches!(
+            FileConfig::load(&path),
+            Err(RuntimeError::ConfigParse { .. })
+        ));
+    }
+
+    /// 来源必须是 https、不能为空；HF_ENDPOINT 排在最前（去重），不合法时忽略；代理只能是 URL 或 none。
+    #[test]
+    fn fetch_settings_validation() {
+        let net = NetFileConfig::default();
+        let fetch = |nuget: Option<&[&str]>, hf: Option<&[&str]>| FetchFileConfig {
+            nuget_sources: nuget.map(|l| l.iter().map(ToString::to_string).collect()),
+            huggingface_endpoints: hf.map(|l| l.iter().map(ToString::to_string).collect()),
+        };
+        assert_eq!(
+            FetchSettings::resolve(&net, &FetchFileConfig::default(), None).unwrap(),
+            FetchSettings::default()
+        );
+        for (bad, name) in [
+            (
+                fetch(Some(&["http://nuget.example"]), None),
+                "fetch.nuget_sources",
+            ),
+            (fetch(Some(&[]), None), "fetch.nuget_sources"),
+            (
+                fetch(None, Some(&["https://user:pw@hf.example"])),
+                "fetch.huggingface_endpoints",
+            ),
+            (
+                fetch(None, Some(&["https://hf.example/?a=1"])),
+                "fetch.huggingface_endpoints",
+            ),
+            // 与下载时的出站防护一致：字面 IP 与 localhost 一定会被拦截
+            (
+                fetch(Some(&["https://192.168.1.10/nuget"]), None),
+                "fetch.nuget_sources",
+            ),
+            (
+                fetch(None, Some(&["https://localhost:8443"])),
+                "fetch.huggingface_endpoints",
+            ),
+        ] {
+            match FetchSettings::resolve(&net, &bad, None) {
+                Err(RuntimeError::Setting { name: n, .. }) => assert_eq!(n, name),
+                other => panic!("expected a setting error for {bad:?}, got {other:?}"),
+            }
+        }
+        let hf = fetch(
+            None,
+            Some(&["https://huggingface.co", "https://hf-mirror.com/"]),
+        );
+        assert_eq!(
+            FetchSettings::resolve(&net, &hf, Some("https://hf-mirror.com"))
+                .unwrap()
+                .huggingface_endpoints,
+            ["https://hf-mirror.com", "https://huggingface.co"]
+        );
+        assert_eq!(
+            FetchSettings::resolve(&net, &hf, Some("http://127.0.0.1:8080"))
+                .unwrap()
+                .huggingface_endpoints,
+            ["https://huggingface.co", "https://hf-mirror.com"],
+            "不合法的 HF_ENDPOINT 被忽略"
+        );
+        for ignored in ["https://10.0.0.5", "https://localhost/"] {
+            assert_eq!(
+                FetchSettings::resolve(&net, &hf, Some(ignored))
+                    .unwrap()
+                    .huggingface_endpoints,
+                ["https://huggingface.co", "https://hf-mirror.com"],
+                "字面 IP 与 localhost 的 HF_ENDPOINT 被忽略：{ignored}"
+            );
+        }
+        let proxy = |p: &str| NetFileConfig {
+            proxy: Some(p.into()),
+        };
+        assert_eq!(
+            FetchSettings::resolve(
+                &proxy("http://127.0.0.1:7890"),
+                &FetchFileConfig::default(),
+                None
+            )
+            .unwrap()
+            .proxy,
+            descrit_net::ProxySetting::Url("http://127.0.0.1:7890".into())
+        );
+        assert_eq!(
+            FetchSettings::resolve(
+                &proxy("socks5h://127.0.0.1:1080"),
+                &FetchFileConfig::default(),
+                None
+            )
+            .unwrap()
+            .proxy,
+            descrit_net::ProxySetting::Url("socks5h://127.0.0.1:1080".into())
+        );
+        assert!(matches!(
+            FetchSettings::resolve(
+                &proxy("socks4://127.0.0.1:1080"),
+                &FetchFileConfig::default(),
+                None
+            ),
+            Err(RuntimeError::Setting {
+                name: "net.proxy",
+                ..
+            })
         ));
     }
 

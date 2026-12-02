@@ -5,8 +5,9 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use descrit_domain::{ExecutionProvider, MediaType, ModelProblem, RatingScores};
+use descrit_domain::{ExecutionProvider, JobId, MediaType, ModelProblem, RatingScores};
 
 use crate::MediaError;
 
@@ -91,6 +92,33 @@ pub enum ManifestSource {
     Inferred,
 }
 
+/// 运行库动态库来自查找顺序中的哪一项（契约 `InferenceRuntime.origin`，docs/05 §6）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RuntimeOrigin {
+    /// 配置 `ml.onnxruntime` / `--onnxruntime`
+    Configured,
+    /// 环境变量 `ORT_DYLIB_PATH`
+    Env,
+    /// `<data>/runtime/` 下的平台默认文件名（用户放置）
+    DataDir,
+    /// 自动获取安装的运行库（托管目录）
+    Managed,
+    /// 可执行文件所在目录
+    ExeDir,
+}
+
+impl RuntimeOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Configured => "configured",
+            Self::Env => "env",
+            Self::DataDir => "data_dir",
+            Self::Managed => "managed",
+            Self::ExeDir => "exe_dir",
+        }
+    }
+}
+
 /// 推理运行库的状态（契约 `InferenceRuntime`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeStatus {
@@ -100,6 +128,10 @@ pub struct RuntimeStatus {
     pub version: Option<String>,
     /// 实际加载（或尝试加载）的动态库路径
     pub library_path: Option<String>,
+    /// `library_path` 来自查找顺序中的哪一项；没有找到时为 None
+    pub origin: Option<RuntimeOrigin>,
+    /// 动态库的 SHA-256 与内置清单一致（只有托管的运行库会被核对，其余恒为 false）
+    pub verified: bool,
     /// 配置中启用、且本机可用的执行提供方，按优先顺序；cpu 恒在最后
     pub execution_providers: Vec<ExecutionProvider>,
     /// 新建会话将使用的执行提供方；运行库不可用时为 None
@@ -137,6 +169,75 @@ pub struct ModelInfo {
     pub source_url: Option<String>,
 }
 
+/// 清单项的类型（契约 `CatalogItem.kind`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CatalogKind {
+    Runtime,
+    Model,
+}
+
+impl CatalogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime",
+            Self::Model => "model",
+        }
+    }
+}
+
+/// 清单项的状态（契约 `CatalogItemState`）。推理端口在扫描时计算前四种；`Fetching`（有排队中或进行中的获取任务）
+/// 由 app 按任务叠加。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CatalogState {
+    NotInstalled,
+    Installed,
+    Present,
+    Damaged,
+    Fetching,
+}
+
+impl CatalogState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not_installed",
+            Self::Installed => "installed",
+            Self::Present => "present",
+            Self::Damaged => "damaged",
+            Self::Fetching => "fetching",
+        }
+    }
+}
+
+/// 清单项要下载的一个文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogFile {
+    /// 文件名（任务项的 key 与 label）
+    pub name: String,
+    pub size: u64,
+}
+
+/// 内置清单中的一项（契约 `CatalogItem` 中由推理端口提供的部分；`job_id` 由 app 叠加）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub item_id: String,
+    pub kind: CatalogKind,
+    pub name: String,
+    /// 运行库为版本号；模型为上游仓库固定的 revision
+    pub version: String,
+    /// 需要下载的总字节数（`files` 之和）
+    pub size: u64,
+    pub license: Option<String>,
+    pub homepage: Option<String>,
+    /// 下载来源的根地址，按尝试顺序（服务器配置）
+    pub sources: Vec<String>,
+    /// 安装位置的绝对路径（运行库为动态库文件，模型为模型目录）
+    pub destination: String,
+    pub recommended: bool,
+    /// 扫描时计算的状态（不会是 `Fetching`）
+    pub state: CatalogState,
+    pub files: Vec<CatalogFile>,
+}
+
 /// 最近一次扫描的结果。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelRegistry {
@@ -145,11 +246,17 @@ pub struct ModelRegistry {
     pub runtime: RuntimeStatus,
     /// 按 model_id 升序
     pub models: Vec<ModelInfo>,
+    /// 本平台可以自动获取的项：先是运行库（本平台没有对应的包时没有），再是模型，按清单顺序
+    pub catalog: Vec<CatalogEntry>,
 }
 
 impl ModelRegistry {
     pub fn get(&self, model_id: &str) -> Option<&ModelInfo> {
         self.models.iter().find(|m| m.model_id == model_id)
+    }
+
+    pub fn catalog_entry(&self, item_id: &str) -> Option<&CatalogEntry> {
+        self.catalog.iter().find(|c| c.item_id == item_id)
     }
 
     /// 模型不可用的原因：模型自身的问题优先，其次是运行库的问题。None 表示可用。
@@ -214,6 +321,54 @@ pub struct LoadedSession {
     pub load_ms: Option<f64>,
 }
 
+/// 一次获取（获取任务的一次执行）。
+#[derive(Clone, Debug)]
+pub struct FetchRequest<'a> {
+    /// 任务 ID：下载的中间文件放在以它命名的 staging 目录中，续跑与重试从那里续传
+    pub job_id: JobId,
+    pub item_id: &'a str,
+    /// 按尝试顺序的来源（都在清单项的 `sources` 中）
+    pub sources: &'a [String],
+}
+
+/// 获取过程中的回调（在执行获取的线程上调用）。
+pub trait FetchObserver {
+    /// 进度：`local` 为已在本地的字节数（全部文件之和，含续传前已有的部分），`received` 为自上次回调以来经网络
+    /// 收到的字节数。
+    fn progress(&mut self, local: u64, received: u64);
+    /// 开始（或续传）从 `source` 下载 `file`。
+    fn source(&mut self, file: &str, source: &str);
+    /// `file` 已下载并通过校验。
+    fn file_done(&mut self, file: &str);
+}
+
+/// 获取成功。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchDone {
+    /// 安装位置的绝对路径
+    pub path: String,
+}
+
+/// 获取失败。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FetchError {
+    /// 清单中没有这一项（或不是本平台的项）
+    #[error("catalog item {0} does not exist")]
+    UnknownItem(String),
+    /// 某个文件在所有来源都失败；`checksum` 为至少一个来源下载到的内容与内置哈希不符（内容已丢弃）
+    #[error("{message}")]
+    Sources { checksum: bool, message: String },
+    /// 执行时安装位置已被占用（不是按清单安装的）
+    #[error("{0}")]
+    Occupied(String),
+    /// 本地读写失败（如磁盘已满）
+    #[error("{0}")]
+    Io(String),
+    /// 被取消标记中止（取消任务或关闭服务）；已下载的部分保留，之后可以续传
+    #[error("interrupted")]
+    Interrupted,
+}
+
 /// 模型注册表与会话。
 pub trait Models: Send + Sync {
     /// 最近一次扫描的结果（启动时扫描一次）与当前的会话加载状态；不重新计算文件哈希。
@@ -226,4 +381,28 @@ pub trait Models: Send + Sync {
     fn session(&self, model_id: &str) -> Result<LoadedSession, ModelError>;
     /// 卸载空闲超过配置时间的会话，返回被卸载的 model_id。
     fn unload_idle(&self) -> Vec<String>;
+
+    /// 按内置清单下载、校验并安装一项（docs/05 §6.2）。来源按 `request.sources` 的顺序尝试，某个来源失败（网络或
+    /// 校验）就换下一个；`cancel` 被设置后尽快返回 `Interrupted`（不等当前文件下载完）。不重新扫描：成功后由调用方
+    /// 重新扫描。默认实现（没有获取能力的端口）总是失败。
+    fn fetch(
+        &self,
+        request: &FetchRequest<'_>,
+        observer: &mut dyn FetchObserver,
+        cancel: &AtomicBool,
+    ) -> Result<FetchDone, FetchError> {
+        let _ = (observer, cancel);
+        Err(FetchError::UnknownItem(request.item_id.to_string()))
+    }
+
+    /// 删除一个获取任务的 staging 目录（任务被取消或移除时）。失败只记日志。
+    fn discard_fetch(&self, job_id: JobId) {
+        let _ = job_id;
+    }
+
+    /// 删除不属于 `keep` 中任务的 staging 目录（启动时），返回删除的目录数。
+    fn sweep_fetch_staging(&self, keep: &[JobId]) -> usize {
+        let _ = keep;
+        0
+    }
 }

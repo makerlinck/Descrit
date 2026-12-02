@@ -11,6 +11,9 @@ mod datasets;
 mod entities;
 mod equivalence;
 mod exports;
+mod fetch;
+#[cfg(test)]
+mod fetch_tests;
 mod imports;
 mod issues;
 mod jobs;
@@ -49,6 +52,7 @@ mod unify;
 mod vocabulary;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use descrit_domain::compile::{ConfigError, TargetProblem};
@@ -71,6 +75,7 @@ pub use dataset_ports::*;
 pub use datasets::{BuildCreate, DatasetPatch, TargetCreate, TargetPatch};
 pub use entities::{EntityCreate, EntityPatch};
 pub use exports::{ZipParams, ZipPlan};
+pub use fetch::{CatalogItem, catalog_items};
 pub use imports::{StagedUpload, UploadBatch};
 pub use issues::IssueSelection;
 pub use issues::PatchStaleSnapshot;
@@ -274,6 +279,10 @@ pub enum ConflictDetails {
         target: Option<TargetId>,
         problems: Vec<TargetProblem>,
     },
+    /// 清单项的当前状态（installed / present 时不能获取）
+    CatalogState(CatalogState),
+    /// 进行中的任务（同一清单项已有排队中或进行中的获取任务）
+    Job(JobId),
 }
 
 impl From<ConfigError> for AppError {
@@ -349,6 +358,12 @@ pub struct App {
     compile_runs: Mutex<std::collections::HashMap<JobId, Arc<compile::RunState>>>,
     /// 标注任务的流水线：推理当前项时解码与预处理下一项
     prefetch: Mutex<Option<annotate::Prefetch>>,
+    /// 正在执行的获取任务的取消标记（取消任务或关闭服务时设置，下载在下一块之前中止）
+    fetch_cancels: Mutex<std::collections::HashMap<JobId, Arc<AtomicBool>>>,
+    /// 服务正在关闭：之后开始的下载立即中止
+    stopping: AtomicBool,
+    /// 获取任务在下载过程中推送进度的最小间隔（毫秒）
+    progress_interval_ms: AtomicU64,
 }
 
 impl App {
@@ -359,6 +374,9 @@ impl App {
             export_roots,
             compile_runs: Mutex::new(std::collections::HashMap::new()),
             prefetch: Mutex::new(None),
+            fetch_cancels: Mutex::new(std::collections::HashMap::new()),
+            stopping: AtomicBool::new(false),
+            progress_interval_ms: AtomicU64::new(250),
         }
     }
 

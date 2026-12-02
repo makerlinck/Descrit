@@ -110,7 +110,10 @@ descrit-server / descrit-desktop
   cache/thumbs/<sha256>_<size>.jpg
   exports/                        默认的导出根目录（另可在服务器配置 export_roots 中列出）
   models/<model_id>/model.onnx, selected_tags.csv[, manifest.json]
+  models/.descrit-staging/<job_id>/   获取模型时的下载中间文件（§6.2）
   runtime/                        ONNX Runtime 动态库（用户放置，见 §6）
+  runtime/managed/<版本目录>/       自动获取安装的 ONNX Runtime（§6.2）
+  runtime/managed/.staging/<job_id>/  获取运行库时的下载中间文件
   plugins/<plugin_id>@<version>/manifest.json, main.js
 ```
 
@@ -145,17 +148,28 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
 );
 ```
 
-- **资源类并发上限**：`gpu` 为 1，模型常驻、按 LRU 卸载；`cpu` 为核数 − 1；`net` 按目标主机限速；`llm` 按提供方配置的并发数；
-- **取消**：核心任务每处理完一项就检查一次取消标记；插件靠 QuickJS 中断处理器；正在进行的出站 HTTP 直接中止；
+- **资源类并发上限**：`gpu` 为 1，模型常驻、按 LRU 卸载；`cpu` 为核数 − 1；`net` 为 2（自动获取，§6.2）；`llm` 按提供方配置的并发数。
+  各资源类分别排队（任务的 `queue_position` 是在同类排队任务中的位置）；
+- **取消**：核心任务每处理完一项就检查一次取消标记；插件靠 QuickJS 中断处理器；正在进行的出站 HTTP 直接中止（下载每收到一块检查一次）；
+- **关闭**：正在进行的下载被中止（不等下载完成），任务保持 `running`，下次启动续跑；
 - **崩溃恢复**：重启时把 `running` 状态的任务改回 `queued`。由于 `job_items` 逐项记录，而写基准又经过 revision 校验，重跑不会重复写入；
 - **实时事件**：任务进度、基准变更、新开 issue 都通过 WebSocket 推送给前端。
 
 ## 6. 推理与 LLM
 
-- **模型注册表**：每个模型目录可以带一份 `manifest.json`，内容包括任务类型、文件及其 sha256、标签表、默认阈值、来源与许可；没有 manifest 的目录按 WD14 的默认布局与阈值推断。输入尺寸以模型本身为准。目前不自动下载模型，由用户放置（§6.1）；
+- **模型注册表**：每个模型目录可以带一份 `manifest.json`，内容包括任务类型、文件及其 sha256、标签表、默认阈值、来源与许可；没有 manifest 的目录按 WD14 的默认布局与阈值推断。输入尺寸以模型本身为准。模型由用户放置（§6.1），或在用户确认后按内置清单自动获取（§6.2）；
 - **WD14**：预处理与 SmilingWolf 的推理代码逐值一致（白底补成正方形、缩放到模型的输入尺寸、BGR，见 §6.1），实现在 `descrit-ml` 中，作为内置的标注提供方；
 - **ONNX Runtime**：使用 `load-dynamic` 动态加载运行库，GPU 版本和 CPU 版本可以替换，不需要重新编译应用；构建期不下载、不链接原生库。
-  - 动态库按配置、`ORT_DYLIB_PATH`、`<data>/runtime/`、可执行文件所在目录的顺序查找，只按绝对路径加载，不用系统搜索路径（Windows 的 System32 自带旧版 `onnxruntime.dll`）；
+  - 动态库按以下顺序查找，第一个存在的普通文件生效；只按绝对路径加载，不用系统搜索路径（Windows 的 System32 自带旧版 `onnxruntime.dll`）：
+    1. 配置 `ml.onnxruntime`（或 `--onnxruntime`）；
+    2. 环境变量 `ORT_DYLIB_PATH`；
+    3. `<data>/runtime/` 下的平台默认文件名（用户放置）；
+    4. 托管的运行库 `<data>/runtime/managed/<版本目录>/`（自动获取安装的，§6.2）：**加载前**计算 SHA-256，与内置清单不符或无法读取时记一条警告、跳过，继续往下；
+    5. 可执行文件所在目录下的同名文件。
+
+    找到的文件加载失败（不是可用的动态库、版本过低等）时：显式指定的来源（1、2）报告失败，不再往下找——用户指定了它，悄悄换用别的会掩盖配置错误；隐式的来源（3、4、5）在进程状态没有被固定时（ort 只在加载成功后固定全局状态）记一条警告，继续试下一个来源，全部失败时报告第一个失败。托管运行库的判断（存在、是普通文件、哈希一致）跟随符号链接，扫描时的清单状态与查找用同一个判断；
+  - `GET /api/models` 的 `runtime.origin` 为生效的那一项（`configured`、`env`、`data_dir`、`managed`、`exe_dir`），`runtime.verified` 只对核对通过的托管运行库为 true；
+  - 运行库在进程内只加载一次（ort 的全局状态；Windows 上已加载的动态库被锁定，不能替换或删除）：已加载的运行库在进程内不会更换，新安装的托管运行库只在运行库仍不可用时立即生效（重新扫描时），否则在下次启动时生效；
   - 找不到或无法加载时，服务照常运行，只是推理不可用；
   - CUDA / DirectML / CoreML 执行提供方放在非默认的 `gpu` 编译特性后面，默认构建只有 CPU；
 - **LLM 提供方配置**：base_url、协议、模型、凭据引用、并发数、超时；
@@ -217,17 +231,62 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
   - 不给 `asset_id` 时，用内置的 448×448 合成图（中性灰底加一个色块，只用来证明加载与推理可用）；
   - 返回加载耗时、推理耗时、执行提供方，以及高于默认阈值的前 50 个标签与 rating。
 - **推荐模型** `SmilingWolf/wd-vit-tagger-v3`（Apache-2.0，revision `7f6b584d0bd3f55c4531f14ba3d4761b2bccdc0f`）：
-  - 把 `model.onnx`（378 536 310 字节，sha256 `35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv` 放进 `<data>/models/wd-vit-tagger-v3/`，不需要 manifest；
+  - 可以在 设置 · 模型 中一键获取（§6.2）；手动放置时把 `model.onnx`（378 536 310 字节，sha256 `35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv` 放进 `<data>/models/wd-vit-tagger-v3/`，不需要 manifest；
   - 选它的理由：ViT-B 的体量（约 9 500 万参数），在 CPU 上速度与质量的折中较好；同系列的 `wd-swinv2-tagger-v3`、`wd-eva02-large-tagger-v3` 同样能用，后者在 CPU 上慢得多。
-- **不自动下载**：下载需要 HTTPS 客户端与 TLS 依赖，还需要出站防护（§7），所以运行库与模型目前由用户手动放置（见 README「开启 WD14 本地自动打标」）。
-- **测试**：仓库与测试中不包含模型文件。需要真实模型的测试默认跳过，设置 `DESCRIT_TEST_MODEL_DIR`（模型目录）与 `ORT_DYLIB_PATH` 后才运行。
+- **自动获取**：服务端从不自动下载；运行库与模型可以由用户手动放置（见 README「开启 WD14 本地自动打标」），也可以在用户确认后按内置清单获取（§6.2）。
+- **测试**：仓库与测试中不包含模型文件。需要真实模型的测试默认跳过，设置 `DESCRIT_TEST_MODEL_DIR`（模型目录）与 `ORT_DYLIB_PATH` 后才运行；真实下载的测试默认跳过，设置 `DESCRIT_TEST_REAL_FETCH=1` 后才运行（§6.2）。
+
+### 6.2 自动获取
+
+只有 `POST /api/models/catalog/{item_id}/fetch` 会下载，界面在调用前向用户确认来源、版本、大小与安装位置。
+
+- **内置清单**（`descrit-ml` 的 `catalog`）：随 Descrit 版本固定版本、revision、大小与哈希，不跟随上游的最新版，`GET /api/models` 的 `catalog` 列出本平台的项：
+  - 运行库 `onnxruntime-cpu`：NuGet 包 `Microsoft.ML.OnnxRuntime` 1.32.0（CPU 版，MIT），整个包下载后核对包的 SHA-512（与 nuget.org 的 `packageHash` 一致），再取出本平台的 `runtimes/<rid>/native/<文件名>` 并核对 SHA-256。清单覆盖 linux-x64、linux-arm64、win-x64、win-arm64、osx-arm64；其它平台没有运行库项；
+  - 模型：SmilingWolf 的 `wd-vit-tagger-v3`（推荐）、`wd-swinv2-tagger-v3`、`wd-eva02-large-tagger-v3`（Apache-2.0），固定 revision，`model.onnx` 与 `selected_tags.csv` 都核对 SHA-256。
+- **来源**：运行库为 NuGet v3 flat container（`<根地址>/microsoft.ml.onnxruntime/1.32.0/microsoft.ml.onnxruntime.1.32.0.nupkg`），模型为 Hugging Face 端点（`<端点>/SmilingWolf/<id>/resolve/<revision>/<文件>`，会重定向到 CDN）。按配置的顺序依次尝试（请求给出 `source` 时先试它），某个来源失败（网络、长度或哈希不符）就换下一个。只认内置的哈希，所以任何镜像都不会让未经核对的内容被安装。
+
+```toml
+[net]
+# 不设置：用环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY（及 Windows、macOS 的系统代理设置）；"none"：不用代理
+# 代理可以是 http://、https://、socks5://（本机解析目标）或 socks5h://（由代理解析目标）
+proxy = "http://127.0.0.1:7890"
+
+[fetch]
+# NuGet v3 flat container 的根地址，按顺序尝试；默认只有官方
+nuget_sources = ["https://api.nuget.org/v3-flatcontainer"]
+# Hugging Face 端点，按顺序尝试；默认只有官方。环境变量 HF_ENDPOINT 设置时排在最前（去重）
+huggingface_endpoints = ["https://huggingface.co"]
+```
+
+  来源必须是 https，不带凭据、查询串与片段，主机不能是字面 IP 或 `localhost`（与下载时的 `PublicHttps` 一致，它们一定会被拦截），列表不能为空，否则启动时报配置错误；`HF_ENDPOINT` 不合法（含这类地址）时记一条警告后忽略（它也被其它工具使用）。解析到内网地址的域名在启动时看不出来，下载时被出站防护拦截：**内网镜像只能经代理使用**（经代理时由代理解析目标，见 §7）。出站 HTTP 客户端无法创建时（例如系统的根证书无法读取）服务照常运行，只是获取总是失败。
+- **任务**：以 fetch 任务执行（resource_class 为 `net`，并发 2），任务项为要下载的文件，进度按字节计（`done` 为已在本地的字节数，含续传前已有的部分；`total` 为清单中的总字节数）；`eta_seconds` 按最近 10 秒的下载速率估计，超过 10 秒没有收到新数据（停滞）时为 null。同一清单项至多一个排队中或进行中的任务（在创建与重试的事务中检查）。
+  - 全部来源都失败时任务 failed：至少一个来源下载到的内容与内置哈希不符为 `checksum_mismatch`，否则为 `network_error`；执行时安装位置已被占用为 `conflict`；本地写入失败为 `internal`；
+  - 取消：立即中止下载（每收到一块检查一次），删除该任务的 staging，不可重试；
+  - 失败：保留 staging，重试时从已下载的部分续传（HTTP `Range`；服务器不支持时从头下载）。续传得到的文件哈希不符时（前半段可能来自另一个来源），先从头再下载一次同一来源；
+  - 关闭服务：中止正在下载的块，任务保持 running，下次启动续跑并从 `.part` 续传；启动时删除不属于排队中、进行中或失败的获取任务的 staging；托管目录中的其它版本只在当前版本已安装（哈希一致）时删除。已知限制：几个数据目录共用同一个 `models_dir`（配置 `ml.models_dir` 指向同一处）时，一个数据目录启动时会把另一个数据目录的活动任务的模型 staging 当作无主的删掉（那个任务已下载的部分丢失，进行中时可能失败，重试后从头下载）；
+  - 已与清单一致时（托管的动态库哈希一致、模型目录为 installed）直接完成，不下载、不删除也不替换：双击产生的第二个任务、放置之后记为完成之前被终止的续跑都走这里；
+  - 放置之后先重新扫描（与 `POST /api/models/rescan` 相同），再把任务记为完成，推送 `job.updated` 与 `settings.changed`：在扫描反映新的安装之前任务一直是活动的，同一清单项的新请求得到 409（`details.job_id`），之后得到 409（`details.state`），不会出现两次获取；
+  - 任务的 `result`（版本、最后一个文件实际使用的来源、经网络下载的字节数、安装位置）只在完成（done）时给出，失败与取消时为 null；下载的字节数只计最后一次执行（不含续传前已有的部分，重试与重启后的续跑重新计数）。
+- **staging 与放置**：下载的中间文件放在每个任务自己的 staging 目录中（与安装位置在同一文件系统，可以重命名）。放置只用「目标不存在时重命名」：Windows 上重命名不能替换已有的目录，已加载的动态库也不能删除，所以从不依赖替换，删除旧内容失败时只记日志。
+  - 运行库：包下载为 `<data>/runtime/managed/.staging/<job_id>/package.nupkg.part`，核对 SHA-512 后用 zip 读出本平台的条目（解压后的大小不能超过清单中的大小），写到 staging 中并核对 SHA-256；原有的托管目录（damaged）先删除（不符的动态库不会被加载，所以没有被锁定），再把新目录重命名为 `<data>/runtime/managed/onnxruntime-1.32.0-cpu/`；最后尽力删除托管目录中的其它版本（例如 Windows 上仍被加载的旧版本会删除失败，启动时再试）；
+  - 模型：逐个文件下载为 `<models_dir>/.descrit-staging/<job_id>/model/<文件>.part`，核对 SHA-256 后改名（续跑时重新计算已核对的文件的哈希，一致才复用）；全部完成后写 `manifest.json`（`files.model` 与 `files.tags` 都带 sha256，阈值 0.35 / 0.85，`verbatim: wd14-kaomoji`，`source` 为上游页面、revision 与许可，不随所选镜像变化），再重命名为 `<models_dir>/<model_id>`。目标是 damaged 的模型目录时，先把原目录移到 staging 中，放入新的之后再删除；目标被别的内容占用时任务失败（`conflict`），下载的部分保留。
+- **状态**（扫描时计算；排队中或进行中的任务叠加为 `fetching`）：
+  - 运行库：托管目录不存在为 `not_installed`；动态库的 SHA-256 与清单一致为 `installed`；不一致或缺失为 `damaged`；
+  - 模型：安装位置不存在为 `not_installed`；是模型目录、`manifest.json` 中 `files.model.sha256` 等于清单中的值（manifest 不合法时也尽量读出这个值）时，模型为 `files_missing`、`file_rejected`、`manifest_invalid`、`tags_invalid` 或 `checksum_mismatch` 为 `damaged`，否则为 `installed`；其余（手动放置的模型目录、符号链接、文件）为 `present`，不覆盖，不能获取。
+- **出站防护**见 §7。真实下载的测试默认跳过：设置 `DESCRIT_TEST_REAL_FETCH=1` 时获取真实的运行库与 `wd-vit-tagger-v3`（可以用 `HF_ENDPOINT` 与代理环境变量），之后测试推理。
 
 ## 7. 安全
 
 - **访问控制**：桌面形态使用每次启动随机生成的 token；服务器形态使用配置的 token。所有 API 都校验 token，防止本机其它网页通过 DNS rebinding 访问；
-- **出站请求防护**：沿用 tagger-hub `net_guard` 的思路：默认拦截私网与 loopback 地址（明确允许的除外），校验重定向，限制响应大小和下载时长；
+- **出站请求防护**（`descrit-net`，所有出站 HTTP 都经过它）：每个请求带一个策略：
+  - `PublicHttps`（下载公开内容，如 §6.2 的获取）：只允许 https；目标为字面 IP 或 `localhost` 时拒绝；域名经自定义解析器解析，过滤掉非公网地址（loopback、私网、链路本地、CGNAT、`192.0.0.0/24`、文档地址 `2001:db8::/32`、唯一本地、组播、未指定、IPv4 映射与转换的 IPv6、本地使用的 NAT64 等）后**只连接剩下的地址**（不是先检查再让 HTTP 库自己解析，防 DNS rebinding）；重定向至多 5 次，每一跳按同一策略重新检查。基准测试网段 `198.18.0.0/15` 不拦截：Clash 等代理软件的 fake-ip 模式把域名解析到这个网段再由本机透明代理接管，拦截它会让这类环境中的下载全部失败，而它不会路由到内网服务；
+  - `ConfiguredEndpoint`（用户配置的服务端点，如 M4 的本地或内网 LLM 服务）：只允许这个 origin（可以是 http、loopback、私网），仍拦截链路本地（含云元数据地址）、组播与未指定地址，不跟随跨 origin 的重定向；
+  - 经代理的请求由代理解析目标，只能检查主机名与字面 IP；`socks5://` 代理由本机解析目标，同样经上面的解析器过滤；代理本身的地址不受过滤；
+  - 响应体长度以预期的长度为上限（超出立即中止，不写入超出的部分）；连接超时 15 秒，读空闲超时 60 秒；
+  - TLS 只用 rustls（加密后端为 ring），根证书来自操作系统的信任库，不用 OpenSSL / native-tls；
+  - 测试中的本地 http 服务器只能经 Rust 的测试接口放行，没有对应的配置项；
 - **凭据**：桌面形态存系统钥匙串（keyring crate），服务器形态存加密文件。插件只能按名字引用凭据，由核心注入请求，插件读不到明文；
-- **日志**：不记录密钥，URL 先脱敏再记录。
+- **日志**：不记录密钥；URL 先脱敏再记录（去掉 userinfo、查询串与片段，例如 CDN 重定向地址中的签名参数），代理 URL 中的凭据同样不记录。
 
 ## 8. 平台验证（M0 的准入条件）
 

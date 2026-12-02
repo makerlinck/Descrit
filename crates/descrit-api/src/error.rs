@@ -146,6 +146,8 @@ impl From<AppError> for ApiError {
                 ConflictDetails::Target(t) => json!({ "target_id": t }),
                 ConflictDetails::Run(r) => json!({ "run_id": r }),
                 ConflictDetails::Export(e) => json!({ "export_id": e }),
+                ConflictDetails::CatalogState(state) => json!({ "state": state.as_str() }),
+                ConflictDetails::Job(job) => json!({ "job_id": job }),
                 ConflictDetails::Problems { target, problems } => match target {
                     Some(t) => json!({ "target_id": t, "problems": problems }),
                     None => json!({ "problems": problems }),

@@ -113,16 +113,31 @@ cargo build --release -p descrit-server
 
 ### 2. 开启 WD14 本地自动打标（可选）
 
-Descrit 默认不联网下载模型。如果想在本地自动生成标签草稿，只需准备以下两项（无需重启服务，放好后在设置里点“重新扫描”即可生效）：
+需要两样东西：ONNX Runtime 动态库与 WD14 标签模型。Descrit 不会自行联网下载，只在你确认后获取。
 
-1. **ONNX Runtime 动态库**（[GitHub Releases](https://github.com/microsoft/onnxruntime/releases)，≥ 1.17）：
-下载对应系统的运行时库，重命名为 `onnxruntime.dll`（Windows）、`libonnxruntime.so`（Linux）或 `libonnxruntime.dylib`（macOS），放入 `<数据目录>/runtime/`（也可通过 `--onnxruntime` 或环境变量 `ORT_DYLIB_PATH` 指定路径）。
+**一键获取（推荐）**：打开 设置 · 模型，在「可获取」列表中先获取 ONNX Runtime，再获取推荐的 `wd-vit-tagger-v3`（约 380 MB）。界面会先列出来源、版本、大小与安装位置供确认；下载按内置的哈希校验，中断后可以续传，完成后自动重新扫描，无需重启。
+
+* **网络**：默认使用环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（以及 Windows、macOS 的系统代理设置）；也可以在配置文件中设置 `[net] proxy = "http://127.0.0.1:7890"`（或 `"none"`）。也支持 SOCKS5 代理（`socks5://` 或 `socks5h://`，包括环境变量 `ALL_PROXY`）。
+* **镜像**：Hugging Face 可以通过环境变量 `HF_ENDPOINT` 或配置 `[fetch] huggingface_endpoints = ["https://hf-mirror.com", "https://huggingface.co"]` 换用镜像，NuGet 同理用 `[fetch] nuget_sources`。镜像只能是 https 的公网域名（不能是 IP 地址或 localhost，否则启动时报配置错误；`HF_ENDPOINT` 是这类地址时被忽略）。解析到内网地址的域名会在下载时被拦截，所以内网镜像只能经代理使用。无论来源是哪个，内容都必须与内置的哈希一致才会安装。
+
+**手动放置**（无需重启，放好后在设置里点「重新扫描」即可生效）：
+
+1. **ONNX Runtime 动态库**（≥ 1.17）：下载 NuGet 包 [`Microsoft.ML.OnnxRuntime` 1.32.0](https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.32.0/microsoft.ml.onnxruntime.1.32.0.nupkg)（zip 格式），取出本平台的动态库放入 `<数据目录>/runtime/`（也可通过 `--onnxruntime` 或环境变量 `ORT_DYLIB_PATH` 指定路径）：
+
+   | 平台 | 包内路径 | SHA-256 |
+   | --- | --- | --- |
+   | Windows x64 | `runtimes/win-x64/native/onnxruntime.dll` | `348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042` |
+   | Windows ARM64 | `runtimes/win-arm64/native/onnxruntime.dll` | `d9db6113549a3bd1eae55dbcb96bd95ee1f35c2823f39a42972664abab6517d2` |
+   | Linux x64 | `runtimes/linux-x64/native/libonnxruntime.so` | `4213d6d8c42ac4754865849cb139d31fc39127db6a326babf90bbc81a6eb52fc` |
+   | Linux ARM64 | `runtimes/linux-arm64/native/libonnxruntime.so` | `fd1db07c49cb1ad11370ef4393a405eef959fa9622fb5b2880f85d025757e719` |
+   | macOS Apple Silicon | `runtimes/osx-arm64/native/libonnxruntime.dylib` | `21ff304871400e846a30c8a1165d15173add56598afb45f98227e2dfc716a497` |
+
 2. **WD14 标签模型**（推荐 [`SmilingWolf/wd-vit-tagger-v3`](https://huggingface.co/SmilingWolf/wd-vit-tagger-v3)，Apache-2.0）：
 下载 `model.onnx`（SHA-256: `35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv`（SHA-256: `298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217`），放入 `<数据目录>/models/wd-vit-tagger-v3/`。首次使用时会自动加载为参考词库。
 
 * **需要 GPU 加速**：改用 GPU 版 ONNX Runtime 动态库，使用 `cargo build --release -p descrit-server --features gpu` 编译，并在启动时加上 `--execution-provider cuda`。
 
-模型目录、manifest 与推荐模型的细节见 [docs/05-architecture.md §6.1](docs/05-architecture.md#61-模型目录与-manifest)。
+模型目录、manifest 与推荐模型的细节见 [docs/05-architecture.md §6.1](docs/05-architecture.md#61-模型目录与-manifest)，自动获取的细节见 [§6.2](docs/05-architecture.md#62-自动获取)。
 
 ## 更多文档
 

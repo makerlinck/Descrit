@@ -664,7 +664,7 @@ impl ChildServer {
         Self {
             child,
             base,
-            client: reqwest::Client::new(),
+            client: http_client(),
         }
     }
 

@@ -1,9 +1,9 @@
 //! 持久任务调度器：任务状态在 SQLite 中（经 app 的存储端口），这里只负责取任务、逐项执行与推送事件。
 //!
-//! - 资源类并发上限：cpu 为核数 − 1（至少 1），gpu 为 1；
+//! - 资源类并发上限：cpu 为核数 − 1（至少 1），gpu 为 1，net（自动获取）为 2；
 //! - 互斥（清空回收站与一切任务、标注任务之间）由 `App::claim_next` 判断；
-//! - 取消在两项之间生效（由 `App::run_job_step` 检查）；
-//! - 启动时把 running 的任务改回 queued，续跑未完成项；
+//! - 取消在两项之间生效（由 `App::run_job_step` 检查）；获取任务的下载在取消时立即中止；
+//! - 启动时把 running 的任务改回 queued，续跑未完成项；关闭时中止正在进行的下载（不等下载完成），任务保持 running；
 //! - 同一任务的进度事件至多每 250ms 推送一次；状态变化（开始、结束）立即推送；
 //! - 任务中产生的带 ID 列表的事件（assets / baseline / proposals / review_batches / builds / datasets.changed）
 //!   按批合并，同一任务至多每秒一条；
@@ -44,6 +44,8 @@ pub struct SchedulerConfig {
     pub cpu_slots: usize,
     /// gpu 类任务的并发上限
     pub gpu_slots: usize,
+    /// net 类任务（自动获取）的并发上限
+    pub net_slots: usize,
     /// 同一任务两次进度事件的最小间隔
     pub progress_interval: Duration,
     /// 同一任务两次带 ID 列表的事件（assets / baseline / proposals.changed）的最小间隔
@@ -60,6 +62,7 @@ impl Default for SchedulerConfig {
         Self {
             cpu_slots: cores.saturating_sub(1).max(1),
             gpu_slots: 1,
+            net_slots: 2,
             progress_interval: Duration::from_millis(250),
             batch_interval: Duration::from_secs(1),
             upload_sweep_interval: Duration::from_secs(60),
@@ -73,8 +76,9 @@ impl SchedulerConfig {
         match class {
             ResourceClass::Cpu => self.cpu_slots,
             ResourceClass::Gpu => self.gpu_slots,
-            // M2a 没有 net / llm 类任务
-            ResourceClass::Net | ResourceClass::Llm => 0,
+            ResourceClass::Net => self.net_slots,
+            // 还没有 llm 类任务
+            ResourceClass::Llm => 0,
         }
     }
 }
@@ -87,8 +91,9 @@ pub struct Scheduler {
 }
 
 /// 运行中的调度器。`shutdown` 在两项之间停下正在执行的任务（它们保持 running，下次启动时续跑），
-/// 最多等待 `SchedulerConfig::shutdown_timeout`。
+/// 中止正在进行的下载，最多等待 `SchedulerConfig::shutdown_timeout`。
 pub struct SchedulerHandle {
+    app: Arc<App>,
     stop: Arc<AtomicBool>,
     signal: JobSignal,
     task: tokio::task::JoinHandle<()>,
@@ -97,6 +102,8 @@ pub struct SchedulerHandle {
 impl SchedulerHandle {
     pub async fn shutdown(self) {
         self.stop.store(true, Ordering::SeqCst);
+        // 正在下载的获取任务不等下载完成：中止当前的块，任务保持 running，下次启动时从 .part 续传
+        self.app.interrupt_jobs();
         self.signal.wake();
         if let Err(e) = self.task.await {
             tracing::error!(error = %e, "scheduler task failed");
@@ -104,7 +111,7 @@ impl SchedulerHandle {
     }
 }
 
-const CLASSES: [ResourceClass; 2] = [ResourceClass::Cpu, ResourceClass::Gpu];
+const CLASSES: [ResourceClass; 3] = [ResourceClass::Cpu, ResourceClass::Gpu, ResourceClass::Net];
 
 impl Scheduler {
     pub fn new(
@@ -125,8 +132,16 @@ impl Scheduler {
     pub fn spawn(self) -> SchedulerHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = self.signal.clone();
+        let app = self.app.clone();
+        // 获取任务在一步（下载）之中推送进度，间隔与这里相同
+        app.set_progress_interval(self.config.progress_interval);
         let task = tokio::spawn(self.run(stop.clone()));
-        SchedulerHandle { stop, signal, task }
+        SchedulerHandle {
+            app,
+            stop,
+            signal,
+            task,
+        }
     }
 
     async fn sweep(&self) {

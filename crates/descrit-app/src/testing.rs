@@ -20,12 +20,13 @@ use descrit_domain::{
 
 use crate::{
     App, BaselineRecord, BaselineState, BaselineWrite, BatchCounters, BatchMemberRecord, Cas,
-    Clock, EntityRecord, EntryCandidate, Event, EventSink, IdGen, ImageDecoder, ImageInfo,
-    ImportRoot, ItemState, JobWaker, LoadedSession, LocalFiles, ManifestSource, MediaError,
-    MemberRef, MemberSet, ModelError, ModelInfo, ModelRegistry, Models, OpenedFile, Ports,
-    PreparedInput, ReferenceTermInput, ReferenceTermRecord, ReferenceVocabularyRecord,
-    ReviewBatchRecord, RevisionRecord, RgbaImage, RuntimeStatus, StagedBlob, Step, Store,
-    StoreError, StoreResult, TableTag, TagCategory, TagTable, TaggerOutput, TaggerSession,
+    CatalogEntry, CatalogFile, CatalogKind, CatalogState, Clock, EntityRecord, EntryCandidate,
+    Event, EventSink, FetchDone, FetchError, FetchObserver, FetchRequest, IdGen, ImageDecoder,
+    ImageInfo, ImportRoot, ItemState, JobWaker, LoadedSession, LocalFiles, ManifestSource,
+    MediaError, MemberRef, MemberSet, ModelError, ModelInfo, ModelRegistry, Models, OpenedFile,
+    Ports, PreparedInput, ReferenceTermInput, ReferenceTermRecord, ReferenceVocabularyRecord,
+    ReviewBatchRecord, RevisionRecord, RgbaImage, RuntimeOrigin, RuntimeStatus, StagedBlob, Step,
+    Store, StoreError, StoreResult, TableTag, TagCategory, TagTable, TaggerOutput, TaggerSession,
     TermRecord, Thresholds, Thumbnailer, Tx, UploadStaging,
 };
 
@@ -2316,14 +2317,81 @@ pub struct FakeModelsState {
     pub fail_tag_table: bool,
     /// `infer()` 返回推理错误
     pub fail_infer: bool,
+    /// 内置清单（默认：运行库 `onnxruntime-cpu` 已安装、模型 `wd-fake-tagger` 未安装）
+    pub catalog: Vec<CatalogEntry>,
+    /// 下一次 `fetch()` 的结果
+    pub fetch_outcome: FakeFetch,
+    /// `fetch()` 的调用：(任务, 来源的尝试顺序)
+    pub fetch_calls: Vec<(JobId, Vec<String>)>,
+    /// 有下载部分（staging）的任务
+    pub staged: BTreeSet<JobId>,
+    /// 获取改变了安装位置、下一次 `rescan()` 才反映到清单中的状态（与真实端口一样：清单状态是扫描的结果）
+    pub pending_catalog: Vec<(String, CatalogState)>,
 }
+
+/// 假的获取结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FakeFetch {
+    /// 逐个文件报告进度后安装成功（清单项变为 installed）
+    Succeed,
+    /// 下载一半后所有来源都失败（`checksum` 时为内容与哈希不符）
+    Fail { checksum: bool },
+    /// 下载完成，但安装位置已被占用（清单项变为 present）
+    Occupied,
+    /// 下载一半后一直等到取消标记被设置；10 秒内没有被中止时以来源错误（network_error）结束
+    Block,
+    /// 下载一半后报告被中止，但取消标记没有被设置（端口的错误）
+    SpuriousInterrupt,
+}
+
+/// 假的清单项。
+pub fn fake_catalog_entry(
+    item_id: &str,
+    kind: CatalogKind,
+    state: CatalogState,
+    files: &[(&str, u64)],
+) -> CatalogEntry {
+    CatalogEntry {
+        item_id: item_id.to_string(),
+        kind,
+        name: item_id.to_uppercase(),
+        version: "0123456789abcdef0123456789abcdef01234567".into(),
+        size: files.iter().map(|(_, n)| n).sum(),
+        license: Some("apache-2.0".into()),
+        homepage: Some(format!("https://example.invalid/{item_id}")),
+        sources: vec![
+            "https://primary.example.invalid".into(),
+            "https://mirror.example.invalid".into(),
+        ],
+        destination: match kind {
+            CatalogKind::Runtime => format!("/data/runtime/managed/{item_id}/libonnxruntime.so"),
+            CatalogKind::Model => format!("/models/{item_id}"),
+        },
+        recommended: kind == CatalogKind::Runtime,
+        state,
+        files: files
+            .iter()
+            .map(|(name, size)| CatalogFile {
+                name: name.to_string(),
+                size: *size,
+            })
+            .collect(),
+    }
+}
+
+/// 默认的假清单中未安装的模型。
+pub const FAKE_CATALOG_MODEL: &str = "wd-fake-tagger";
 
 /// 假的模型注册表（不需要 ONNX Runtime）。
 pub struct FakeModels {
     state: Mutex<FakeModelsState>,
+    /// `rescan()` 开始时（反映安装之前）调用，测试用它观察扫描与任务状态的先后
+    rescan_probe: Mutex<Option<RescanProbe>>,
     infers: Arc<AtomicUsize>,
     fail_infer: Arc<std::sync::atomic::AtomicBool>,
 }
+
+type RescanProbe = Box<dyn Fn() + Send>;
 
 /// 默认的测试模型 `wd-test`：general 0.35 / character 0.85。
 pub const TEST_MODEL: &str = "wd-test";
@@ -2360,6 +2428,8 @@ impl FakeModels {
                     problem: None,
                     version: Some("1.99.0".into()),
                     library_path: Some("/fake/libonnxruntime.so".into()),
+                    origin: Some(RuntimeOrigin::Configured),
+                    verified: false,
                     execution_providers: vec![ExecutionProvider::Cpu],
                     active: Some(ExecutionProvider::Cpu),
                 },
@@ -2372,10 +2442,34 @@ impl FakeModels {
                 fail_session: None,
                 fail_tag_table: false,
                 fail_infer: false,
+                catalog: vec![
+                    fake_catalog_entry(
+                        "onnxruntime-cpu",
+                        CatalogKind::Runtime,
+                        CatalogState::Installed,
+                        &[("microsoft.ml.onnxruntime.1.32.0.nupkg", 4096)],
+                    ),
+                    fake_catalog_entry(
+                        FAKE_CATALOG_MODEL,
+                        CatalogKind::Model,
+                        CatalogState::NotInstalled,
+                        &[("model.onnx", 3000), ("selected_tags.csv", 1000)],
+                    ),
+                ],
+                fetch_outcome: FakeFetch::Succeed,
+                fetch_calls: Vec::new(),
+                staged: BTreeSet::new(),
+                pending_catalog: Vec::new(),
             }),
+            rescan_probe: Mutex::new(None),
             infers: Arc::new(AtomicUsize::new(0)),
             fail_infer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// 每次 `rescan()` 开始时（反映安装之前）调用 `f`。
+    pub fn on_rescan(&self, f: impl Fn() + Send + 'static) {
+        *self.rescan_probe.lock().unwrap() = Some(Box::new(f));
     }
 
     pub fn update(&self, f: impl FnOnce(&mut FakeModelsState)) {
@@ -2407,10 +2501,22 @@ impl Models for FakeModels {
                     ..m.info.clone()
                 })
                 .collect(),
+            catalog: s.catalog.clone(),
         }
     }
 
     fn rescan(&self) -> ModelRegistry {
+        if let Some(probe) = &*self.rescan_probe.lock().unwrap() {
+            probe();
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            for (item, state) in std::mem::take(&mut s.pending_catalog) {
+                if let Some(c) = s.catalog.iter_mut().find(|c| c.item_id == item) {
+                    c.state = state;
+                }
+            }
+        }
         self.registry()
     }
 
@@ -2461,6 +2567,90 @@ impl Models for FakeModels {
     fn unload_idle(&self) -> Vec<String> {
         let mut s = self.state.lock().unwrap();
         std::mem::take(&mut s.loaded).into_iter().collect()
+    }
+
+    fn fetch(
+        &self,
+        request: &FetchRequest<'_>,
+        observer: &mut dyn FetchObserver,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<FetchDone, FetchError> {
+        let (entry, outcome) = {
+            let mut s = self.state.lock().unwrap();
+            s.fetch_calls
+                .push((request.job_id, request.sources.to_vec()));
+            s.staged.insert(request.job_id);
+            let entry = s
+                .catalog
+                .iter()
+                .find(|c| c.item_id == request.item_id)
+                .cloned()
+                .ok_or_else(|| FetchError::UnknownItem(request.item_id.to_string()))?;
+            (entry, s.fetch_outcome.clone())
+        };
+        let source = request.sources.first().cloned().unwrap_or_default();
+        let first = &entry.files[0];
+        observer.source(&first.name, &source);
+        observer.progress(first.size / 2, first.size / 2);
+        match outcome {
+            FakeFetch::Fail { checksum } => {
+                return Err(FetchError::Sources {
+                    checksum,
+                    message: format!("{}: all sources failed", first.name),
+                });
+            }
+            FakeFetch::Block => {
+                // 等到被中止；测试没有中止它时（测试本身有错）10 秒后以来源错误结束，任务失败而不是一直 running
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !cancel.load(Ordering::SeqCst) {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(FetchError::Sources {
+                            checksum: false,
+                            message: format!("{}: blocked fetch was never aborted", first.name),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                return Err(FetchError::Interrupted);
+            }
+            FakeFetch::SpuriousInterrupt => return Err(FetchError::Interrupted),
+            FakeFetch::Succeed | FakeFetch::Occupied => {}
+        }
+        let mut local = 0;
+        for f in &entry.files {
+            observer.source(&f.name, &source);
+            local += f.size;
+            observer.progress(local, f.size);
+            observer.file_done(&f.name);
+        }
+        let mut s = self.state.lock().unwrap();
+        s.staged.remove(&request.job_id);
+        let state = if outcome == FakeFetch::Occupied {
+            CatalogState::Present
+        } else {
+            CatalogState::Installed
+        };
+        s.pending_catalog.push((request.item_id.to_string(), state));
+        if outcome == FakeFetch::Occupied {
+            return Err(FetchError::Occupied(format!(
+                "{} is already occupied",
+                entry.destination
+            )));
+        }
+        Ok(FetchDone {
+            path: entry.destination,
+        })
+    }
+
+    fn discard_fetch(&self, job_id: JobId) {
+        self.state.lock().unwrap().staged.remove(&job_id);
+    }
+
+    fn sweep_fetch_staging(&self, keep: &[JobId]) -> usize {
+        let mut s = self.state.lock().unwrap();
+        let before = s.staged.len();
+        s.staged.retain(|j| keep.contains(j));
+        before - s.staged.len()
     }
 }
 
@@ -2689,7 +2879,7 @@ impl Harness {
     pub fn run_all(&self) {
         while let Some(id) = self
             .app
-            .claim_next_job(&[ResourceClass::Cpu, ResourceClass::Gpu])
+            .claim_next_job(&[ResourceClass::Cpu, ResourceClass::Gpu, ResourceClass::Net])
             .unwrap()
         {
             // 与调度器一致：执行中出现错误时任务整体失败

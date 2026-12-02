@@ -626,6 +626,7 @@ dependencies = [
  "csv",
  "descrit-app",
  "descrit-domain",
+ "descrit-net",
  "descrit-store",
  "dunce",
  "image",
@@ -637,6 +638,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -681,6 +683,7 @@ dependencies = [
  "descrit-export",
  "descrit-jobs",
  "descrit-ml",
+ "descrit-net",
  "descrit-query",
  "descrit-store",
  "serde",
@@ -688,6 +691,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "ulid",
 ]
 
@@ -702,6 +706,7 @@ dependencies = [
  "descrit-app",
  "descrit-domain",
  "descrit-ml",
+ "descrit-net",
  "descrit-runtime",
  "dunce",
  "futures-util",
@@ -3607,6 +3612,7 @@ checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap",
  "libc",

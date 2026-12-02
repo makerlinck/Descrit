@@ -6,6 +6,19 @@ Cargo workspace 建立后，版本号的唯一来源是根 `Cargo.toml` 的 `[wo
 
 ## [Unreleased]
 
+### 新增（运行库与模型的自动获取）
+
+- 设置 · 模型 中可以一键获取 ONNX Runtime（CPU，NuGet 包 1.32.0）与 WD14 v3 模型（`wd-vit-tagger-v3`、`wd-swinv2-tagger-v3`、`wd-eva02-large-tagger-v3`）：按内置清单固定版本与哈希，只在用户确认后下载；以任务执行（按字节显示进度与剩余时间，可取消，失败后重试与重启后都从已下载的部分续传），完成后自动重新扫描。
+- 来源可配置：`[fetch] nuget_sources`、`[fetch] huggingface_endpoints`（环境变量 `HF_ENDPOINT` 排在最前），依次尝试，镜像只能是 https，内容必须与内置哈希一致；代理用 `[net] proxy` 或环境变量与系统代理设置。
+- 运行库查找顺序增加托管的运行库（`<data>/runtime/managed/`，加载前核对 SHA-256）；`GET /api/models` 报告运行库的来源（`origin`）与是否核对通过（`verified`），并列出可获取的清单项与状态。
+- 出站 HTTP 统一经新的基础库 `descrit-net`：只用 rustls（ring），只连接过滤后的公网地址，重定向逐跳检查，日志中的 URL 脱敏。
+
+### 变更（自动获取）
+
+- 数据库版本升为 6（任务类型增加 `fetch`），旧的数据目录需要删除重建（1.0 前不做迁移）。
+- 任务的排队位置按资源类分别计算（`queue_position` 为同类排队任务中的位置）。
+- README 的手动安装说明改为从 NuGet 包取运行库（附各平台文件的 SHA-256），不再列 GitHub Releases。
+
 ### 新增（M3 · 数据集与编译，确定性部分）
 
 - 数据集：自己保存成员（从集合、当前筛选或当前选择新建，之后直接加入或移除，与集合无关）；目标 = profile（固定版本或跟随最新）+ 参数绑定 + 导出设置；准入漏斗，各级可跳到资源库。

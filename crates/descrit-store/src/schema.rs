@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension};
 
 /// 当前 schema 版本（`PRAGMA user_version`）。schema 改变时递增，旧库直接删除重建。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// 数据库文件名（位于数据目录下）。
 pub const DB_FILE: &str = "descrit.sqlite";
@@ -80,7 +80,7 @@ CREATE TABLE jobs (
   job_id           TEXT PRIMARY KEY,
   kind             TEXT NOT NULL CHECK (kind IN
                    ('import','trash_purge','annotate','review_promote','review_revoke','term_unify',
-                    'compile','export')),
+                    'compile','export','fetch')),
   params_json      TEXT NOT NULL,
   resource_class   TEXT NOT NULL CHECK (resource_class IN ('cpu','gpu','net','llm')),
   status           TEXT NOT NULL CHECK (status IN ('queued','running','done','failed','cancelled')),

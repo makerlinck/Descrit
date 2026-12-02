@@ -139,6 +139,16 @@ pub fn record_coverage(method: &Method, template: &str, status: StatusCode) {
     f.write_all(line.as_bytes()).unwrap();
 }
 
+/// 测试用的 HTTP 客户端（只连本机的 http）。工作区的 reqwest 与 descrit-net 的是同一个 crate，特性合并后带上了
+/// 不含加密后端的 rustls，`reqwest::Client::new()` 会 panic；改用 descrit-net 预先配置好 ring 的构造器，
+/// 不改进程全局的默认加密后端。
+pub fn http_client() -> reqwest::Client {
+    descrit_net::testing::reqwest_client_builder()
+        .no_proxy()
+        .build()
+        .expect("build the test HTTP client")
+}
+
 // ---------- 服务 ----------
 
 pub struct TestServer {
@@ -169,6 +179,8 @@ pub struct Options {
     pub models: Option<Arc<dyn descrit_runtime::Models>>,
     /// 推理设置（模型目录、运行库路径等）
     pub ml: MlSettings,
+    /// 出站网络与自动获取的来源（默认只有官方来源、系统代理）
+    pub fetch: descrit_runtime::FetchSettings,
     pub session_idle: Duration,
     pub session_sweep: Duration,
     /// 同一任务两次带 ID 列表的事件的最小间隔（默认 1 秒）
@@ -186,6 +198,7 @@ impl Default for Options {
             shutdown_timeout: None,
             models: None,
             ml: MlSettings::default(),
+            fetch: descrit_runtime::FetchSettings::default(),
             session_idle: Duration::from_secs(720 * 60),
             session_sweep: Duration::from_secs(60),
             batch_interval: None,
@@ -217,6 +230,7 @@ impl TestServer {
             session_idle: opts.session_idle,
             session_sweep: opts.session_sweep,
             ml: opts.ml,
+            fetch: opts.fetch,
             models: opts.models.map(ModelsOverride),
         };
         let defaults = SchedulerConfig::default();
@@ -237,7 +251,7 @@ impl TestServer {
             import_root: dunce::canonicalize(&import_root).unwrap(),
             export_root: dunce::canonicalize(&export_root).unwrap(),
             outside: dunce::canonicalize(&outside).unwrap(),
-            client: reqwest::Client::new(),
+            client: http_client(),
             settings,
             jobs,
             _dir: dir,

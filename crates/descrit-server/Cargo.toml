@@ -27,6 +27,8 @@ tracing-subscriber.workspace = true
 descrit-app = { workspace = true, features = ["testing"] }
 descrit-domain.workspace = true
 descrit-ml.workspace = true
+# 测试用的 reqwest 客户端（预先配置 ring 加密后端，见 tests/common 的 `http_client`）
+descrit-net = { workspace = true, features = ["testing"] }
 dunce.workspace = true
 futures-util.workspace = true
 image.workspace = true

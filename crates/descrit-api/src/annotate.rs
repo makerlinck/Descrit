@@ -7,10 +7,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use descrit_app::{
     AnnotateRequest, AutofillPatch, ManifestSource, ModelRegistry, RunRequest, TagCategory,
+    catalog_items,
 };
 use descrit_domain::{
-    AssetId, ExecutionProvider, ModelProblem, PROVIDER_WD14, ProposalKind, Rating, RatingScores,
-    VocabularyId,
+    AssetId, ExecutionProvider, JobId, ModelProblem, PROVIDER_WD14, ProposalKind, Rating,
+    RatingScores, VocabularyId,
 };
 use descrit_query::{JobView, SettingsView};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -101,8 +102,27 @@ struct RuntimeView {
     problem: Option<ModelProblem>,
     version: Option<String>,
     library_path: Option<String>,
+    origin: Option<&'static str>,
+    verified: bool,
     execution_providers: Vec<ExecutionProvider>,
     active: Option<ExecutionProvider>,
+}
+
+/// 契约 `CatalogItem`。
+#[derive(Serialize)]
+struct CatalogItemView {
+    item_id: String,
+    kind: &'static str,
+    name: String,
+    version: String,
+    size: u64,
+    license: Option<String>,
+    homepage: Option<String>,
+    sources: Vec<String>,
+    destination: String,
+    recommended: bool,
+    state: &'static str,
+    job_id: Option<JobId>,
 }
 
 #[derive(Serialize)]
@@ -136,6 +156,7 @@ pub struct ModelList {
     models_dir: String,
     runtime: RuntimeView,
     items: Vec<ModelView>,
+    catalog: Vec<CatalogItemView>,
 }
 
 fn status(problem: Option<ModelProblem>) -> &'static str {
@@ -146,8 +167,13 @@ fn status(problem: Option<ModelProblem>) -> &'static str {
     }
 }
 
-/// `vocabularies`：模型登记成的参考词库（model_id → vocabulary_id）。
-fn model_list(registry: ModelRegistry, vocabularies: &HashMap<String, VocabularyId>) -> ModelList {
+/// `vocabularies`：模型登记成的参考词库（model_id → vocabulary_id）；`fetching`：排队中或进行中的获取任务
+/// （item_id → 任务）。
+fn model_list(
+    registry: ModelRegistry,
+    vocabularies: &HashMap<String, VocabularyId>,
+    fetching: &HashMap<String, JobId>,
+) -> ModelList {
     let items = registry
         .models
         .iter()
@@ -179,6 +205,23 @@ fn model_list(registry: ModelRegistry, vocabularies: &HashMap<String, Vocabulary
             }
         })
         .collect();
+    let catalog = catalog_items(&registry.catalog, fetching)
+        .into_iter()
+        .map(|c| CatalogItemView {
+            item_id: c.entry.item_id,
+            kind: c.entry.kind.as_str(),
+            name: c.entry.name,
+            version: c.entry.version,
+            size: c.entry.size,
+            license: c.entry.license,
+            homepage: c.entry.homepage,
+            sources: c.entry.sources,
+            destination: c.entry.destination,
+            recommended: c.entry.recommended,
+            state: c.state.as_str(),
+            job_id: c.job_id,
+        })
+        .collect();
     let runtime = registry.runtime;
     ModelList {
         models_dir: registry.models_dir,
@@ -187,17 +230,25 @@ fn model_list(registry: ModelRegistry, vocabularies: &HashMap<String, Vocabulary
             problem: runtime.problem,
             version: runtime.version,
             library_path: runtime.library_path,
+            origin: runtime.origin.map(|o| o.as_str()),
+            verified: runtime.verified,
             execution_providers: runtime.execution_providers,
             active: runtime.active,
         },
         items,
+        catalog,
     }
 }
 
 pub async fn models(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
     blocking(move || {
         let vocabularies = s.queries.model_vocabularies()?;
-        Ok(Json(model_list(s.app.model_registry(), &vocabularies)))
+        let fetching = s.queries.active_fetches()?;
+        Ok(Json(model_list(
+            s.app.model_registry(),
+            &vocabularies,
+            &fetching,
+        )))
     })
     .await
 }
@@ -206,7 +257,30 @@ pub async fn rescan(State(s): State<ApiState>) -> ApiResult<Json<ModelList>> {
     blocking(move || {
         let registry = s.app.rescan_models()?;
         let vocabularies = s.queries.model_vocabularies()?;
-        Ok(Json(model_list(registry, &vocabularies)))
+        let fetching = s.queries.active_fetches()?;
+        Ok(Json(model_list(registry, &vocabularies, &fetching)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchBody {
+    #[serde(default)]
+    source: Option<String>,
+}
+
+/// 获取运行库或模型（契约 `fetchCatalogItem`）：202 与新建的 fetch 任务。
+pub async fn fetch(
+    State(s): State<ApiState>,
+    PathParam(raw): PathParam,
+    ApiJson(body): ApiJson<FetchBody>,
+) -> ApiResult<(StatusCode, Json<JobView>)> {
+    // item_id 的格式同 model_id（契约 `CatalogItemId`），不符合时 404
+    let item_id = model_id(&raw)?;
+    blocking(move || {
+        let id = s.app.fetch_catalog_item(&item_id, body.source.as_deref())?;
+        Ok((StatusCode::ACCEPTED, crate::jobs::view(&s, id)?))
     })
     .await
 }

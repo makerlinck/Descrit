@@ -19,7 +19,9 @@ use descrit_domain::{
     ResourceClass, Source, TermCategory, TermId, TermTrait, Timestamp, UploadSession,
     UploadSessionId, UploadState, VocabularyId, retryable_item_error_sql, search_fold,
 };
-use descrit_domain::{BatchId, CompileCounts, ExportCounts, ReviewCounts, UnifyCounts};
+use descrit_domain::{
+    BatchId, CompileCounts, ExportCounts, FetchProgress, ReviewCounts, UnifyCounts,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +149,9 @@ struct Progress {
     unify: UnifyCounts,
     compile: CompileCounts,
     export: ExportCounts,
+    /// 获取任务的状态（其它任务没有这一项）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetch: Option<FetchProgress>,
 }
 
 const JOB_COLUMNS: &str = "job_id, params_json, resource_class, status, subject, progress_json, error, \
@@ -185,6 +190,7 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         unify: progress.unify,
         compile: progress.compile,
         export: progress.export,
+        fetch: progress.fetch.unwrap_or_default(),
         error,
         cancel_requested: row.get(7)?,
         held: row.get(8)?,
@@ -210,6 +216,7 @@ fn job_values(job: &Job) -> StoreResult<(String, String, Option<String>)> {
         unify: job.unify,
         compile: job.compile,
         export: job.export,
+        fetch: (job.kind() == descrit_domain::JobKind::Fetch).then(|| job.fetch.clone()),
     })
     .map_err(json_err)?;
     let error = job

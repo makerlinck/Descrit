@@ -18,12 +18,14 @@ descrit-domain.workspace = true
 descrit-export.workspace = true
 descrit-jobs.workspace = true
 descrit-ml.workspace = true
+descrit-net.workspace = true
 descrit-query.workspace = true
 descrit-store.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tracing.workspace = true
 ulid = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

@@ -14,7 +14,7 @@ use descrit_app::ManifestSource;
 use descrit_domain::{ModelProblem, valid_model_id};
 
 use crate::files::{self, OpenError, Stamp, canonicalize, stamp_at};
-use crate::manifest::{MANIFEST_FILE, MANIFEST_MAX_BYTES, ModelSpec};
+use crate::manifest::{MANIFEST_FILE, MANIFEST_MAX_BYTES, ModelSpec, declared_model_sha256};
 use crate::tags::{self, ParsedTags, sha256_hex};
 
 /// 标签表的大小上限（WD14 v3 的标签表约 300 KB）。
@@ -42,6 +42,8 @@ pub(crate) struct ModelEntry {
     pub tags: Option<Arc<ParsedTags>>,
     /// 标签表文件的 sha256；无法读取时为 None
     pub tags_sha256: Option<String>,
+    /// manifest 中 `files.model.sha256` 的值（manifest 不合法时也尽量读出）
+    pub declared_sha256: Option<String>,
     pub stamps: Stamps,
 }
 
@@ -123,11 +125,14 @@ pub(crate) fn scan_model(dir: PathBuf, id: String) -> ModelEntry {
     let manifest_path = dir.join(MANIFEST_FILE);
     let has_manifest = fs::symlink_metadata(&manifest_path).is_ok();
     let mut problem = None;
+    let mut declared_sha256 = None;
     let (manifest, spec) = if has_manifest {
-        let parsed = files::read_in(&dir, Path::new(MANIFEST_FILE), MANIFEST_MAX_BYTES)
-            .map_err(|e| format!("{MANIFEST_FILE}: {}", e.message()))
-            .and_then(|(bytes, _)| ModelSpec::parse(&bytes, &id));
-        match parsed {
+        let read = files::read_in(&dir, Path::new(MANIFEST_FILE), MANIFEST_MAX_BYTES)
+            .map_err(|e| format!("{MANIFEST_FILE}: {}", e.message()));
+        if let Ok((bytes, _)) = &read {
+            declared_sha256 = declared_model_sha256(bytes);
+        }
+        match read.and_then(|(bytes, _)| ModelSpec::parse(&bytes, &id)) {
             Ok(spec) => (ManifestSource::File, spec),
             Err(message) => {
                 problem = Some((ModelProblem::ManifestInvalid, message));
@@ -150,6 +155,7 @@ pub(crate) fn scan_model(dir: PathBuf, id: String) -> ModelEntry {
         problem: None,
         tags: None,
         tags_sha256: None,
+        declared_sha256,
     };
     if problem.is_some() {
         entry.problem = problem;
