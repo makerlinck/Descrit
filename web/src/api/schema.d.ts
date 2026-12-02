@@ -670,7 +670,7 @@ export interface paths {
         put?: never;
         /**
          * NL 语言检测（编辑时提示用）
-         * @description 只读、无状态。与 Baseline.nl_language、自动来源的校验使用同一实现（规则见 docs/plans/M2a-annotation.md §3.5.7）。
+         * @description 只读、无状态。与 Baseline.nl_language、自动来源的校验使用同一实现（规则见 docs/01-domain-model.md §2.1）。
          */
         post: operations["checkNlLanguage"];
         delete?: never;

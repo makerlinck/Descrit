@@ -151,8 +151,8 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
 
 ## 6. 推理与 LLM
 
-- **模型注册表**：每个模型目录可以带一份 `manifest.json`，内容包括任务类型、文件及其 sha256、标签表、默认阈值、来源与许可；没有 manifest 的目录按 WD14 的默认布局与阈值推断。输入尺寸以模型本身为准。M2a 不自动下载模型，由用户放置（docs/plans/M2a-annotation.md §3.6）；
-- **WD14**：预处理沿用 tagger-hub `ml/tagger.py` 的做法（白底补成正方形、缩放到 448、BGR），实现在 `descrit-ml` 中，作为内置的标注提供方；
+- **模型注册表**：每个模型目录可以带一份 `manifest.json`，内容包括任务类型、文件及其 sha256、标签表、默认阈值、来源与许可；没有 manifest 的目录按 WD14 的默认布局与阈值推断。输入尺寸以模型本身为准。目前不自动下载模型，由用户放置（§6.1）；
+- **WD14**：预处理与 SmilingWolf 的推理代码逐值一致（白底补成正方形、缩放到模型的输入尺寸、BGR，见 §6.1），实现在 `descrit-ml` 中，作为内置的标注提供方；
 - **ONNX Runtime**：使用 `load-dynamic` 动态加载运行库，GPU 版本和 CPU 版本可以替换，不需要重新编译应用；构建期不下载、不链接原生库。
   - 动态库按配置、`ORT_DYLIB_PATH`、`<data>/runtime/`、可执行文件所在目录的顺序查找，只按绝对路径加载，不用系统搜索路径（Windows 的 System32 自带旧版 `onnxruntime.dll`）；
   - 找不到或无法加载时，服务照常运行，只是推理不可用；
@@ -160,6 +160,66 @@ CREATE TABLE job_items (                    -- 批量任务的逐项状态，支
 - **LLM 提供方配置**：base_url、协议、模型、凭据引用、并发数、超时；
 - **LLM 用途**：VLM 标注（产出英文提议）、NL 删除与翻译（纯文本小模型即可）、可选的一致性检查；
 - **提供方指纹**：模型 id + 服务端返回的模型 digest（能拿到时）+ prompt 版本 + 参数，用于编译缓存（03 §8）。
+
+### 6.1 模型目录与 manifest
+
+- **目录**：`<models_dir>/<model_id>/`，`models_dir` 默认为 `<data>/models`。`model_id` 必须符合 `^[a-z0-9][a-z0-9._-]{0,63}$`，否则不注册（日志记一条）；符号链接的模型目录（含 Windows 的 junction）跳过。
+- **扫描**：启动时扫描一次，`POST /api/models/rescan` 重新扫描。扫描只读 manifest 和标签表，不读模型文件内容。还没加载的模型在使用时会重新检查文件的大小与修改时间，有变化就重新扫描该目录；运行库仍不可用时，重新扫描也会重新查找运行库，放好动态库后不必重启。
+- **manifest**（可选，`manifest.json`，`descrit.model.v1`）：
+
+```json
+{
+  "schema": "descrit.model.v1",
+  "name": "WD ViT Tagger v3",
+  "task": "tagger",
+  "architecture": "wd14",
+  "files": {
+    "model": { "path": "model.onnx", "sha256": "35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6" },
+    "tags":  { "path": "selected_tags.csv" }
+  },
+  "thresholds": { "general": 0.35, "character": 0.85 },
+  "verbatim": "wd14-kaomoji",
+  "source": { "url": "https://huggingface.co/SmilingWolf/wd-vit-tagger-v3", "revision": "7f6b584d0bd3f55c4531f14ba3d4761b2bccdc0f", "license": "apache-2.0" }
+}
+```
+
+- **manifest 的解析**是严格的：
+  - `schema`、`task`、`architecture` 必填，其余可选；`verbatim` 取 `"wd14-kaomoji"` 或 `"none"`；
+  - 文件路径必须是 `/` 分隔的相对路径，不得含 `.`、`..`、`\`、`:`；解析到模型目录之外（例如指向目录外的符号链接）或不是普通文件时为 `file_rejected`；
+  - 大小上限：manifest 1 MiB，标签表 64 MiB，模型 2 GiB。
+- **没有 manifest 时**按 WD14 的默认值推断（`manifest: inferred`）：
+  - 文件为 `model.onnx` 与 `selected_tags.csv`，阈值 general 0.35、character 0.85，使用 WD14 的颜文字名单；
+  - name 取目录名，不校验 sha256。
+- **sha256**：
+  - 首次加载会话时计算。模型文件一次读入内存，校验后直接从内存创建会话，避免校验与加载之间文件被替换；
+  - manifest 中写了 sha256 就校验，不符时为 `checksum_mismatch`；
+  - `provider_version = <model_id>@<sha256 前 12 位>`。
+- **标签表**：
+  - CSV 表头为 `tag_id,name,category,count`；`category` 为 0（general）、4（character）、9（rating）；
+  - 名称先清理再使用：删除逗号，控制字符视为空白，连续空白合并为一个空格，去掉首尾空白；清理后为空的行忽略；
+  - rating 行必须正好是 `general`、`sensitive`、`questionable`、`explicit` 四个（顺序不限），直接映射为同名的 Descrit 分级，否则为 `tags_invalid`。
+- **会话**：
+  - 输入名、输出名和输入形状从会话中读取；
+  - 输入为 NHWC、float32，高与宽相等时即为 `input_size`，不相等为 `load_failed`；
+  - batch 固定为 1；
+  - 输出长度必须等于标签表行数，否则为 `load_failed`。
+- **预处理**与 SmilingWolf 的推理代码（wd-tagger Space 的 `prepare_image`，Pillow + numpy）逐值一致：
+  1. 透明区域按 alpha 合成到白底；
+  2. 以长边为边长补成正方形，白色填充，原图居中（偏移向下取整）；
+  3. 边长不等于 `input_size` 时，按 Pillow BICUBIC 的定点算法缩放（`image` crate 的 CatmullRom 在锐利边缘处与 Pillow 相差可达 20，所以不用它）；
+  4. 转为 BGR、float32，取值 0–255，不做归一化；形状 `[1, size, size, 3]`。
+- **输出与阈值**：
+  - 分数按标签表顺序排列（模型输出已是 sigmoid 概率）；rating 取四项中分数最高的；
+  - 默认阈值为 general 0.35、character 0.85（SmilingWolf 推理 Space 的默认值，02 §4），每次运行可以覆盖；
+  - 高于阈值的标签按别名解析、去重后至多保留 500 个，超出时保留置信度最高的，顺序不变。
+- **测试推理**（`POST /api/models/{model_id}/test`）：
+  - 不给 `asset_id` 时，用内置的 448×448 合成图（中性灰底加一个色块，只用来证明加载与推理可用）；
+  - 返回加载耗时、推理耗时、执行提供方，以及高于默认阈值的前 50 个标签与 rating。
+- **推荐模型** `SmilingWolf/wd-vit-tagger-v3`（Apache-2.0，revision `7f6b584d0bd3f55c4531f14ba3d4761b2bccdc0f`）：
+  - 把 `model.onnx`（378 536 310 字节，sha256 `35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv` 放进 `<data>/models/wd-vit-tagger-v3/`，不需要 manifest；
+  - 选它的理由：ViT-B 的体量（约 9 500 万参数），在 CPU 上速度与质量的折中较好；同系列的 `wd-swinv2-tagger-v3`、`wd-eva02-large-tagger-v3` 同样能用，后者在 CPU 上慢得多。
+- **不自动下载**：下载需要 HTTPS 客户端与 TLS 依赖，还需要出站防护（§7），所以运行库与模型目前由用户手动放置（见 README「开启 WD14 本地自动打标」）。
+- **测试**：仓库与测试中不包含模型文件。需要真实模型的测试默认跳过，设置 `DESCRIT_TEST_MODEL_DIR`（模型目录）与 `ORT_DYLIB_PATH` 后才运行。
 
 ## 7. 安全
 

@@ -4,7 +4,7 @@
 
 $面向模型训练 / 微调数据的媒体管理与 Caption 编译器 —— 标注一次，按需生成多种格式。$
 
-[核心体验](#核心体验) · [日常工作流](#日常工作流) · [快速开始](#快速开始) · [设计文档](docs/README.md) · [路线图](docs/08-roadmap.md)
+[核心体验](#核心体验) · [日常工作流](#日常工作流) · [快速开始](#快速开始) · [设计文档](docs/README.md)
 
 </div>
 
@@ -80,7 +80,7 @@ alice_lora, 1girl, alice_(hei), silver_hair, long_hair, red_dress, rain
 
 | 阶段 | 包含能力 |
 | --- | --- |
-| **已可用（[M1–M3](https://www.google.com/search?q=docs/08-roadmap.md)）** | 图库管理、标注与审核（WD14 提议、抽检升级、词表与实体、问题队列）、多目标编译与预览（tags 格式全流程）、目录/ZIP 导出 |
+| **已可用（[M1–M3](CHANGELOG.md)）** | 图库管理、标注与审核（WD14 提议、抽检升级、词表与实体、问题队列）、多目标编译与预览（tags 格式全流程）、目录/ZIP 导出 |
 | **规划中（M4–M7）** | 自然语言（NL）编译与翻译、裁剪与派生、插件扩展、质量度量与近重复排查 |
 | **桌面端（Tauri）** | 规划中；当前以 **本地服务 + 浏览器界面** 方式运行 |
 | **** |
@@ -118,21 +118,21 @@ Descrit 默认不联网下载模型。如果想在本地自动生成标签草稿
 1. **ONNX Runtime 动态库**（[GitHub Releases](https://github.com/microsoft/onnxruntime/releases)，≥ 1.17）：
 下载对应系统的运行时库，重命名为 `onnxruntime.dll`（Windows）、`libonnxruntime.so`（Linux）或 `libonnxruntime.dylib`（macOS），放入 `<数据目录>/runtime/`（也可通过 `--onnxruntime` 或环境变量 `ORT_DYLIB_PATH` 指定路径）。
 2. **WD14 标签模型**（推荐 [`SmilingWolf/wd-vit-tagger-v3`](https://huggingface.co/SmilingWolf/wd-vit-tagger-v3)，Apache-2.0）：
-下载 `model.onnx`（SHA-256: `35f23693620b668f4d53fd3c6c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv`（SHA-256: `298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217`），放入 `<数据目录>/models/wd-vit-tagger-v3/`。首次使用时会自动加载为参考词库。
+下载 `model.onnx`（SHA-256: `35f23693620b668f4d53fd3c62bf65e40af739bc52c7eb0fbc49258b58d065b6`）与 `selected_tags.csv`（SHA-256: `298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217`），放入 `<数据目录>/models/wd-vit-tagger-v3/`。首次使用时会自动加载为参考词库。
 
 * **需要 GPU 加速**：改用 GPU 版 ONNX Runtime 动态库，使用 `cargo build --release -p descrit-server --features gpu` 编译，并在启动时加上 `--execution-provider cuda`。
 
-更多模型清单与目录细节可参考 [docs/plans/M2a-annotation.md](https://www.google.com/search?q=docs/plans/M2a-annotation.md)。
+模型目录、manifest 与推荐模型的细节见 [docs/05-architecture.md §6.1](docs/05-architecture.md#61-模型目录与-manifest)。
 
 ## 更多文档
 
 | 说明 | 位置 |
 | --- | --- |
-| 产品定位、领域模型、编译器与路线规划 | [docs/README.md](https://www.google.com/search?q=docs/README.md) |
-| 接口定义（OpenAPI） | [contracts/openapi.yaml](https://www.google.com/search?q=contracts/openapi.yaml) |
+| 产品定位、领域模型、编译器与路线规划 | [docs/README.md](docs/README.md) |
+| 接口定义（OpenAPI） | [contracts/openapi.yaml](contracts/openapi.yaml) |
 | 版本更新记录 | [CHANGELOG.md](CHANGELOG.md) |
-| 贡献指南 | [CONTRIBUTING.md](https://www.google.com/search?q=CONTRIBUTING.md) |
+| 贡献指南 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ## 开源协议
 
-采用 [Apache-2.0](https://www.google.com/search?q=LICENSE) 协议开源。
+采用 [Apache-2.0](LICENSE) 协议开源。

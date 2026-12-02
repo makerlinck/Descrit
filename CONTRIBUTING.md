@@ -27,7 +27,7 @@ rust-toolchain.toml
 crates/               Rust crates，分层与依赖规则见 docs/05-architecture.md §2
 web/                  前端（React + TypeScript + Vite）
 contracts/            前后端契约，规则见 contracts/README.md
-docs/                 设计文档；docs/plans/ 为各里程碑的实施计划
+docs/                 设计文档
 design/               品牌与视觉稿
 ```
 
@@ -77,5 +77,4 @@ npm run build
 
 - 计划中列出的验收项全部满足；
 - 上面的检查命令全部通过；
-- 与契约一致：后端有契约校验测试，前端类型由契约生成；
-- `docs/plans/` 中对应计划的「实现记录」写明偏差与未完成项。
+- 与契约一致：后端有契约校验测试，前端类型由契约生成。

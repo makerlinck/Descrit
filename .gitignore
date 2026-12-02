@@ -30,3 +30,6 @@ Thumbs.db
 
 # Claude Code 的子代理 worktree
 /.claude/worktrees/
+
+# 本地文档：计划与实现记录、路线、设计说明（不入库）
+/docs-local/

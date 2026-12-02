@@ -64,12 +64,32 @@ Target ──1:N── Patch（按 asset × target）
 规范化规则：
 
 - `tags` 存词条名（原样，已解析别名），顺序即人工排序；提交的内容中既不是词条也不是别名的名称，提交时自动建为 `unknown` 分类的词条；
-- `nl` 只存英文，这是唯一一份最精确的权威描述，其它语言由编译器翻译产出（03 §5.1）。写入时做语言检测：自动来源的非英文结果直接判为无效，人工编辑时给出提示；
+- `nl` 只存英文，这是唯一一份最精确的权威描述，其它语言由编译器翻译产出（03 §5.1）。写入时做语言检测（§2.1）：自动来源的非英文结果直接判为无效，人工编辑时给出提示；
 - `items[].terms` 必须是 `tags` 的子集，这是 Grounding 的约束；
 - `items[].id` 跨修订保持稳定，用于 diff、派生继承和修补定位；
 - bbox 必须是有限数、正面积、落在 `reference_size` 内；
 - `style` / `border` 这类全局条目使用整图 bbox；
 - 内容为空（无 tags、无 NL、无 items、无 rating）的文档归一为"空基准"，状态为 `empty`。
+
+### 2.1 NL 语言检测
+
+一个纯函数（`descrit-app` 的 `nl` 模块，不做 IO），`POST /api/nl/language`、`Baseline.nl_language` 与自动来源的校验共用同一实现。结果为 `english`、`not_english` 或 `undetermined`，依次判定：
+
+1. 统计字母（`char::is_alphabetic`，汉字、假名等也算字母）。少于 4 个 → `undetermined`；
+2. 非拉丁字母（U+0041–U+024F、U+1E00–U+1EFF 之外）占字母的比例 > 20% → `not_english`。这一步在长度检查之前，所以短的中文、日文也会被提示；
+3. 字母少于 12 个 → `undetermined`；
+4. 按非字母切词：撇号（`'`、`’`）算词的一部分，去掉词首尾的撇号，不区分大小写。词数少于 3 → `undetermined`；
+5. 英语功能词占词数的比例 ≥ 15%，**并且其中至少有一个英语独有的功能词** → `english`：
+   - 功能词是一份固定的 ASCII 词表：冠词与限定词（the、this、each……）、代词（he、she、they、his……）、介词（of、with、from、behind……）、连词（and、but、while……）、描述中常见的动词（are、has、wearing、holding、sitting……）；
+   - a、an、in、on、is、to、her、for、by、over、under 在其它常见拉丁文字语言中也是高频词，计入比例，但只靠它们不判为英语；
+   - 与其它语言高频词同形的词（die、am、was、so、do、no、as、me、i、or、per 等）不收；
+6. 否则交给 `whatlang`，只在 18 种常见的拉丁文字语言中判断（英、法、西、意、葡、加泰罗尼亚、罗马尼亚、德、荷、波、捷、斯洛伐克、克罗地亚、匈、芬、土、越、印尼）。瑞典语、丹麦语、挪威语不在其中，因为英文 tag 列表（`1girl, solo, long_hair, …`）常被判为这几种语言：
+   - 结果为英语 → `english`；
+   - 为其它语言且 `is_reliable()` → `not_english`；
+   - 第一名不可靠时，从候选中去掉它的近亲语言（罗曼语族六种；德语与荷兰语；波兰语、捷克语与斯洛伐克语）再判断一次，仍是它且可靠 → `not_english`。近亲之间分不开，不影响「不是英语」的结论；
+   - 其余 → `undetermined`。
+
+人工提交非英文 NL 不拒绝，只由界面提示。
 
 ## 3. 核心表
 
