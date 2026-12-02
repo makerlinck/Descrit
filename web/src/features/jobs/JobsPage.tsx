@@ -8,6 +8,7 @@ import {
   Eraser,
   ExternalLink,
   RotateCcw,
+  ScrollText,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
@@ -44,6 +45,7 @@ import {
   errorSettingsSection,
   formatDuration,
   formatEta,
+  hasRemoteRuns,
   jobDurationSeconds,
   jobProgressText,
   jobResultText,
@@ -110,6 +112,9 @@ function JobItems({ job, initialStatus }: { job: Job; initialStatus: JobItemStat
   const [status, setStatus] = useState<JobItemStatus | null>(initialStatus);
   const items = useJobItems(job.job_id, status ? [status] : null);
   const result = jobResultText(job);
+  // 含远程步骤的 annotate 任务：处理过的项（完成、失败或跳过）可以查看调用记录
+  const calls = hasRemoteRuns(job);
+  const finished = job.status === "done" || job.status === "failed" || job.status === "cancelled";
   const err = job.error;
   return (
     <div className={s.detail}>
@@ -144,6 +149,7 @@ function JobItems({ job, initialStatus }: { job: Job; initialStatus: JobItemStat
             <th>{t.jobs.itemColumns.status}</th>
             <th>{t.jobs.itemColumns.error}</th>
             <th>{t.jobs.itemColumns.asset}</th>
+            {calls ? <th>{t.jobs.itemColumns.calls}</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -166,6 +172,29 @@ function JobItems({ job, initialStatus }: { job: Job; initialStatus: JobItemStat
                   </Link>
                 ) : null}
               </td>
+              {calls ? (
+                <td>
+                  {/* 已结束的任务中等待的项也可能有记录（立即熔断：项保持等待，记录照常写入） */}
+                  {it.status !== "pending" || finished ? (
+                    <button
+                      type="button"
+                      className={s.assetLink}
+                      aria-label={t.jobs.openCallsLabel(it.label)}
+                      onClick={() =>
+                        ui.openCalls({
+                          kind: "job-item",
+                          jobId: job.job_id,
+                          itemKey: it.item_key,
+                          label: it.label,
+                        })
+                      }
+                    >
+                      <ScrollText aria-hidden="true" />
+                      {t.jobs.openCalls}
+                    </button>
+                  ) : null}
+                </td>
+              ) : null}
             </tr>
           ))}
         </tbody>

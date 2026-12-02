@@ -248,6 +248,29 @@
   --overlay-dim: #00000073;
 }
 
+/* ---------- 调用记录（不在 Pixso 变量集中，按主题各一份） ---------- */
+/*
+ * 调用记录抽屉中区分消息里的不同部分：
+ * --call-contract-*：system 消息中由 Descrit 附加的输出约定（预设正文用默认的块背景）；
+ * --call-think-*：回复中的思考链与正文中内联的 <think>…</think>。
+ * 都同时带块标签或保留原文的标记，颜色只作辅助；-bg 为块背景，-edge 为块左侧的竖线。
+ * 色相沿用 derived（紫）与 draft（琥珀），浅色主题取更深的一档保证对比度。
+ */
+:root,
+:root[data-theme="dark"] {
+  --call-contract-bg: #a08af714;
+  --call-contract-edge: #a08af7;
+  --call-think-bg: #e5a13a1a;
+  --call-think-edge: #e5a13a;
+}
+
+:root[data-theme="light"] {
+  --call-contract-bg: #6b4fd60f;
+  --call-contract-edge: #6b4fd6;
+  --call-think-bg: #b978132e;
+  --call-think-edge: #b97813;
+}
+
 /* ---------- 品牌（design/brand/README.md，不随主题变化） ---------- */
 :root {
   --brand-accent: #3b7cff;

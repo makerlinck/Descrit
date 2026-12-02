@@ -17,12 +17,15 @@ import { NavRail } from "./NavRail";
 import { TopBar } from "./TopBar";
 import { ui, useUi } from "./uiStore";
 
-// 导入面板与设置弹窗按需加载；第一次打开后保持挂载（导入面板关闭后保留上一次的结果）
+// 导入面板、设置弹窗与调用记录抽屉按需加载；第一次打开后保持挂载（导入面板关闭后保留上一次的结果）
 const ImportPanel = lazy(() =>
   import("../features/import/ImportPanel").then((m) => ({ default: m.ImportPanel })),
 );
 const SettingsDialog = lazy(() =>
   import("../features/settings/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
+);
+const CallDrawer = lazy(() =>
+  import("../features/calls/CallDrawer").then((m) => ({ default: m.CallDrawer })),
 );
 
 /** 第一次为真之后一直为真 */
@@ -109,6 +112,7 @@ export function AppShell() {
   useLiveEvents();
   const importLoaded = useOnceTrue(useUi((st) => st.importOpen));
   const settingsLoaded = useOnceTrue(useUi((st) => st.settingsOpen));
+  const callsLoaded = useOnceTrue(useUi((st) => st.calls !== null));
   return (
     <div className={s.shell}>
       <TopBar />
@@ -127,6 +131,7 @@ export function AppShell() {
       <Suspense fallback={null}>
         {importLoaded ? <ImportPanel /> : null}
         {settingsLoaded ? <SettingsDialog /> : null}
+        {callsLoaded ? <CallDrawer /> : null}
       </Suspense>
       <UnlockDialog />
       <Toaster />

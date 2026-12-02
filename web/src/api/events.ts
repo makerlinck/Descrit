@@ -4,6 +4,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { authStore } from "../auth/authStore";
 import { annotationKeys } from "./annotation";
+import { invalidateCalls } from "./calls";
 import { api, eventsUrl, unwrap } from "./client";
 import {
   invalidateBuildOutputs,
@@ -203,8 +204,9 @@ export function connectEvents(opts: EventsOptions): () => void {
           // 预设列表与打开的预设详情（输出约定随程序版本，不随事件变化）；编辑中的正文在组件的本地状态中，不被覆盖
           void qc.invalidateQueries({ queryKey: promptKeys.list });
           void qc.invalidateQueries({ queryKey: ["prompts", "one"] });
-          // nl 提议中的 prompt.name 为预设现在的名称（改名、删除之后随之变化）
+          // nl 提议与调用记录中的 prompt.name 为预设现在的名称（改名、删除之后随之变化）
           void qc.invalidateQueries({ queryKey: annotationKeys.proposalsAll });
+          void invalidateCalls(qc);
         }
       }
     }, coalesceMs);
@@ -232,6 +234,8 @@ export function connectEvents(opts: EventsOptions): () => void {
           });
         } else if (k.startsWith("items:")) {
           void qc.invalidateQueries({ queryKey: ["jobs", "items", k.slice(6)] });
+        } else if (k === "calls") {
+          void invalidateCalls(qc);
         }
       }
     }, wait);
@@ -321,6 +325,8 @@ export function connectEvents(opts: EventsOptions): () => void {
         const { pagesMissing } = upsertJob(qc, job);
         if (pagesMissing) scheduleJobs("pages");
         scheduleJobs(`items:${job.job_id}`);
+        // annotate 任务的项处理完时写入（替换）调用记录
+        if (job.kind === "annotate") scheduleJobs("calls");
         // 清单项的状态（fetching 与 job_id）随 fetch 任务的状态变化：只在状态变化时重新拉取模型列表，
         // 进度事件不拉取（进度直接来自任务事件写入的任务缓存）。成功后的重新扫描另有 settings.changed
         if (job.kind === "fetch" && prev !== job.status) schedule("models");

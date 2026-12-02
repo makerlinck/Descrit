@@ -1979,7 +1979,8 @@ export const zh = {
     supersededProposal: "产生这条提议的记录已被之后的运行覆盖",
     viewLatest: "查看最近一次的记录",
     none: "没有记录",
-    noneDetail: "这一项没有执行到这一步（等待中、被跳过或前一步失败），或资源已被清除",
+    noneDetail:
+      "这一项的这一步没有发出过请求（等待中、被跳过、前一步失败或在发出请求之前结束），或资源已被清除",
     noSteps: "没有远程步骤",
     job: "任务",
     openJob: (id: string) => `任务 ${id}`,
@@ -2006,6 +2007,7 @@ export const zh = {
     rawRequest: "原始请求 JSON",
     rawReply: "原始回复体",
     presetBody: "预设正文",
+    presetBodyOf: (prompt: string) => `预设正文 · ${prompt}`,
     outputContract: "输出约定（由 Descrit 附加）",
     references: "References",
     repairPrompt: "追问",

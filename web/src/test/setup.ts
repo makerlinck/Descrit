@@ -42,6 +42,10 @@ if (hasDom) {
     removeListener() {},
     dispatchEvent: () => false,
   })) as unknown as typeof window.matchMedia;
+  // 调用记录中的图像以 Blob 读取后显示为对象 URL；jsdom 没有这两个函数
+  let objectUrls = 0;
+  URL.createObjectURL ??= () => `blob:test/${++objectUrls}`;
+  URL.revokeObjectURL ??= () => {};
   // jsdom 不实现 inert：浏览器中 inert 子树里的元素不能获得焦点，focus() 不生效。
   // 测试中照此处理，否则在 inert 期间聚焦的代码在测试中通过、在浏览器中失效
   const focus = HTMLElement.prototype.focus;
