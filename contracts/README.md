@@ -47,6 +47,7 @@
 | 等价关系 | 两个指同一个东西的词条（资源库或参考词条）记录为等价（`/api/equivalences`）：对称、可传递，每个参考词库在一组中至多一个成员；只是词表层面的记录，不改动基准、可以撤销。改写基准只在用户执行「统一资源库中的词条记录」时发生 |
 | 词条与参考词条的 ID | `term_id`、`reference_term_id` 为正整数；`reference_term_id` 在所属参考词库中按名称稳定（参考词库更新时，仍存在的名称保留 ID） |
 | 同步的推理 | `POST /api/models/{model_id}/test` 同步执行，首次加载模型可能需要数秒；客户端不设短于 120 秒的超时。批量推理一律走任务（`POST /api/annotate`） |
+| 自动获取 | 运行库与模型只在用户确认后经 `POST /api/models/catalog/{item_id}/fetch` 下载（fetch 任务），服务端从不自动下载。清单随 Descrit 版本固定（版本、revision、SHA-256），只认内置的哈希，镜像与代理不影响校验；运行库安装到托管目录、加载前再次核对，模型安装为带 manifest 的模型目录。安装位置已被占用时不覆盖 |
 | 问题的生命周期 | 自动问题（`pending_proposals`、`unknown_terms`、`batch_defects`、`patch_stale`）在条件出现时由服务端打开，条件消失时自动解决（`resolved_by: system`）；手动问题（`batch_failed`）只能手动解决。忽略（dismissed）的问题在条件消失后保持 dismissed，条件再次出现时开一个新的问题。同一对象同一类型同时至多有一个 open 或 dismissed 且条件仍在的问题 |
 | 下载原图 | `GET /media/originals/{asset_id}?download=true` 另带 `Content-Disposition: attachment`，文件名由资源标题与扩展名生成（见接口说明）；供拖出导出与下载按钮使用 |
 | 编译配置 | profile 的配置（`ProfileConfig`，`descrit.profile.v1`）只含已实现的取值，其余按不合法处理（400，`details.pointer` 指向出错的字段）；每次保存生成不可变的版本，相同配置不产生新版本；名称不在版本化的配置中。预设（`/api/profiles/presets`）只是新建时的模板 |
