@@ -71,9 +71,17 @@ describe("抽检上下文的确认标签", () => {
     const base = {
       tags: ["rain"],
       nl: null,
+      nl_links: [],
       rating: null,
       items: [
-        { id: "it_1", label: "object" as const, text: "a", bbox: [0.1, 0.2, 0.3, 0.4], terms: [] },
+        {
+          id: "it_1",
+          label: "object" as const,
+          text: "a",
+          content: null,
+          bbox: [0.1, 0.2, 0.3, 0.4],
+          terms: [],
+        },
       ],
     };
     expect(
@@ -103,7 +111,7 @@ describe("批次详情", () => {
     db.commitBaseline(first, {
       action: "verify",
       expected_revision: base.revision,
-      content: { ...base.content, nl: "fixed" },
+      content: { ...base.content, nl: "fixed", nl_links: [] },
     });
     act(() => {
       void router.navigate(`/review/${b.batch_id}`);

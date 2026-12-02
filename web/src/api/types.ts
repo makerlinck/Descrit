@@ -118,11 +118,14 @@ export type RatingProposal = S["RatingProposal"];
 export type Proposal = S["Proposal"];
 export type ProposalList = S["ProposalList"];
 export type ProposalRejectRequest = S["ProposalRejectRequest"];
+export type ProposalAcceptance = S["ProposalAcceptance"];
 
 // ---------- 标注、模型与设置（M2a） ----------
 export type Annotator = S["Annotator"];
 export type AnnotatorList = S["AnnotatorList"];
-export type Wd14Run = S["Wd14Run"];
+export type TaggerRun = S["TaggerRun"];
+export type RegionRun = S["RegionRun"];
+export type DescriptionRun = S["DescriptionRun"];
 export type AnnotatorRun = S["AnnotatorRun"];
 export type AnnotateRequest = S["AnnotateRequest"];
 export type ModelId = S["ModelId"];
@@ -143,6 +146,52 @@ export type ModelTestResult = S["ModelTestResult"];
 export type AutofillSettings = S["AutofillSettings"];
 export type Settings = S["Settings"];
 export type SettingsPatch = S["SettingsPatch"];
+export type NlGateSettings = S["NlGateSettings"];
+
+// ---------- 片段链接、NL 与区域条目提议（M4） ----------
+export type ItemId = S["ItemId"];
+export type NlLink = S["NlLink"];
+export type NlLinkOrigin = NlLink["origin"];
+export type NlProposalEntry = S["NlProposalEntry"];
+export type NlGateCheck = S["NlGateCheck"];
+export type NlGateCheckName = NlGateCheck["name"];
+export type NlDisagreement = S["NlDisagreement"];
+export type NlSignals = S["NlSignals"];
+export type NlProposal = S["NlProposal"];
+export type RegionQueryKind = S["RegionQueryKind"];
+export type RegionQueryResult = S["RegionQueryResult"];
+export type ItemProposalEntry = S["ItemProposalEntry"];
+export type ItemsSignals = S["ItemsSignals"];
+export type ItemsProposal = S["ItemsProposal"];
+
+// ---------- 远程提供方与凭据（M4） ----------
+export type ProviderName = S["ProviderName"];
+export type CredentialName = S["CredentialName"];
+export type ProviderRef = S["ProviderRef"];
+export type RemoteProviderProblem = S["RemoteProviderProblem"];
+export type LlmProtocol = S["LlmProtocol"];
+export type LlmJsonMode = S["LlmJsonMode"];
+export type LlmEndpointInput = S["LlmEndpointInput"];
+export type LlmModelInput = S["LlmModelInput"];
+export type LlmModel = S["LlmModel"];
+export type LlmProviderInput = S["LlmProviderInput"];
+export type LlmProvider = S["LlmProvider"];
+export type LlmProviderList = S["LlmProviderList"];
+export type LlmErrorKind = S["LlmErrorKind"];
+export type LlmError = S["LlmError"];
+export type LlmModelListing = S["LlmModelListing"];
+export type LlmTestRequest = S["LlmTestRequest"];
+export type LlmTestResult = S["LlmTestResult"];
+export type RegionProviderInput = S["RegionProviderInput"];
+export type RegionProvider = S["RegionProvider"];
+export type RegionProviderList = S["RegionProviderList"];
+export type RegionInfo = S["RegionInfo"];
+export type RegionErrorKind = S["RegionErrorKind"];
+export type RegionError = S["RegionError"];
+export type RegionTestResult = S["RegionTestResult"];
+export type CredentialInfo = S["CredentialInfo"];
+export type CredentialList = S["CredentialList"];
+export type CredentialPut = S["CredentialPut"];
 
 // ---------- 等价、参考词库与实体（M2b） ----------
 export type EquivalenceMemberRef = S["EquivalenceMemberRef"];
@@ -343,6 +392,7 @@ export const ITEM_LABELS: readonly ItemLabel[] = [
   "censor",
   "border",
   "style",
+  "text",
 ];
 export const TERM_CATEGORIES: readonly TermCategory[] = [
   "general",

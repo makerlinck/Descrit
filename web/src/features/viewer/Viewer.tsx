@@ -607,6 +607,7 @@ export function Viewer({
         id: nextItemId(d.content.items),
         label: "object",
         text: "",
+        content: null,
         bbox: box,
         terms: [],
       };

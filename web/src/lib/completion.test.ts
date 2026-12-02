@@ -11,6 +11,7 @@ function lib(id: number, name: string): TermMatch {
     category: "general",
     traits: [],
     deprecated: false,
+    localizable: false,
     entity: null,
     usage: 3,
     matched_alias: null,
@@ -38,6 +39,7 @@ function ref(
           name: library.name,
           category: library.category,
           traits: library.traits,
+          localizable: library.localizable,
           deprecated: false,
         }
       : null,

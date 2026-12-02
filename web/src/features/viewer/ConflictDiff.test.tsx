@@ -11,10 +11,25 @@ import { openAnnotate, pickAsset, tagsProposal, withTagsProposal } from "../../t
 const base: BaselineContent = {
   tags: ["rain", "night"],
   nl: "A street.",
+  nl_links: [],
   rating: "general",
   items: [
-    { id: "it_1", label: "object", text: "lamp", bbox: [0.1, 0.1, 0.2, 0.2], terms: [] },
-    { id: "it_2", label: "object", text: "car", bbox: [0.3, 0.3, 0.2, 0.2], terms: [] },
+    {
+      id: "it_1",
+      label: "object",
+      text: "lamp",
+      content: null,
+      bbox: [0.1, 0.1, 0.2, 0.2],
+      terms: [],
+    },
+    {
+      id: "it_2",
+      label: "object",
+      text: "car",
+      content: null,
+      bbox: [0.3, 0.3, 0.2, 0.2],
+      terms: [],
+    },
   ],
 };
 
@@ -26,7 +41,14 @@ describe("冲突差异（纯函数）", () => {
       rating: "sensitive",
       items: [
         { ...(base.items[0] as BaselineContent["items"][number]), text: "lamp post" },
-        { id: "it_3", label: "object", text: "dog", bbox: [0.5, 0.5, 0.1, 0.1], terms: [] },
+        {
+          id: "it_3",
+          label: "object",
+          text: "dog",
+          content: null,
+          bbox: [0.5, 0.5, 0.1, 0.1],
+          terms: [],
+        },
       ],
     };
     expect(conflictDiff(server, base)).toEqual({

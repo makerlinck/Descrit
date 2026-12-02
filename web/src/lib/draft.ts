@@ -13,6 +13,7 @@ import type {
   Rating,
   TagProposalEntry,
 } from "../api/types";
+import { effectiveLinks, normalizedLinks, trimLinks } from "./nlLinks";
 
 export const UNDO_LIMIT = 100;
 
@@ -63,6 +64,7 @@ function sameItems(a: readonly BaselineItem[], b: readonly BaselineItem[]): bool
       x.id === y.id &&
       x.label === y.label &&
       x.text === y.text &&
+      text(x.content) === text(y.content) &&
       x.bbox.length === y.bbox.length &&
       x.bbox.every((v, j) => v === y.bbox[j]) &&
       x.terms.length === y.terms.length &&
@@ -71,15 +73,26 @@ function sameItems(a: readonly BaselineItem[], b: readonly BaselineItem[]): bool
   });
 }
 
-/** 两份内容在提交意义上是否相同（nl 两端空白与空串归为 null，与服务端规范化一致） */
+/** 两端空白去掉、空串归为 null（与服务端对 nl 与条目原文的规范化一致） */
+function text(v: string | null): string | null {
+  return v === null ? null : v.trim() || null;
+}
+
+/** 两份内容在提交意义上是否相同（与服务端的规范化一致） */
 export function sameContent(a: BaselineContent, b: BaselineContent): boolean {
-  const nl = (v: string | null) => (v === null ? null : v.trim() || null);
+  if (
+    a.rating !== b.rating ||
+    text(a.nl) !== text(b.nl) ||
+    a.tags.length !== b.tags.length ||
+    !a.tags.every((t, i) => t === b.tags[i]) ||
+    !sameItems(a.items, b.items)
+  ) {
+    return false;
+  }
+  if (a.nl_links === b.nl_links) return true;
   return (
-    a.rating === b.rating &&
-    nl(a.nl) === nl(b.nl) &&
-    a.tags.length === b.tags.length &&
-    a.tags.every((t, i) => t === b.tags[i]) &&
-    sameItems(a.items, b.items)
+    JSON.stringify(normalizedLinks(a.nl, a.nl_links)) ===
+    JSON.stringify(normalizedLinks(b.nl, b.nl_links))
   );
 }
 
@@ -212,7 +225,7 @@ export function openEntries(proposals: readonly Proposal[]): DraftEntry[] {
         if (e.resolution === "open")
           out.push({ proposalId: p.proposal_id, kind: "tags", entry: e });
       }
-    } else {
+    } else if (p.kind === "rating") {
       for (const e of p.entries) {
         if (e.resolution === "open") {
           out.push({
@@ -283,7 +296,7 @@ export function rejectEntry(d: Draft, e: DraftEntry): Draft {
 export function acceptAll(d: Draft, proposals: readonly Proposal[]): Draft {
   const entries = visibleEntries(d, proposals);
   if (entries.length === 0) return d;
-  const sorted = [...entries].sort((a, b) => b.entry.confidence - a.entry.confidence);
+  const sorted = [...entries].sort((a, b) => (b.entry.confidence ?? 0) - (a.entry.confidence ?? 0));
   let content = d.content;
   let rejects = d.rejects;
   for (const e of sorted) {
@@ -326,10 +339,14 @@ export function commitBody(
     });
     if (list.length > 0) reject.push({ proposal_id: proposalId, keys: list });
   }
-  const content: BaselineContent = {
-    ...d.content,
-    nl: d.content.nl === null ? null : d.content.nl.trim() || null,
-  };
+  const c = d.content;
+  const nl = c.nl === null ? null : c.nl.trim() || null;
+  const links = effectiveLinks(
+    c.nl_links,
+    c.tags,
+    c.items.map((it) => it.id),
+  );
+  const content: BaselineContent = { ...c, nl, nl_links: trimLinks(c.nl, links) };
   const body = { action, expected_revision: expectedRevision, content };
   return reject.length > 0 ? { ...body, reject } : body;
 }

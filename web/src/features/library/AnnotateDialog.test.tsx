@@ -56,6 +56,7 @@ describe("运行标注", () => {
       selection: { kind: "ids", ids: expect.arrayContaining(ids) },
       runs: [
         {
+          type: "tagger",
           provider: "builtin:wd14",
           model_id: "wd-vit-tagger-v3",
           kinds: ["tags"],

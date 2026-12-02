@@ -137,7 +137,7 @@ function verifyEdit(db: MockDb, assetId: string, tags: string[]) {
   db.commitBaseline(assetId, {
     action: "verify",
     expected_revision: base.revision,
-    content: { ...base.content, tags, items },
+    content: { ...base.content, tags, items, nl_links: [] },
   });
 }
 

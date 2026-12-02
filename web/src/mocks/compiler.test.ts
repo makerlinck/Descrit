@@ -48,7 +48,7 @@ function config(patch: Record<string, unknown> = {}): ProfileConfig {
 }
 
 function content(tags: string[], extra: Partial<BaselineContent> = {}): BaselineContent {
-  return { tags, nl: null, rating: "general", items: [], ...extra };
+  return { tags, nl: null, nl_links: [], rating: "general", items: [], ...extra };
 }
 
 function run(
@@ -89,7 +89,14 @@ describe("mock 编译器", () => {
       ["chara_(x)", "silver_hair", "red_eyes", "long_hair", "very_long_hair", "artist_a"],
       {
         items: [
-          { id: "it_1", label: "watermark", text: "", bbox: [0, 0, 1, 1], terms: ["artist_a"] },
+          {
+            id: "it_1",
+            label: "watermark",
+            text: "",
+            content: null,
+            bbox: [0, 0, 1, 1],
+            terms: ["artist_a"],
+          },
         ],
       },
     );
@@ -117,8 +124,22 @@ describe("mock 编译器", () => {
     // with_grounded_terms 按全部 item_labels 规则删除的条目的并集判断
     const two = content(["1girl", "signature"], {
       items: [
-        { id: "it_1", label: "watermark", text: "", bbox: [0, 0, 1, 1], terms: ["signature"] },
-        { id: "it_2", label: "censor", text: "", bbox: [0, 0, 1, 1], terms: ["signature"] },
+        {
+          id: "it_1",
+          label: "watermark",
+          text: "",
+          content: null,
+          bbox: [0, 0, 1, 1],
+          terms: ["signature"],
+        },
+        {
+          id: "it_2",
+          label: "censor",
+          text: "",
+          content: null,
+          bbox: [0, 0, 1, 1],
+          terms: ["signature"],
+        },
       ],
     });
     const union = config({

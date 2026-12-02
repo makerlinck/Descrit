@@ -38,6 +38,40 @@ export interface TermRow {
   replacedBy: number | null;
   mirrorOf: number | null;
   entityId: string | null;
+  /** 人工设置的可定位；null 时取默认规则 */
+  localizableManual: boolean | null;
+}
+
+/** 对象中心词（默认规则用）：服装、配饰、物品、动物、载具、食物、武器、家具、植物、建筑等 */
+const OBJECT_NOUNS = new Set(
+  [
+    "umbrella uniform dress skirt shirt jacket coat hat cap hood glasses sunglasses scarf ",
+    "gloves boots shoes socks thighhighs ribbon bow necktie bag backpack earrings necklace ",
+    "bracelet ring choker flower flowers tree trees plant leaf leaves cat dog bird fish horse ",
+    "car bicycle motorcycle train boat ship airplane food cake cup mug bottle book phone ",
+    "cellphone sword gun weapon chair table bed desk sofa window door building house tower ",
+    "bridge lamp lantern sign flag fan guitar piano microphone camera headphones mask helmet ",
+    "armor kimono swimsuit bikini apron cape wings halo crown tiara doll toy ball box basket ",
+    "clock moon sun cloud clouds star fence pillow blanket candle bench bus",
+  ]
+    .join("")
+    .split(" "),
+);
+
+/** 去掉末尾的 `_(限定词)` */
+function stripQualifier(name: string): string {
+  return name.replace(/_\([^()]*\)$/, "");
+}
+
+/** 可定位的默认规则 */
+export function defaultLocalizable(row: Pick<TermRow, "name" | "category" | "traits">): boolean {
+  if (row.category === "character") return true;
+  if (row.category !== "general") return false;
+  if (row.traits.some((t) => t === "framing" || t === "directional" || t === "quality")) {
+    return false;
+  }
+  const words = stripQualifier(row.name).toLowerCase().split(/[_ ]+/);
+  return OBJECT_NOUNS.has(words[words.length - 1] ?? "");
 }
 
 /** 近似键：Unicode 小写，空格换成下划线（契约 TermName） */
@@ -386,6 +420,7 @@ export interface TermListParams {
   sort: "name" | "usage";
   includeDeprecated: boolean;
   categories: TermCategory[] | null;
+  localizable?: boolean | null;
   limit: number;
   cursor: string | null;
 }
@@ -497,6 +532,7 @@ export class TermStore {
       replacedBy: null,
       mirrorOf: null,
       entityId: null,
+      localizableManual: null,
     };
     this.rows.set(id, row);
     this.byName.set(name, id);
@@ -630,6 +666,7 @@ export class TermStore {
       category: row.category,
       traits: [...row.traits],
       deprecated: row.deprecated,
+      localizable: row.localizableManual ?? defaultLocalizable(row),
     };
   }
 
@@ -661,6 +698,7 @@ export class TermStore {
       entity: this.entityRef(row.entityId),
       equivalence: g ? this.groupView(g) : null,
       usage: row.usage,
+      localizable_manual: row.localizableManual !== null,
     };
   }
 
@@ -701,8 +739,10 @@ export class TermStore {
     if (p.q !== null && p.contains !== null) {
       throw new MockHttpError(400, "invalid_request", "q with contains");
     }
+    const loc = p.localizable ?? null;
     const ok = (r: TermRow) =>
       (!p.categories || p.categories.includes(r.category)) &&
+      (loc === null || (r.localizableManual ?? defaultLocalizable(r)) === loc) &&
       (!p.inUse || r.usage > 0) &&
       (p.includeDeprecated || !r.deprecated);
     if (p.q !== null) {
@@ -762,6 +802,7 @@ export class TermStore {
       p.categories,
       p.inUse,
       p.includeDeprecated,
+      p.localizable ?? null,
       containsKey,
       p.sort,
     ]);
@@ -897,6 +938,13 @@ export class TermStore {
     if (body.traits?.some((t) => !isTrait(t))) {
       throw new MockHttpError(400, "invalid_request", "traits");
     }
+    if (
+      body.localizable !== undefined &&
+      body.localizable !== null &&
+      typeof body.localizable !== "boolean"
+    ) {
+      throw new MockHttpError(400, "invalid_request", "localizable");
+    }
     const add = (body.add_aliases ?? []).map((a, i) => checkTermName(a, `add_aliases[${i}]`));
     for (const a of add) {
       const owner = this.taken(a);
@@ -978,6 +1026,7 @@ export class TermStore {
       this.indexNear(nearKey(a), id);
     }
     if (implies !== undefined) row.implies = implies;
+    if (body.localizable !== undefined) row.localizableManual = body.localizable;
     row.deprecated = deprecated;
     row.replacedBy = deprecated ? replacedBy : null;
     if (mirrorTarget !== undefined) {

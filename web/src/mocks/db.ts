@@ -71,6 +71,7 @@ import type {
   ModelList,
   ModelProblem,
   ModelTestResult,
+  NlGateSettings,
   OutputChangeKind,
   OutputStatus,
   PatchRebase,
@@ -117,11 +118,13 @@ import type {
 } from "../api/types";
 import {
   canonical,
+  cascadeLinks,
   emptyContent,
   isEmptyContent,
   nlVerdict,
   normalizeContent,
   RATING_ORDER,
+  surfaceLinks,
   TAG_TABLE,
   type TaggerOutput,
   taggerOutput,
@@ -570,6 +573,12 @@ export class MockDb {
   private issuesDirty = false;
   private proposalsById = new Map<string, ProposalRow>();
   private autofill: AutofillSettings = { tags: WD14, rating: WD14, nl: null, items: null };
+  private nlGate: NlGateSettings = {
+    min_chars: 40,
+    max_chars: 4000,
+    max_unaligned_ratio: 0.25,
+    min_reference_coverage: 0.5,
+  };
   private runtime: InferenceRuntime;
   private models: Model[];
   /** 模型文件本身的问题（与运行库无关）；运行库变为可用后据此恢复模型状态 */
@@ -2448,6 +2457,7 @@ export class MockDb {
           id: "it_1",
           label: "object",
           text: "Girl in a red dress.",
+          content: null,
           bbox: [round(y0), round(x0), round(y0 + h), round(x0 + w)],
           terms: tags.slice(0, Math.min(3, tags.length)),
         });
@@ -2456,12 +2466,14 @@ export class MockDb {
             id: "it_2",
             label: "watermark",
             text: "Signature, lower right.",
+            content: row.seed % 2 === 0 ? "@mira_draws" : null,
             bbox: [round(hh * 0.8), round(hw * 0.6), round(hh * 0.95), round(hw * 0.95)],
             terms: [],
           });
         }
       }
-      const content: BaselineContent = { tags, nl, rating, items };
+      const nl_links = surfaceLinks(nl, tags, items);
+      const content: BaselineContent = { tags, nl, nl_links, rating, items };
       const revision = state === "draft" ? (prot ? 2 : 1) : r() < 0.3 ? 3 : 2;
       row.baseline = {
         revision,
@@ -2731,6 +2743,7 @@ export class MockDb {
     const auto: BaselineContent = {
       tags: b.content.tags.slice(0, Math.max(1, b.content.tags.length - 1)),
       nl: null,
+      nl_links: [],
       rating: b.content.rating,
       items: [],
     };
@@ -2765,7 +2778,7 @@ export class MockDb {
     if (b.revision === 2)
       human(2, b.state === "draft" ? "save_draft" : "verify", b.state, b.content);
     if (b.revision === 3) {
-      human(2, "save_draft", "draft", { ...b.content, items: [] });
+      human(2, "save_draft", "draft", cascadeLinks({ ...b.content, items: [] }));
       human(3, "verify", "verified", b.content);
     }
     b.history = recs;
@@ -3090,6 +3103,7 @@ export class MockDb {
         category: this.terms.proposalCategory(e.tag ?? "", this.proposalVocab(p)),
         in_library: this.terms.resolveRow(e.tag ?? "") !== undefined,
         confidence: e.confidence,
+        reason: null,
         resolution: e.resolution,
       })),
     };
@@ -3493,6 +3507,7 @@ export class MockDb {
     const rewritten: BaselineContent = {
       ...structuredClone(b.content),
       tags: swap(b.content.tags),
+      nl_links: b.content.nl_links.map((l) => ({ ...l, terms: swap(l.terms) })),
       items: b.content.items.map((it) => ({ ...it, terms: swap(it.terms) })),
     };
     // 改写后的内容按提交的规则校验；不合法时计入 progress.failed（1cc23da）
@@ -4535,6 +4550,8 @@ export class MockDb {
         kinds: ["tags", "rating"],
         available:
           this.runtime.status === "available" && this.models.some((m) => m.status === "available"),
+        problem: null,
+        model: null,
       },
     ];
   }
@@ -4555,7 +4572,7 @@ export class MockDb {
     }
     const providers = new Set<string>();
     const runs: AnnotateRun[] = body.runs.map((run, i) => {
-      if (run.provider !== WD14)
+      if (run.type !== "tagger" || run.provider !== WD14)
         throw new MockHttpError(400, "invalid_request", "provider", {
           path: `runs[${i}].provider`,
         });
@@ -4753,6 +4770,7 @@ export class MockDb {
       }
     }
     if (applied.length > 0) {
+      next.nl_links = cascadeLinks(next).nl_links;
       this.historyOf(row);
       // 只有自动填充写进基准的名称才新建词条（分类取自模型的参考词库）
       const vocab = this.modelVocab(a.runs[0]?.modelId ?? "");
@@ -5131,11 +5149,52 @@ export class MockDb {
   }
 
   settings(): Settings {
-    return { autofill: { ...this.autofill } };
+    return { autofill: { ...this.autofill }, nl_gate: { ...this.nlGate } };
   }
 
   patchSettings(body: SettingsPatch): Settings {
-    if (!body || typeof body !== "object" || !body.autofill || typeof body.autofill !== "object") {
+    if (!body || typeof body !== "object" || Object.keys(body).length === 0) {
+      throw new MockHttpError(400, "invalid_request", "empty patch");
+    }
+    for (const k of Object.keys(body)) {
+      if (k !== "autofill" && k !== "nl_gate") throw new MockHttpError(400, "invalid_request", k);
+    }
+    let gate = this.nlGate;
+    if (body.nl_gate !== undefined) {
+      const g = body.nl_gate;
+      if (!g || typeof g !== "object" || Object.keys(g).length === 0) {
+        throw new MockHttpError(400, "invalid_request", "nl_gate", { path: "nl_gate" });
+      }
+      const limits: Record<string, [number, number, boolean]> = {
+        min_chars: [0, 10000, true],
+        max_chars: [1, 10000, true],
+        max_unaligned_ratio: [0, 1, false],
+        min_reference_coverage: [0, 1, false],
+      };
+      for (const [k, v] of Object.entries(g)) {
+        const lim = limits[k];
+        const ok =
+          lim &&
+          typeof v === "number" &&
+          Number.isFinite(v) &&
+          v >= lim[0] &&
+          v <= lim[1] &&
+          (!lim[2] || Number.isInteger(v));
+        if (!ok) throw new MockHttpError(400, "invalid_request", k, { path: `nl_gate.${k}` });
+      }
+      gate = { ...gate, ...g };
+      if (gate.max_chars < gate.min_chars) {
+        throw new MockHttpError(400, "invalid_request", "max_chars < min_chars", {
+          path: "nl_gate.max_chars",
+        });
+      }
+    }
+    if (body.autofill === undefined) {
+      this.nlGate = gate;
+      this.emit({ type: "settings.changed" });
+      return this.settings();
+    }
+    if (!body.autofill || typeof body.autofill !== "object") {
       throw new MockHttpError(400, "invalid_request", "autofill");
     }
     const entries = Object.entries(body.autofill);
@@ -5153,6 +5212,7 @@ export class MockDb {
       next[kind as keyof AutofillSettings] = provider as string | null;
     }
     this.autofill = next;
+    this.nlGate = gate;
     this.emit({ type: "settings.changed" });
     return this.settings();
   }

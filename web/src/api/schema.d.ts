@@ -461,6 +461,8 @@ export interface paths {
          *     剩余的 pending 项标记为 skipped，计入 progress.skipped。已结束的任务返回 409。
          *     review_promote 与 review_revoke 不能取消（409 `conflict`）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
          *     compile 与 export 可以取消：编译运行或导出记录随之为 cancelled，已处理的项保留；之后可以 retry 继续。
+         *     含远程调用的 annotate 任务（有 region 或 description 的 run）一次处理一批资源：取消时在途的远程请求在 1 秒内中止，
+         *     这些资源不写入任何结果，与其余 pending 项一样标为 skipped；已写入的项保留，之后可以 retry 继续。
          */
         post: operations["cancelJob"];
         delete?: never;
@@ -484,7 +486,8 @@ export interface paths {
          * 重试
          * @description - status=failed（整体失败）的任务：整个任务回到 queued 重新执行；
          *     - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
-         *     - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
+         *     - 被取消的 compile、export 与 annotate 任务：skipped 的项重新置为 pending，任务回到 queued（compile 与 export 的编译运行或导出记录同样回到 queued）；
+         *       annotate 重试时重新读取提供方的配置与凭据，提供方已被删除或凭据缺失时任务整体 failed（llm_unavailable / region_unavailable）；
          *     - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
          *     - failed 的 fetch 任务：回到 queued，从已下载的部分续传；清单项此时已是 installed 或 present（409 `conflict`，details.state），
          *       或已有另一个 fetch 任务（409 `conflict`，details.job_id），与 fetchCatalogItem 相同；
@@ -568,8 +571,10 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * 修改分类、特征、别名与蕴含关系
-         * @description - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
+         * 修改分类、特征、别名、蕴含关系与可定位
+         * @description - localizable 为 true / false 时设为该值，并记为人工设置（localizable_manual=true），之后不再随默认规则变化；
+         *       为 null 时回到默认规则（localizable_manual=false，立即按当前分类与特征重算）；
+         *     - add_aliases 中有与任一词条名或别名完全相同的（本词条已有的别名除外）：409 `term_exists`；
          *     - remove_aliases 中不存在的别名忽略；
          *     - implies 整体替换直接蕴含关系；包含自身或不存在的 term_id：400；形成环（按等价类计算，蕴含与自己等价的词条也算环）：409 `conflict`；
          *     - category 与已关联实体的 kind 不再对应时：409 `conflict`（先解除关联）；
@@ -607,7 +612,11 @@ export interface paths {
          *     - 资源在回收站中：409 `conflict`；
          *     - 内容规范化后与当前相同、且状态与 protected 也相同：不产生新修订，changed=false（reject 仍然生效）；
          *     - 规范化后内容为空的提交，结果状态为 empty；
-         *     - verify / save_draft：当前待审提议中被新内容满足的 open 条目记为 accepted，reject 中列出的记为 rejected，其余保持 open；
+         *     - verify / save_draft：当前待审提议中被新内容满足的 open 条目记为 accepted，reject 中列出的记为 rejected，accept 中列出的记为 accepted
+         *       （只用于 nl 提议：接受之后又编辑过的 NL 不再等于条目的 nl，靠它记为接受），其余保持 open；
+         *     - accept 中的条目必须是该资源的 nl 提议的 `set:*` 条目，且 content.nl 不为 null，否则 400；同一个条目既在 reject 又在 accept 中：400；
+         *     - content.nl_links 按 BaselineContent 中的规则校验，违反时 400（details.path 指向出错的链接，如 `content.nl_links[3].terms`）。
+         *       人工提交不做级联：提交前由客户端去掉不在 tags 中的词条、把不在 items 中的 item 置为 null、删掉两者都空的链接；
          *     - revert / clear：该资源的全部待审提议标为 superseded；
          *     - 内容中的名称按顺序解析：资源库词条名 → 资源库别名 → 已启用参考词库（按 priority）中、与某个资源库词条等价的参考词条 → 该资源库词条；
          *       解析后去重（保留第一次出现的位置）；
@@ -717,6 +726,7 @@ export interface paths {
         /**
          * 不提交基准，直接拒绝提议的条目
          * @description keys 省略时拒绝全部 open 条目。keys 中有提议不存在的条目：400；已经不是 open 的条目忽略。
+         *     适用于各类提议（tags 的 `add:<tag>` / `remove:<tag>`、rating 与 nl 的 `set` / `set:<hash>`、items 的 `add:<item_id>`）。
          *     提议不是 pending：409 `conflict`。不改变基准，不产生修订。
          */
         post: operations["rejectProposal"];
@@ -733,7 +743,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 标注提供方（运行标注对话框、自动填充来源的可选项） */
+        /**
+         * 标注提供方（运行标注对话框、自动填充来源的可选项）
+         * @description 依次列出：`builtin:wd14`（kinds [tags, rating]）；每个 LLM 提供方的每个已启用模型各一项（`llm:<提供方>/<模型 key>`，kinds [nl]，
+         *     按 id 升序）；每个区域提供方一项（`region:<名称>`，kinds [items]，按 id 升序）。没有配置的远程提供方不出现。
+         */
         get: operations["listAnnotators"];
         put?: never;
         post?: never;
@@ -755,14 +769,46 @@ export interface paths {
         /**
          * 对选择运行标注提供方（以任务执行）
          * @description 只处理选择中 status=active 的资源，每个资源一个任务项。没有资源时任务立即 done（total 0）。
-         *     - runs 中的 provider 不得重复（400）；model_id 不存在：404；
-         *     - 提交时模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
+         *
+         *     **run 的组合**
+         *     - run 有三种（AnnotatorRun 的 type）：tagger（WD14 词条与分级）、region（区域提供方定位区域条目）、description（LLM 写画面描述）。
+         *       至多 4 个，region 与 description 各至多 1 个，provider 不得重复，否则 400；model_id 不存在：404；
+         *     - 无论在数组中的顺序如何，每个资源都按 tagger → region → description 的顺序处理，后一步以前一步本次的结果为输入，
+         *       包括还要进入待审、不在基准中的结果：region 查询本次 tagger 加入的可定位词条，description 参考本次的词条与区域条目。
+         *
+         *     **提交时的检查**（不连接任何提供方）
+         *     - 模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
+         *     - 远程提供方（或 LLM 提供方下的模型）不存在，或它引用的凭据不存在：409 `llm_unavailable` / `region_unavailable`
+         *       （details.provider 为 run 的 provider，details.problem 为 `not_found` 或 `credential_missing`）。
+         *
+         *     **名称解析**
          *     - 模型的标签表是一个参考词库（Model.reference_vocabulary_id），**不会**导入资源库词表。提供方输出的名称按顺序解析：
          *       资源库词条名 → 资源库别名 → 该模型参考词库中、与资源库词条等价的参考词条 → 该资源库词条；已弃用的词条换成替代词条，没有替代时保持原样；
          *       仍未解析的名称只有在被自动填充时才建为资源库词条（分类取自该模型的参考词库），只进入提议的名称不建词条；
-         *     - 每个资源在一个事务内写入：自动填充（至多一个 auto_fill 修订）或待审提议，规则见 docs/02 §4；
-         *     - 只保留置信度不低于本次阈值的标签（加入条目）；不保存完整的概率分布，WD14 不产生 remove 条目；
-         *     - 任务的 resource_class：使用 GPU 执行提供方时为 gpu，否则 cpu。
+         *     - region 与 description 引用的词条都来自本资源的基准 tags 与本次 tagger 的结果，不产生新的名称。
+         *
+         *     **写入**
+         *     - 每个资源的全部结果在一个事务内写入：可以直接填入的类型合并为至多一个 auto_fill 修订，其余为相对于写入后内容的待审提议，规则见 docs/02 §4；
+         *     - tagger：只保留置信度不低于本次阈值的标签（加入条目）；不保存完整的概率分布，WD14 不产生 remove 条目；
+         *     - region：每个框一个 items 提议的 add 条目（ItemsProposal）；
+         *     - description：一个 nl 提议（NlProposal，一个 set 条目，带片段链接）。自动填入 nl 另需通过门槛（Settings.nl_gate）且基准的 nl 为 null。
+         *       模型认为与画面矛盾、且在写入后的基准 tags 中的参考词条，产生同一提供方名下的 tags 提议（只有带理由的 remove 条目，永远不自动填入）；
+         *       其余的分歧只记在 NlSignals.disagreements_outside_base 中；
+         *     - 一个资源中任何一步失败，这个资源整体失败，什么都不写（包括 tagger 的结果），可以按错误码重试；失败项的 error.message 写明失败的是哪一步；
+         *     - LLM 与区域提供方的输出不缓存，重跑就是重新采样。同一提供方、同一模型与参数再次运行时，已被拒绝的 NL（按内容哈希）与区域条目（按确定性的 id）不再提出。
+         *
+         *     **执行**
+         *     - 每次开始执行（首次与重启后续跑）时读取提供方的配置与凭据，并读取一次区域提供方的 `/info`。提供方或模型已不存在、凭据缺失、`/info` 失败、
+         *       鉴权失败（401、403）或返回 404：任务整体 failed（llm_unavailable / region_unavailable）；
+         *     - 只有 tagger 的任务逐项处理。含远程 run 的任务一次处理一批资源（2–16 项，随提供方的 concurrency），每个提供方同时的请求数不超过它的 concurrency；
+         *     - 失败项的错误码：not_found（资源已不存在或在回收站）、unsupported_media / media_too_large、invalid_request（写入时内容校验失败），都不可重试；
+         *       llm_unavailable / region_unavailable（重试之后仍然连不上、超时或 5xx）、provider_output_invalid（输出无法解析或不合格，LLM 已追问修复一次），
+         *       可以重试；provider_refused（模型拒绝回答，或提供方以其它 4xx 拒绝请求），不可重试。
+         *       部分区域查询出错而其余成功时照常写入，出错的查询记在 ItemsSignals.queries 中；
+         *     - 熔断（按任务、按提供方计）：连续 5 项 llm_unavailable / region_unavailable，或任何一次鉴权失败（401、403）、404：任务整体 failed（同一错误码）；
+         *       连续 10 项 provider_output_invalid：任务整体 failed（provider_output_invalid）。触发时在途的请求中止，这些项保持 pending，重试时继续；
+         *       provider_refused 不计入；
+         *     - 任务的 resource_class：有 description 时为 llm；否则有 region 时为 net；否则使用 GPU 执行提供方时为 gpu，否则 cpu。
          */
         post: operations["annotateAssets"];
         delete?: never;
@@ -868,15 +914,258 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 服务端保存的设置（自动填充来源） */
+        /** 服务端保存的设置（自动填充来源、NL 门槛） */
         get: operations["getSettings"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** @description 只修改提供的字段；null 表示「无」。提供方必须是 /api/annotators 中支持该类型的 provider（不要求当前可用），否则 400。 */
+        /**
+         * @description 只修改提供的字段；null 表示「无」。
+         *     - autofill：提供方必须是 /api/annotators 中支持该类型的 provider（不要求当前可用），否则 400。
+         *       所以 nl 只能是 `llm:<提供方>/<模型 key>`，items 只能是 `region:<名称>`；
+         *     - nl_gate：只修改提供的字段，合并后 max_chars 小于 min_chars 时 400。
+         *     成功后推送 settings.changed；autofill.nl 或 autofill.items 变化时（LlmModel.used_by、RegionProvider.used_by 随之变化），
+         *     另推送 llm_providers.changed 或 region_providers.changed。
+         */
         patch: operations["patchSettings"];
+        trace?: never;
+    };
+    "/api/llm/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * LLM 提供方（设置 · LLM 提供方）
+         * @description 按 name 升序。凭据只以名称出现，任何接口都不返回明文。
+         */
+        get: operations["listLlmProviders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/llm/providers/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 列出端点上的模型（同步；可以用于尚未保存的配置）
+         * @description 向端点请求模型列表，不保存任何内容：openai 为 `GET {base_url}/models`，anthropic 为 `GET {base_url}/v1/models`（分页的列表全部取回）。
+         *     凭据按名称在服务端取出并注入请求，明文不经过浏览器。不做传输重试。
+         *     - 请求本身不合法（base_url、timeout_seconds 等，规则同 putLlmProvider）：400；
+         *     - 端点一侧的失败（连接、超时、鉴权、凭据不存在……）返回 200 且 ok=false，见 LlmModelListing.error；
+         *       端点没有列出模型的接口（404、405）时 error.kind 为 `not_supported`，模型只能手动添加；
+         *     - 同步执行，客户端的超时不短于 `timeout_seconds × 2 + 30` 秒。
+         */
+        post: operations["listLlmEndpointModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/llm/providers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 测试一个模型（同步；可以用于尚未保存的配置）
+         * @description 用内置的测试图像对一个模型发出对话请求，检查连接、鉴权、图像输入与 JSON 输出；不保存任何内容，不产生提议。
+         *     凭据按名称在服务端取出并注入请求。不做传输重试（429 与 5xx 直接报告）。步骤：
+         *     1. 带测试图像、按该模型的参数（json_mode、max_output_tokens）请求一个固定的小 JSON 对象。成功时 vision=true；
+         *        回复按标注时同一套宽容的规则解析，得到要求的对象时 json=true，否则 json=false、error.kind 为 `json_unsupported`；
+         *     2. 第 1 步返回 401、403、404、429 以外的 4xx 时：json_mode 不是 none 则不带 JSON 模式重发一次，成功则 vision=true、json=false、
+         *        error.kind 为 `json_unsupported`，仍然是这类 4xx 则 vision=false、error.kind 为 `vision_unsupported`；json_mode 为 none 时直接判为 `vision_unsupported`。
+         *     - 请求本身不合法（规则同 putLlmProvider，details.path 相对于请求体，如 `model.json_mode`）：400；
+         *     - 端点一侧的失败返回 200 且 ok=false；
+         *     - 同步执行，客户端的超时不短于 `timeout_seconds × 2 + 30` 秒。
+         */
+        post: operations["testLlmModel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/llm/providers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * 新建或整体替换 LLM 提供方
+         * @description name 不存在时新建（201），存在时整体替换（200，created_at 不变）。名称创建后不能修改：它是标注提供方 id（`llm:<name>/<key>`）的一部分。
+         *     - name 不符合 ProviderName（含保留的 `models`、`test`）：400；
+         *     - base_url 不合法（见 EndpointBaseUrl）：400（details.path 为 `base_url`）；credential 指向不存在的凭据：400（details.path 为 `credential`）；
+         *     - models 中 key 重复：400；protocol 为 anthropic 而某个模型的 json_mode 为 json_object：400（details.path 如 `models[2].json_mode`）；
+         *     - models 按 key 与已有的模型对应：带 key 且已存在的，参数整体替换；不带 key 的为新增，key 由服务端推导（见 LlmModelInput.key）；
+         *       带 key 而不存在的为新增并使用该 key；原有而这次没有列出的模型被移除。被移除的模型是自动填充主来源（Settings.autofill.nl）时：
+         *       409 `conflict`（details.used_by，同 LlmModel.used_by），不做任何修改。移除模型不影响它已经产生的提议；
+         *     - 修改 concurrency 从下一次执行标注任务起生效（新提交的任务，或重试、重启后续跑的任务）；正在执行的任务沿用开始执行时的配置，不中止。
+         *     成功后推送 llm_providers.changed；凭据的引用有变化时另推送 credentials.changed（CredentialInfo.used_by 随之变化）。
+         */
+        put: operations["putLlmProvider"];
+        post?: never;
+        /**
+         * 删除 LLM 提供方
+         * @description 某个模型是自动填充主来源时：409 `conflict`（details.used_by 为被引用的类型，即 `["nl"]`）。已经产生的提议保留。
+         *     不存在（含名称格式不合法）：404。成功后推送 llm_providers.changed 与 credentials.changed（引用了凭据时）。
+         *     之后提交、或执行时才发现提供方不存在的标注任务按 llm_unavailable 处理（见 annotateAssets）。
+         */
+        delete: operations["deleteLlmProvider"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/region/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 区域提供方（设置 · 区域提供方）
+         * @description 按 name 升序。区域提供方是实现 `descrit.region.v1`（contracts/region-provider.yaml）的外部 HTTP 服务，一个端点一个模型。
+         */
+        get: operations["listRegionProviders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/region/providers/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 测试区域提供方（同步；可以用于尚未保存的配置）
+         * @description 依次请求 `GET {base_url}/info` 与一次 `POST {base_url}/locate`（内置的 64×64 测试图，一个 custom 查询 `object`），检查协议；
+         *     不保存任何内容。凭据按名称在服务端取出并注入请求。不做传输重试。
+         *     - `/info` 的 protocol 不是 `descrit.region.v1`：error.kind 为 `protocol_unsupported`；响应不符合协议：`bad_response`；
+         *     - 测试图上不一定找得到东西：locate 中查询的 status 为 ok 或 empty 都算通过，为 error 时 ok=false、error.kind 为 `bad_response`；
+         *     - 请求本身不合法（规则同 putRegionProvider）：400；端点一侧的失败返回 200 且 ok=false；
+         *     - 同步执行，客户端的超时不短于 `timeout_seconds × 2 + 30` 秒。
+         */
+        post: operations["testRegionProvider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/region/providers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * 新建或整体替换区域提供方
+         * @description name 不存在时新建（201），存在时整体替换（200，created_at 不变）。名称创建后不能修改：它是标注提供方 id（`region:<name>`）的一部分。
+         *     - name 不符合 ProviderName（含保留的 `models`、`test`）：400；
+         *     - base_url 不合法（见 EndpointBaseUrl）：400（details.path 为 `base_url`）；credential 指向不存在的凭据：400（details.path 为 `credential`）；
+         *     - 保存时不连接提供方；修改 concurrency 从下一次执行标注任务起生效（同 putLlmProvider）。
+         *     成功后推送 region_providers.changed；凭据的引用有变化时另推送 credentials.changed。
+         */
+        put: operations["putRegionProvider"];
+        post?: never;
+        /**
+         * 删除区域提供方
+         * @description 是自动填充主来源时：409 `conflict`（details.used_by，同 RegionProvider.used_by）。已经产生的提议保留。
+         *     不存在（含名称格式不合法）：404。成功后推送 region_providers.changed 与 credentials.changed（引用了凭据时）。
+         */
+        delete: operations["deleteRegionProvider"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 凭据（设置 · 凭据）
+         * @description 按 name 升序。只有名称、引用方与更新时间：凭据只写，任何接口都不返回明文。
+         */
+        get: operations["listCredentials"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/credentials/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["CredentialNamePath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * 新建或替换凭据（只写）
+         * @description name 不存在时新建（201），存在时替换（200）。明文保存在数据目录的加密文件中（docs/05 §7），不进数据库，
+         *     任何接口都不返回，日志与错误信息中也不出现。
+         *     - name 不符合 CredentialName：400；secret 不符合 CredentialPut 的规则：400；
+         *     成功后推送 credentials.changed。引用这个名称而原先缺少凭据（problem 为 credential_missing）的提供方因此恢复时，
+         *     另推送 llm_providers.changed / region_providers.changed。
+         */
+        put: operations["putCredential"];
+        post?: never;
+        /**
+         * 删除凭据
+         * @description 被提供方引用时：409 `conflict`（details.used_by，同 CredentialInfo.used_by）。不存在（含名称格式不合法）：404。
+         *     成功后推送 credentials.changed。
+         */
+        delete: operations["deleteCredential"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/equivalences": {
@@ -2191,9 +2480,20 @@ export interface components {
          *     - network_error：所有来源都无法完成下载（连接失败、超时、HTTP 错误状态、长度与清单不符、被出站防护拦截）；
          *     - checksum_mismatch：所有来源都失败，且至少一个来源下载到的内容与内置的哈希不符（内容已丢弃）。可能是来源被篡改或损坏，界面应明确提示；
          *     - conflict：执行时安装位置已被占用（state 变为 present）；internal：本地写入失败（如磁盘已满）。
+         *     M4 新增（远程提供方）：
+         *     - llm_unavailable / region_unavailable：LLM 提供方（或其下的模型）/ 区域提供方不可用。
+         *       提交标注时（annotateAssets，409）：提供方不存在或引用的凭据不存在，details.provider 为 run 的 provider，
+         *       details.problem 为 `not_found` 或 `credential_missing`；
+         *       任务的整体错误：执行开始时提供方不存在、凭据缺失、区域提供方的 /info 失败，或熔断（连续 5 项无法连接，或一次鉴权失败、404）；
+         *       任务项的错误（可以重试）：传输重试之后仍然连不上、超时或 5xx；
+         *     - provider_output_invalid：提供方的输出无法解析或不合格（LLM：追问修复一次之后仍然无效，如不是 JSON、nl 为空或不是英文、被截断；
+         *       区域：响应不符合协议，或全部查询都出错）。用作任务项的错误（可以重试），连续 10 项时为任务的整体错误；
+         *     - provider_refused：模型拒绝回答，或提供方以 401、403、404、429 以外的 4xx（如 400、413、422）拒绝请求。只用作任务项的错误，不可重试，不计入熔断；
+         *     - conflict：删除被自动填充引用的 LLM / 区域提供方，或在替换时移除被引用的模型，带 details.used_by（ProposalKind 数组）；
+         *       删除被提供方引用的凭据，带 details.used_by（ProviderRef 数组）。
          * @enum {string}
          */
-        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "network_error" | "checksum_mismatch" | "internal";
+        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "network_error" | "checksum_mismatch" | "llm_unavailable" | "region_unavailable" | "provider_output_invalid" | "provider_refused" | "internal";
         Health: {
             /** @constant */
             status: "ok";
@@ -2216,7 +2516,7 @@ export interface components {
             };
         };
         /**
-         * @description 见 docs/02 §1。sampled 由抽检批次产生（M2b）；derived 在 M5 之前不会出现。
+         * @description 见 docs/02 §1。sampled 由抽检批次产生（M2b）；derived 在 M7 之前不会出现。
          * @enum {string}
          */
         ReviewState: "empty" | "draft" | "derived" | "sampled" | "verified";
@@ -2472,7 +2772,11 @@ export interface components {
          * @enum {string}
          */
         JobStatus: "queued" | "running" | "done" | "failed" | "cancelled";
-        /** @enum {string} */
+        /**
+         * @description 各类有各自的并发槽位与排队（见 Job.queue_position）。槽位限制的是同时执行的任务数；
+         *     远程提供方同时的请求数另由各提供方的 concurrency 限制（同一提供方的所有任务共用这个上限）。
+         * @enum {string}
+         */
         ResourceClass: "cpu" | "gpu" | "net" | "llm";
         /** @enum {string} */
         JobItemStatus: "pending" | "done" | "failed" | "skipped";
@@ -2490,6 +2794,11 @@ export interface components {
         JobError: {
             code: components["schemas"]["ErrorCode"];
             message: string;
+            /**
+             * @description 只在错误来自某个远程提供方时出现（llm_unavailable、region_unavailable、provider_output_invalid、provider_refused）：
+             *     出错的提供方，如 `llm:<提供方>/<模型 key>`、`region:<名称>`。界面据此打开对应的设置分区
+             */
+            provider?: components["schemas"]["ProviderId"];
         };
         ImportResult: {
             /**
@@ -2512,8 +2821,8 @@ export interface components {
             purged: number;
         };
         /**
-         * @description auto_filled / proposed / unchanged 按「资源 × 提议类型」计数（例如一张图的 tags 自动填充、rating 进入提议，各计 1）；
-         *     failed 按资源计数（同 progress.failed）。
+         * @description auto_filled / proposed / unchanged 按「资源 × 提供方 × 提议类型」计数（例如一张图的 tags 自动填充、rating 进入提议，各计 1；
+         *     同一张图上 LLM 的分歧另产生一个 tags 提议时再计 1）；failed 按资源计数（同 progress.failed）。
          */
         AnnotateResult: {
             /**
@@ -2537,7 +2846,8 @@ export interface components {
             kind: components["schemas"]["JobKind"];
             /**
              * @description 任务对象的数据标签，如目录路径、集合名、「上传 · 312 个文件」中的计数由前端生成，这里只给对象名。
-             *     annotate：各 run 的 model_id，以「, 」连接（如 `wd-vit-tagger-v3`）。
+             *     annotate：各 run 的标签按执行顺序（tagger → region → description）以「, 」连接：tagger 为 model_id，region 与 description 为 provider
+             *     （如 `wd-vit-tagger-v3, region:locate, llm:remote/gpt-4o`）。
              *     review_promote / review_revoke：批次标题。term_unify：代表词条的名称。compile 与 export：`<数据集名> · <目标名>`。
              *     fetch：清单项的 item_id（如 `onnxruntime-cpu`、`wd-vit-tagger-v3`）。
              */
@@ -2557,7 +2867,8 @@ export interface components {
              * @description 调用 retry 是否有意义：status=failed 的任务，或含有可重试失败项的已结束任务为 true。
              *     只因内容本身失败（unsupported_media、media_too_large）的项不可重试，重试结果不会改变。
              *     annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
-             *     被取消的 compile 与 export 任务为 true（重试时继续处理剩余的项）。
+             *     被取消的 compile、export 与 annotate 任务为 true（重试时继续处理剩余的项；远程调用要花费时间与费用，不必重新选择资源再跑）。
+             *     annotate 的失败项中，llm_unavailable、region_unavailable、provider_output_invalid 可以重试；provider_refused 不可重试（重试结果不会改变）。
              *     fetch：status=failed 时为 true（重试时从已下载的部分续传）；被取消的为 false（取消时已删除下载的部分，从清单重新获取）。
              */
             retryable: boolean;
@@ -2609,12 +2920,24 @@ export interface components {
             category: components["schemas"]["TermCategory"];
             traits: components["schemas"]["TermTrait"][];
             deprecated: boolean;
+            /** @description 见 Term.localizable */
+            localizable: boolean;
         };
         Term: {
             term_id: components["schemas"]["TermId"];
             name: string;
             category: components["schemas"]["TermCategory"];
             traits: components["schemas"]["TermTrait"][];
+            /**
+             * @description 可定位：词条指的是画面中能框出来的东西。区域提供方的「可定位词条」查询与画面描述的参考词条按它筛选。
+             *     localizable_manual 为 false 时取默认规则：character 为 true；general 在名称去掉末尾的 `_(限定词)` 之后，最后一个词在内置的英文
+             *     对象中心词表（服装、配饰、物品、动物、载具、食物、武器、家具、植物、建筑等，不含身体部位与发色、瞳色这类属性词）中，
+             *     且没有 framing、directional、quality 特征时为 true（如 `red_umbrella`、`school_uniform`；`long_hair`、`smile`、`looking_at_viewer` 为 false）；
+             *     其它分类为 false。默认规则带版本号：新建词条、或分类与特征改变时重算；规则版本变化后，启动时重算全部非人工设置的词条
+             */
+            localizable: boolean;
+            /** @description localizable 是否由人设置（PATCH 的 localizable 为 true / false）；为 true 时不随默认规则变化 */
+            localizable_manual: boolean;
             /** @description 按名称升序 */
             aliases: string[];
             /** @description 已弃用：不出现在自动补全中；提供方输出与编译（M3）时换成 replaced_by，没有替代时保持原样（不丢弃）；已有基准不变 */
@@ -2625,7 +2948,7 @@ export interface components {
             implies: components["schemas"]["TermBrief"][];
             /** @description 直接蕴含本词条的词条 */
             implied_by: components["schemas"]["TermBrief"][];
-            /** @description 左右镜像对（翻转派生时互换，M5） */
+            /** @description 左右镜像对（翻转派生时互换，M7） */
             mirror_of: components["schemas"]["TermBrief"] | null;
             /** @description 本词条是其身份词条的实体 */
             entity: components["schemas"]["EntityRef"] | null;
@@ -2640,6 +2963,8 @@ export interface components {
             category: components["schemas"]["TermCategory"];
             traits: components["schemas"]["TermTrait"][];
             deprecated: boolean;
+            /** @description 见 Term.localizable */
+            localizable: boolean;
             /** @description 词条所在的等价组（GET /api/equivalences/{group_id}）；不在任何等价组中时为 null */
             equivalence_group_id: components["schemas"]["Ulid"] | null;
             entity: components["schemas"]["EntityRef"] | null;
@@ -2675,6 +3000,8 @@ export interface components {
             deprecated?: boolean;
             replaced_by?: components["schemas"]["TermId"] | null;
             mirror_of?: components["schemas"]["TermId"] | null;
+            /** @description true / false 为人工设置（localizable_manual 变为 true）；null 回到默认规则 */
+            localizable?: boolean | null;
         };
         TermResolveRequest: {
             names: components["schemas"]["TermName"][];
@@ -2697,8 +3024,12 @@ export interface components {
         };
         /** @enum {string} */
         Rating: "general" | "sensitive" | "questionable" | "explicit";
-        /** @enum {string} */
-        ItemLabel: "object" | "watermark" | "censor" | "border" | "style";
+        /**
+         * @description object 物体或人物；watermark 水印或署名；censor 遮挡；border 边框（整图）；style 风格（整图）；
+         *     text 画面中的文字（content 为原文）。watermark 与 text 的区别是用途：水印或署名之外的文字（招牌、对白、标题等）为 text
+         * @enum {string}
+         */
+        ItemLabel: "object" | "watermark" | "censor" | "border" | "style" | "text";
         /**
          * @description [y_min, x_min, y_max, x_max]，abs_centralized：绝对像素，原点在图像中心，+x 向右，+y 向下；
          *     参考尺寸为 EXIF 方向校正后的原图（reference_size）。必须是有限数、正面积，并落在
@@ -2706,25 +3037,62 @@ export interface components {
          *     label 为 border / style 的条目必须是整图 bbox。
          */
         BBox: number[];
+        /**
+         * @description 区域条目的 id，文档内唯一，跨修订保持不变。人工新建的条目由客户端生成；区域提供方提出的条目由服务端按内容确定性地生成
+         *     （`it_` 加 12 位 base36），接受提议时沿用这个 id
+         */
+        ItemId: string;
         BaselineItem: {
-            /** @description 由客户端生成，文档内唯一，跨修订保持不变 */
-            id: string;
+            id: components["schemas"]["ItemId"];
             label: components["schemas"]["ItemLabel"];
             /** @description 英文描述，可以为空串 */
             text: string;
+            /**
+             * @description 画面中文字的原文（任何语言，原样保存，通常来自区域提供方的 OCR），只用于 watermark 与 text 条目，其它 label 必须为 null（否则 400）。
+             *     去掉首尾空白，空串归为 null。它是证据而不是描述：英文描述写在 text 中
+             */
+            content: string | null;
             bbox: components["schemas"]["BBox"];
             /** @description Grounding：落在这个区域的词条，必须是 content.tags 的子集 */
             terms: components["schemas"]["TermName"][];
         };
+        /** @description NL 中的一个片段与它所表达的词条、区域条目之间的链接。规则见 BaselineContent.nl_links */
+        NlLink: {
+            /** @description [start, end)：nl 中的半开区间，以 UTF-16 码元计（与浏览器中字符串的下标一致），start < end */
+            span: number[];
+            /** @description 片段所表达的词条，必须在 tags 中 */
+            terms: components["schemas"]["TermName"][];
+            /** @description 片段所指的区域条目，必须是 items 中的 id */
+            item: components["schemas"]["ItemId"] | null;
+            /**
+             * @description model：描述模型给出、经对齐找到原文位置的链接；surface：按词条的表面形式（名称、去掉限定词的名称、ASCII 别名，下划线换成空格）
+             *     在 NL 中匹配补上的链接；human：人工添加
+             * @enum {string}
+             */
+            origin: "model" | "surface" | "human";
+        };
         /**
          * @description 基准文档 descrit.baseline.v1 中由人编辑的部分（reference_size 等由服务端补全）。提交时整体替换。
-         *     规范化：词条名去掉首尾空白、别名解析为词条名、去重；nl 去掉首尾空白，空串归为 null；bbox 保留两位小数。
+         *     规范化：词条名去掉首尾空白、别名解析为词条名、去重；nl 去掉首尾空白，空串归为 null；bbox 保留两位小数；nl_links 见下。
          */
         BaselineContent: {
             /** @description 词条名，顺序即人工排序 */
             tags: components["schemas"]["TermName"][];
             /** @description 只存英文；人工提交非英文不拒绝，由界面提示（Baseline.nl_language） */
             nl: string | null;
+            /**
+             * @description NL 的片段链接。违反下列规则时 400（details.path 指向出错的链接，如 `content.nl_links[3].span`）：
+             *     - nl 为 null 时必须为空；
+             *     - 区间相对于提交的 nl：规范化去掉 nl 开头的空白时，所有区间按去掉的长度前移；之后必须满足 0 ≤ start < end ≤ nl 的 UTF-16 长度，
+             *       且不切开代理对；
+             *     - 每条至少有一个 terms 或一个 item；terms 按与 tags 相同的规则解析、去重之后至多 16 个，必须是 tags 的子集；item 必须是 items 中的 id；
+             *     - 区间互不相同（同一区间的链接应当合并为一条）；任意两条要么不相交，要么一条包含另一条，不允许部分交叉；
+             *     - 规范化之后按 (start 升序, end 降序) 排序。
+             *     人工提交不做级联（由客户端先去掉失效的部分）；自动动作改写 tags 或 items 时做级联：
+             *     自动填充整体替换 tags 或 items 后，链接中已不在 tags 中的词条删去、指向已不存在条目的 item 置为 null、两者都空的链接删去；
+             *     「统一资源库中的词条记录」改写词条名时，链接中的名称一并改写
+             */
+            nl_links: components["schemas"]["NlLink"][];
             rating: components["schemas"]["Rating"] | null;
             items: components["schemas"]["BaselineItem"][];
         };
@@ -2772,6 +3140,14 @@ export interface components {
             keys: string[];
         };
         /**
+         * @description 显式接受的提议条目，只用于 nl 提议的 `set:<hash>` 条目：用户接受提议的 NL 之后又做了编辑，内容不再等于条目的 nl，
+         *     靠它把条目记为 accepted（而不是保持 open）
+         */
+        ProposalAcceptance: {
+            proposal_id: components["schemas"]["Ulid"];
+            keys: string[];
+        };
+        /**
          * @description 人工动作（docs/02 §3）。
          *     - verify（确认，`Enter`）：状态变为 verified；
          *     - save_draft（保存为草稿，`Shift+Enter`）：状态变为 draft 并设置 protected，任何状态都可以；
@@ -2797,6 +3173,11 @@ export interface components {
              *     拒绝的条目不得被 content 满足（例如拒绝 add:X 却在 tags 中保留 X），否则 400。
              */
             reject?: components["schemas"]["ProposalRejection"][];
+            /**
+             * @description 本次显式接受的 nl 提议条目（见 ProposalAcceptance）。提议必须属于该资源且 kind 为 nl，key 必须是其中的 `set:*` 条目，
+             *     content.nl 不得为 null，否则 400；同一条目也出现在 reject 中：400；已不是 open 的条目忽略
+             */
+            accept?: components["schemas"]["ProposalAcceptance"][];
         };
         BaselineSaveDraft: {
             /**
@@ -2807,6 +3188,8 @@ export interface components {
             expected_revision: number;
             content: components["schemas"]["BaselineContent"];
             reject?: components["schemas"]["ProposalRejection"][];
+            /** @description 同 BaselineVerify.accept */
+            accept?: components["schemas"]["ProposalAcceptance"][];
         };
         BaselineRevert: {
             /**
@@ -2838,14 +3221,17 @@ export interface components {
          *     save_draft 人工保存为草稿；revert 回退；clear 清空；
          *     batch_pass 抽检批次通过后升为 sampled；batch_revoke 批次撤销后回到 draft；
          *     term_unify 「统一资源库中的词条记录」把等价词条改写为代表词条（状态不变）。
-         *     derive / rederive（M5）暂不出现。
+         *     derive / rederive（M7）暂不出现。
          * @enum {string}
          */
         RevisionAction: "auto_fill" | "verify" | "edit" | "save_draft" | "revert" | "clear" | "batch_pass" | "batch_revoke" | "term_unify" | "derive" | "rederive";
         RevisionSummary: {
             revision: number;
             action: components["schemas"]["RevisionAction"];
-            /** @description `human`、提供方 id（如 `builtin:wd14`）或 `batch:<batch_id>` */
+            /**
+             * @description `human`、提供方 id（如 `builtin:wd14`）或 `batch:<batch_id>`。一次标注合并了多个提供方的结果的 auto_fill 修订，
+             *     为其中按执行顺序（tagger → region → description）第一个的提供方，全部来源见 proposal_ids
+             */
             actor: string;
             review_state: components["schemas"]["ReviewState"];
             protected: boolean;
@@ -2879,10 +3265,16 @@ export interface components {
         NlLanguageResult: {
             verdict: components["schemas"]["NlVerdict"];
         };
-        /** @description 提供方 id，如 `builtin:wd14`。同一资源、同一提供方、同一类型的新结果会替代旧的待审提议（superseded） */
+        /**
+         * @description 提供方 id，如 `builtin:wd14`、`llm:<LLM 提供方名>/<模型 key>`（LLM 提供方下每个已启用的模型各是一个提供方）、`region:<区域提供方名>`。
+         *     同一资源、同一提供方、同一类型的新结果会替代旧的待审提议（superseded）；同一 LLM 提供方下不同模型的提议互不替代
+         */
         ProviderId: string;
         /**
-         * @description M2a 只产生 tags 与 rating；nl（M4）与 items（Grounding）的条目结构届时定义
+         * @description tags（TagsProposal）：add / remove 条目，来自 WD14（只有 add）与 LLM（与参考词条的分歧，只有带理由的 remove）；
+         *     rating（RatingProposal）：一个 set 条目，来自 WD14；
+         *     nl（NlProposal）：一个 set 条目，内容为英文 NL 与片段链接，来自 LLM；
+         *     items（ItemsProposal）：每个区域一个 add 条目，来自区域提供方
          * @enum {string}
          */
         ProposalKind: "tags" | "nl" | "items" | "rating";
@@ -2897,7 +3289,8 @@ export interface components {
         EntryResolution: "open" | "accepted" | "rejected" | "applied";
         /**
          * @description 相对于生成时基准（base_revision）的差异。add：提供方给出（置信度不低于本次阈值）、基准中没有的词条；
-         *     remove：提供方建议从基准中删去的词条。M2a 的 WD14 只产生 add；remove 保留给以后的提供方，客户端仍按 docs/07 的编码显示。
+         *     remove：提供方建议从基准中删去的词条。WD14 只产生 add。LLM（`llm:*`）写画面描述时认为与画面明显矛盾、且在写入后的基准 tags 中的参考词条，
+         *     产生 remove 条目：confidence 为 null（LLM 没有校准过的置信度），reason 为模型给出的理由；这类提议永远不会自动填入（LLM 不能作为 tags 的主来源）。
          *     「满足」：add 的 tag 在基准 tags 中；remove 的 tag 不在基准 tags 中。
          */
         TagProposalEntry: {
@@ -2911,7 +3304,10 @@ export interface components {
             category: components["schemas"]["TermCategory"];
             /** @description tag 是否已是资源库词条；不是时，接受它会新建词条（分类同 category） */
             in_library: boolean;
-            confidence: number;
+            /** @description 提供方的置信度；没有校准过的置信度时为 null（LLM 的分歧），界面不显示百分比 */
+            confidence: number | null;
+            /** @description 提供方给出的理由（英文，原样显示；LLM 的分歧）；WD14 为 null */
+            reason: string | null;
             resolution: components["schemas"]["EntryResolution"];
         };
         /** @description 「满足」：基准 rating 等于该值。 */
@@ -2939,11 +3335,11 @@ export interface components {
              */
             kind: "tags";
             provider: components["schemas"]["ProviderId"];
-            /** @description 如 `wd-vit-tagger-v3@35f23693620b`（model_id@模型 sha256 前 12 位） */
+            /** @description 如 `wd-vit-tagger-v3@35f23693620b`（model_id@模型 sha256 前 12 位）；LLM 的分歧为 `<上游模型 id>@<revision>`（同 NlProposal） */
             provider_version: string;
             status: components["schemas"]["ProposalStatus"];
             base_revision: number;
-            /** @description add 在前（按置信度降序），remove 在后（按置信度升序） */
+            /** @description add 在前（按置信度降序），remove 在后（按置信度升序；置信度为 null 的按提供方给出的顺序） */
             entries: components["schemas"]["TagProposalEntry"][];
             created_at: components["schemas"]["Timestamp"];
         };
@@ -2963,7 +3359,165 @@ export interface components {
             scores: components["schemas"]["RatingScores"];
             created_at: components["schemas"]["Timestamp"];
         };
-        Proposal: components["schemas"]["TagsProposal"] | components["schemas"]["RatingProposal"];
+        /**
+         * @description 提议的 NL 与它的片段链接。链接中的词条与条目可以不在当前基准中（例如同一次运行中还在待审的词条与区域条目）：
+         *     接受时客户端先把它们放进草稿，提交前再按 BaselineContent.nl_links 的规则去掉不在草稿 tags 与 items 中的部分。
+         *     「满足」：基准 nl 等于本条目的 nl，或提交时在 accept 中显式接受（接受后又编辑过 NL）。
+         */
+        NlProposalEntry: {
+            /** @description `set:` 加 nl 的 SHA-256 前 16 位十六进制。同一提供方、同一模型与参数再次运行时，被拒绝过的相同内容不再提出 */
+            key: string;
+            /** @constant */
+            op: "set";
+            /** @description 英文 */
+            nl: string;
+            /** @description 区间相对于本条目的 nl；按 (start 升序, end 降序) 排序 */
+            nl_links: components["schemas"]["NlLink"][];
+            resolution: components["schemas"]["EntryResolution"];
+        };
+        /**
+         * @description 门槛的一项检查（阈值见 NlGateSettings）：
+         *     - english：nl_language 判为 english（undetermined 不通过）；value、min、max 为 null；
+         *     - length：value 为 nl 的字符数，在 [min, max] 内通过；
+         *     - unaligned_ratio：value 为（unaligned + unresolved + crossing）÷ links_total，模型没有给出链接时为 0；不超过 max 时通过；
+         *     - coverage：value 为显著参考词条（参考词条中的角色与可定位词条，按参考顺序取前 16 个）中出现在任一链接（model 或 surface）里的比例，
+         *       没有显著参考词条时 value 为 null，算通过；不低于 min 时通过
+         */
+        NlGateCheck: {
+            /** @enum {string} */
+            name: "english" | "length" | "unaligned_ratio" | "coverage";
+            passed: boolean;
+            value: number | null;
+            min: number | null;
+            max: number | null;
+        };
+        NlDisagreement: {
+            term: components["schemas"]["TermName"];
+            /** @description 模型给出的理由（英文） */
+            reason: string;
+        };
+        /** @description 生成提议时计算的信号，只用于显示与是否自动填入的判断，不是评分 */
+        NlSignals: {
+            /** @description 模型给出的链接数（丢弃之前，不含表面补链） */
+            links_total: number;
+            /** @description 丢弃的模型链接：片段在 NL 中找不到（unaligned）；引用的词条或区域无法解析（unresolved）；与已保留的链接部分交叉（crossing） */
+            links_dropped: {
+                unaligned: number;
+                unresolved: number;
+                crossing: number;
+            };
+            /** @description 作为参考发给模型的词条，按发送顺序（角色、可定位、其它一般词条） */
+            reference_terms: components["schemas"]["TermName"][];
+            /** @description 显著参考词条中出现在任一链接里的（见 NlGateCheck 的 coverage） */
+            covered_terms: components["schemas"]["TermName"][];
+            /** @description 门槛（Settings.nl_gate）。总会计算；passed 为 checks 全部通过 */
+            gate: {
+                passed: boolean;
+                checks: components["schemas"]["NlGateCheck"][];
+            };
+            /** @description 写入时基准的 nl 是否为 null。自动填入 nl 只针对空白的 NL，不替换已有的 NL */
+            base_nl_empty: boolean;
+            /** @description 模型给出的分歧中，词条不在写入后基准 tags 中的（例如本次 tagger 还在待审的词条）；在基准中的另成 tags 提议的 remove 条目 */
+            disagreements_outside_base: components["schemas"]["NlDisagreement"][];
+        };
+        /**
+         * @description LLM 写的画面描述。自动填入的条件：provider 是 Settings.autofill.nl，基准为 empty 或未保护的 draft，基准的 nl 为 null，
+         *     并且通过门槛（signals.gate.passed）；其余进入待审。自动填入时链接按写入后的 tags 与 items 级联（见 BaselineContent.nl_links）
+         */
+        NlProposal: {
+            proposal_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "nl";
+            provider: components["schemas"]["ProviderId"];
+            /** @description `<上游模型 id>@<revision>`，没有填写 revision 时为 `@-`（如 `gpt-4o@-`） */
+            provider_version: string;
+            status: components["schemas"]["ProposalStatus"];
+            base_revision: number;
+            entries: components["schemas"]["NlProposalEntry"][];
+            signals: components["schemas"]["NlSignals"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description 区域查询的类型及其结果映射成的条目：
+         *     - term：可定位的词条，查询文字为它的表面形式（下划线换成空格，去掉末尾的 `_(限定词)`）→ label object，text 为查询文字，terms 为 [该词条]；
+         *     - custom：自定义的查询文字 → label object，text 为查询文字，terms 为 []；
+         *     - watermark → label watermark，text 为 `watermark`，content 为识别出的原文（可以为 null）；
+         *     - text → label text，text 为空串，content 为识别出的原文；
+         *     - border → label border，bbox 为整图（找到任何框都只产生一个整图条目）
+         * @enum {string}
+         */
+        RegionQueryKind: "term" | "custom" | "watermark" | "text" | "border";
+        RegionQueryResult: {
+            kind: components["schemas"]["RegionQueryKind"];
+            /** @description 发给提供方的查询文字 */
+            text: string;
+            /**
+             * @description 提供方给出的结果状态；提供方没有给出这个查询的有效结果时为 error
+             * @enum {string}
+             */
+            status: "ok" | "empty" | "error";
+            /** @description 这个查询最终成为条目的框数（丢弃与去重之后） */
+            boxes: number;
+        };
+        /**
+         * @description 区域提供方找到的一个区域。item 是完整的条目，id 由内容确定性地生成：同一提供方、同一模型、同一查询与（量化后的）位置得到同一个 id，
+         *     所以重跑时被拒绝过的框不再提出；与基准中内容不同的条目同名时改用另一个 id。item.terms 可以含不在当前基准 tags 中的词条
+         *     （同一次运行中还在待审的），接受时由客户端按草稿的 tags 过滤。
+         *     「满足」：基准 items 中有这个 id（接受后调整过 bbox、文字也算满足）。
+         */
+        ItemProposalEntry: {
+            /** @description `add:<item_id>` */
+            key: string;
+            /** @constant */
+            op: "add";
+            item: components["schemas"]["BaselineItem"];
+            query: {
+                kind: components["schemas"]["RegionQueryKind"];
+                text: string;
+            };
+            /** @description 提供方给出的分数；提供方没有校准过的置信度时为 null（不伪造），界面不显示 */
+            score: number | null;
+            resolution: components["schemas"]["EntryResolution"];
+        };
+        ItemsSignals: {
+            /** @description 发给提供方的查询（截断之后），按发送顺序：固定查询、自定义查询、可定位词条（顺序见 RegionRun.queries.localizable_terms） */
+            queries: components["schemas"]["RegionQueryResult"][];
+            /** @description 超过提供方 /info 的 max_queries 而没有发送的查询数（从末尾截去） */
+            truncated_queries: number;
+            /** @description 查询过、但没有得到任何条目的可定位词条（结果为 empty，或框全部被丢弃）；出错的查询不在其中 */
+            not_located: components["schemas"]["TermName"][];
+            /** @description 丢弃的框数：坐标超出 [-0.01, 1.01]、x_max ≤ x_min 或 y_max ≤ y_min、面积小于整图的 0.05%，以及超过每次 64 个条目上限的框 */
+            dropped_boxes: number;
+            /** @description id 缺失、重复或不在请求中而丢弃的结果数 */
+            dropped_results: number;
+        };
+        /**
+         * @description 区域提供方的结果。provider 是 Settings.autofill.items 时，与其它类型一样只对 empty 或未保护的 draft 整体替换 items（链接随之级联），
+         *     其余进入待审
+         */
+        ItemsProposal: {
+            proposal_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "items";
+            provider: components["schemas"]["ProviderId"];
+            /** @description `<info.model>@<info.revision>`，没有 revision 时为 `@-` */
+            provider_version: string;
+            status: components["schemas"]["ProposalStatus"];
+            base_revision: number;
+            /** @description 按查询的顺序，同一查询内按提供方给出的顺序 */
+            entries: components["schemas"]["ItemProposalEntry"][];
+            signals: components["schemas"]["ItemsSignals"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        Proposal: components["schemas"]["TagsProposal"] | components["schemas"]["RatingProposal"] | components["schemas"]["NlProposal"] | components["schemas"]["ItemsProposal"];
         ProposalList: {
             items: components["schemas"]["Proposal"][];
         };
@@ -2973,22 +3527,38 @@ export interface components {
         };
         Annotator: {
             provider: components["schemas"]["ProviderId"];
+            /**
+             * @description 可以作为自动填充主来源的类型：builtin:wd14 为 [tags, rating]，llm:* 为 [nl]，region:* 为 [items]。
+             *     llm:* 另外会以自己的名义产生 tags 提议（分歧，只有 remove 条目），但不能作为 tags 的主来源
+             */
             kinds: components["schemas"]["ProposalKind"][];
-            /** @description builtin:wd14 在推理运行库可用且至少有一个可用模型时为 true */
+            /**
+             * @description builtin:wd14 在推理运行库可用且至少有一个可用模型时为 true；llm:* 与 region:* 在没有引用凭据、或引用的凭据存在时为 true。
+             *     不表示服务连得上：连通性由测试（testLlmModel、testRegionProvider）与运行时的错误反映
+             */
             available: boolean;
+            /**
+             * @description 不可用的原因中界面需要区分的一种：llm:* 与 region:* 引用的凭据不存在时为 credential_missing（同一 LLM 提供方下的模型都带上）；
+             *     其余为 null（builtin:wd14 不可用的原因见 /api/models）
+             */
+            problem: components["schemas"]["RemoteProviderProblem"] | null;
+            /** @description llm:* 为上游的模型 id（LlmModel.model），供界面显示「<提供方> · <模型>」；其余为 null */
+            model: string | null;
         };
         AnnotatorList: {
             items: components["schemas"]["Annotator"][];
         };
         /**
-         * @description 阈值省略时取模型 manifest 中的默认值（推荐模型为 general 0.35、character 0.85）。
+         * @description WD14 词条与分级。阈值省略时取模型 manifest 中的默认值（推荐模型为 general 0.35、character 0.85）。
          *     阈值只在标注时使用：低于阈值的标签不进入提议，也不保存它们的置信度。
          */
-        Wd14Run: {
+        TaggerRun: {
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
+            type: "tagger";
+            /** @constant */
             provider: "builtin:wd14";
             model_id: components["schemas"]["ModelId"];
             /** @description 默认 [tags, rating] */
@@ -2996,9 +3566,74 @@ export interface components {
             general_threshold?: number;
             character_threshold?: number;
         };
-        AnnotatorRun: components["schemas"]["Wd14Run"];
+        /**
+         * @description 用区域提供方定位区域条目（items 提议）。每个资源发出一次 locate 请求：查询依次为固定查询、自定义查询、可定位词条，
+         *     超过提供方 /info 的 max_queries 时从末尾截去（截去的数量见 ItemsSignals.truncated_queries）。三种查询至少要有一种，否则 400
+         */
+        RegionRun: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "region";
+            /** @description 区域提供方，`region:<名称>` */
+            provider: string;
+            /** @description 省略时为默认值（只查可定位词条） */
+            queries?: {
+                /**
+                 * @description 查询本资源的可定位词条（Term.localizable）：基准 tags 加上本次 tagger 加入的。角色在前，其余按本次 tagger 的置信度降序，
+                 *     没有置信度的（本次没有 tagger，或 tagger 没有给出它）排在最后、按基准中的顺序。查询文字为词条的表面形式（下划线换成空格，去掉末尾的 `_(限定词)`）
+                 * @default true
+                 */
+                localizable_terms: boolean;
+                /**
+                 * @description 自定义的查询文字（英文），去掉首尾空白后 1–64 个字符，不得含控制字符
+                 * @default []
+                 */
+                custom: string[];
+                /**
+                 * @description 固定查询：watermark（水印或署名）、text（画面中的文字）、border（边框）
+                 * @default []
+                 */
+                fixed: ("watermark" | "text" | "border")[];
+            };
+            /** @default 4 */
+            max_boxes_per_query: number;
+        };
+        /**
+         * @description 用 LLM 看图写英文画面描述（nl 提议，带片段链接），并报告与参考词条的分歧。参考词条与区域以文字形式随图发给模型，
+         *     模型提到它们时沿用给出的写法并标出片段
+         */
+        DescriptionRun: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "description";
+            /** @description LLM 提供方下一个已启用的模型，`llm:<提供方>/<模型 key>` */
+            provider: string;
+            /**
+             * @description 作为参考发给模型的内容。词条来自本资源的基准 tags 加上本次 tagger 的结果，按勾选的类别取：角色、可定位的一般词条、其它一般词条
+             *     （meta、artist、copyright 不作为参考），按这个顺序截断到 max_reference_terms；区域来自基准 items 加上本次 region 的结果，至多 24 个。
+             *     省略时全部为 true
+             */
+            references?: {
+                /** @default true */
+                character: boolean;
+                /** @default true */
+                localizable: boolean;
+                /** @default true */
+                other_general: boolean;
+                /** @default true */
+                regions: boolean;
+            };
+            /** @default 48 */
+            max_reference_terms: number;
+        };
+        AnnotatorRun: components["schemas"]["TaggerRun"] | components["schemas"]["RegionRun"] | components["schemas"]["DescriptionRun"];
         AnnotateRequest: {
             selection: components["schemas"]["Selection"];
+            /** @description region 与 description 各至多一个，provider 不得重复；执行顺序固定为 tagger → region → description（见 annotateAssets） */
             runs: components["schemas"]["AnnotatorRun"][];
         };
         /** @description 模型目录名（`<models_dir>/<model_id>/`）；不符合此格式的目录不注册 */
@@ -3157,7 +3792,8 @@ export interface components {
         };
         /**
          * @description 各类型的自动填充主来源（docs/02 §4）。只有主来源的结果可以直接写入 empty 或未保护的 draft；其它提供方的结果一律进入待审提议。
-         *     默认 tags 与 rating 为 builtin:wd14；nl 与 items 在 M2a 没有可选的提供方，恒为 null。
+         *     候选是 /api/annotators 中 kinds 含该类型的提供方：tags 与 rating 为 builtin:wd14，nl 为 `llm:<提供方>/<模型 key>`，items 为 `region:<名称>`。
+         *     默认 tags 与 rating 为 builtin:wd14，nl 与 items 为 null。nl 另有门槛（Settings.nl_gate），并且只填入空白的 NL。
          */
         AutofillSettings: {
             tags: components["schemas"]["ProviderId"] | null;
@@ -3167,6 +3803,7 @@ export interface components {
         };
         Settings: {
             autofill: components["schemas"]["AutofillSettings"];
+            nl_gate: components["schemas"]["NlGateSettings"];
         };
         SettingsPatch: {
             autofill?: {
@@ -3175,6 +3812,297 @@ export interface components {
                 nl?: components["schemas"]["ProviderId"] | null;
                 items?: components["schemas"]["ProviderId"] | null;
             };
+            /** @description 只修改提供的字段；合并后 max_chars 小于 min_chars 时 400 */
+            nl_gate?: {
+                min_chars?: number;
+                max_chars?: number;
+                max_unaligned_ratio?: number;
+                min_reference_coverage?: number;
+            };
+        };
+        /**
+         * @description LLM 画面描述自动填入 nl 的最低门槛（只决定直接填入还是进入待审，不是质量评分）。各项检查见 NlGateCheck；
+         *     另外只有基准的 nl 为 null 时才会自动填入。max_chars 不得小于 min_chars
+         */
+        NlGateSettings: {
+            /** @default 40 */
+            min_chars: number;
+            /** @default 4000 */
+            max_chars: number;
+            /** @default 0.25 */
+            max_unaligned_ratio: number;
+            /** @default 0.5 */
+            min_reference_coverage: number;
+        };
+        /**
+         * @description LLM 提供方或区域提供方的名称。创建后不能修改：它是标注提供方 id 的一部分，提议的替代与自动填充都靠它保持稳定。
+         *     LLM 提供方与区域提供方各自一个命名空间。`models` 与 `test` 与固定的路径冲突，不能使用（400）
+         */
+        ProviderName: string;
+        /** @description 凭据的名称。提供方只按名称引用凭据 */
+        CredentialName: string;
+        /** @description 对一个 LLM 提供方或区域提供方的引用 */
+        ProviderRef: {
+            /** @enum {string} */
+            type: "llm" | "region";
+            name: components["schemas"]["ProviderName"];
+        };
+        /**
+         * @description credential_missing：引用的凭据不存在。保存提供方与删除凭据时都会检查引用，所以只在凭据文件与数据库不一致时出现
+         *     （例如数据目录中的加密凭据文件被删除或换成了另一份）；重新创建同名的凭据即可恢复
+         * @enum {string}
+         */
+        RemoteProviderProblem: "credential_missing";
+        /**
+         * @description 提供方的根地址，http 或 https，可以带路径前缀（如 `http://127.0.0.1:8000/v1`）；保存前去掉首尾空白与末尾的 `/`。
+         *     不得带用户信息、查询串或片段；主机为字面 IP 时，不得是链路本地（含云元数据地址）、组播、未指定或保留地址；loopback 与私网地址允许
+         *     （本地或内网的服务）。请求只发往这个 origin，不跟随跨 origin 的重定向（docs/05 §7）。不合法时 400（details.path 为 `base_url`）
+         */
+        EndpointBaseUrl: string;
+        /**
+         * @description openai：OpenAI 兼容的 Chat Completions（`POST {base_url}/chat/completions`、`GET {base_url}/models`，有凭据时带 `Authorization: Bearer`），
+         *     也用于 llama.cpp、vLLM、Ollama、LM Studio 等本地服务，base_url 通常以 `/v1` 结尾；
+         *     anthropic：Anthropic Messages API（`POST {base_url}/v1/messages`、`GET {base_url}/v1/models`，base_url 不含 `/v1`，有凭据时带 `x-api-key`）
+         * @enum {string}
+         */
+        LlmProtocol: "openai" | "anthropic";
+        /**
+         * @description 要求结构化输出的方式：json_schema 按 JSON Schema 约束输出；json_object 只要求输出一个 JSON 对象（只有 openai 支持，
+         *     anthropic 的模型用它时保存与测试返回 400）；none 只靠提示词。无论哪种，回复都按同一套宽容的规则解析
+         * @enum {string}
+         */
+        LlmJsonMode: "json_schema" | "json_object" | "none";
+        /** @description 连接一个 LLM 端点所需的参数（列出模型与测试使用） */
+        LlmEndpointInput: {
+            protocol: components["schemas"]["LlmProtocol"];
+            base_url: components["schemas"]["EndpointBaseUrl"];
+            /**
+             * @description 引用的凭据（服务端取出明文注入请求）；null 表示不发送鉴权头。不存在时，列出模型与测试的结果为 credential_missing，保存为 400
+             * @default null
+             */
+            credential: components["schemas"]["CredentialName"] | null;
+            /**
+             * @description 每个请求的超时（首字节、读取空闲与总时长都取这个值）
+             * @default 120
+             */
+            timeout_seconds: number;
+        };
+        /** @description 提供方下一个已启用的模型及其参数 */
+        LlmModelInput: {
+            /**
+             * @description 模型在提供方内的键，提供方内唯一，是标注提供方 id（`llm:<提供方>/<key>`）的一部分，创建后不能修改。
+             *     新增模型时可以省略，由服务端从 model 推导：转小写，不在 `a-z0-9._-` 中的字符换成 `-`，去掉开头不是字母或数字的字符，
+             *     截断到 64 个字符，为空时为 `model`；与提供方内已有的 key 重复时依次加 `-2`、`-3`……（必要时先截短）。
+             *     例如 `gpt-4o` → `gpt-4o`，`Qwen/Qwen2.5-VL-7B-Instruct` → `qwen-qwen2.5-vl-7b-instruct`，`qwen2.5vl:7b` → `qwen2.5vl-7b`
+             */
+            key?: string;
+            /** @description 上游的模型 id，原样保存（可以含 `/`、`:`）；去掉首尾空白后不得为空 */
+            model: string;
+            /** @default json_schema */
+            json_mode: components["schemas"]["LlmJsonMode"];
+            /** @default 4096 */
+            max_output_tokens: number;
+            /**
+             * @description 发送给模型的图像长边上限（只缩小不放大）
+             * @default 1568
+             */
+            max_image_edge: number;
+            /**
+             * @description 用户填写的模型版本标记（如快照日期）；写进提议的 provider_version，null 时记为 `-`
+             * @default null
+             */
+            revision: string | null;
+        };
+        LlmModel: {
+            /** @description 见 LlmModelInput.key */
+            key: string;
+            model: string;
+            /** @description 标注提供方 id：`llm:<提供方>/<key>` */
+            provider: components["schemas"]["ProviderId"];
+            json_mode: components["schemas"]["LlmJsonMode"];
+            max_output_tokens: number;
+            max_image_edge: number;
+            revision: string | null;
+            /** @description 以这个模型为自动填充主来源的类型（Settings.autofill 中值等于 provider 的键，只可能是 nl）；不为空时不能移除这个模型 */
+            used_by: components["schemas"]["ProposalKind"][];
+        };
+        /** @description 一个 LLM 端点：连接参数加上已启用的模型。所有模型共用连接参数、凭据与并发上限（服务的限流通常按端点或 key 计） */
+        LlmProviderInput: {
+            protocol: components["schemas"]["LlmProtocol"];
+            base_url: components["schemas"]["EndpointBaseUrl"];
+            /**
+             * @description 引用的凭据；null 表示不发送鉴权头。必须是已有的凭据，否则 400
+             * @default null
+             */
+            credential: components["schemas"]["CredentialName"] | null;
+            /**
+             * @description 同时发往这个提供方的请求数上限（全部模型与任务共用，先到先得）
+             * @default 2
+             */
+            concurrency: number;
+            /**
+             * @description 每个请求的超时（首字节、读取空闲与总时长都取这个值）
+             * @default 120
+             */
+            timeout_seconds: number;
+            /**
+             * @description 已启用的模型（只保存启用的）。按 key 与已有的模型对应，规则见 putLlmProvider
+             * @default []
+             */
+            models: components["schemas"]["LlmModelInput"][];
+        };
+        LlmProvider: {
+            name: components["schemas"]["ProviderName"];
+            protocol: components["schemas"]["LlmProtocol"];
+            /** @description 规范化之后的值 */
+            base_url: string;
+            credential: components["schemas"]["CredentialName"] | null;
+            concurrency: number;
+            timeout_seconds: number;
+            /** @description 按 key 升序 */
+            models: components["schemas"]["LlmModel"][];
+            problem: components["schemas"]["RemoteProviderProblem"] | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        LlmProviderList: {
+            items: components["schemas"]["LlmProvider"][];
+        };
+        /**
+         * @description 列出模型与测试的失败类别（界面文案按它生成）：
+         *     - connect：无法建立连接（拒绝连接、域名解析失败、代理错误）；timeout：超过 timeout_seconds；
+         *     - tls：TLS 握手或证书校验失败（例如自签名证书）；blocked：被出站防护拦截（链路本地等地址，或跨 origin 的重定向）；
+         *     - auth：401 或 403；credential_missing：引用的凭据不存在；
+         *     - not_found：404（测试时通常是模型不存在，或 base_url 的路径不对）；not_supported：只用于列出模型，端点没有列出模型的接口（404、405）；
+         *     - rate_limited：429；server_error：5xx（含 529）；
+         *     - bad_response：响应不是预期的形状（无法解析、不符合协议、被截断），或列出模型时返回其它 4xx；
+         *     - json_unsupported、vision_unsupported、refused：只用于测试，分别为不支持所选的 json_mode（或回复解析不出要求的 JSON 对象）、
+         *       带图像的请求被拒绝、模型拒绝回答
+         * @enum {string}
+         */
+        LlmErrorKind: "connect" | "timeout" | "tls" | "blocked" | "auth" | "credential_missing" | "not_found" | "not_supported" | "rate_limited" | "server_error" | "bad_response" | "json_unsupported" | "vision_unsupported" | "refused";
+        LlmError: {
+            kind: components["schemas"]["LlmErrorKind"];
+            /** @description 上游的 HTTP 状态码；没有收到响应时为 null */
+            status: number | null;
+            /** @description 面向开发者的说明，可能含上游返回的错误摘要；不含凭据 */
+            message: string;
+        };
+        /** @description ok 为 true 时 models 不为 null、error 为 null；为 false 时相反 */
+        LlmModelListing: {
+            ok: boolean;
+            /** @description 端点上的模型，按 id 升序、去重，至多 2000 项 */
+            models: {
+                /** @description 上游的模型 id（即 LlmModelInput.model） */
+                id: string;
+                /** @description 上游给出的所有者（openai 协议的 owned_by）；没有时为 null */
+                owned_by: string | null;
+            }[] | null;
+            error: components["schemas"]["LlmError"] | null;
+        };
+        LlmTestRequest: {
+            endpoint: components["schemas"]["LlmEndpointInput"];
+            /** @description 要测试的模型与参数；key 在测试中不使用 */
+            model: components["schemas"]["LlmModelInput"];
+        };
+        /** @description 步骤见 testLlmModel。ok 为 true 当且仅当 error 为 null */
+        LlmTestResult: {
+            ok: boolean;
+            /** @description 整个测试的耗时（毫秒） */
+            latency_ms: number;
+            /** @description 带图像的请求是否被接受；没有走到这一步时为 null */
+            vision: boolean | null;
+            /** @description 回复能否按 json_mode 解析出要求的对象；没有得到回复时为 null */
+            json: boolean | null;
+            error: components["schemas"]["LlmError"] | null;
+        };
+        /** @description 一个实现 `descrit.region.v1`（contracts/region-provider.yaml）的服务。模型由服务自己报告（`/info`），一个端点一个模型 */
+        RegionProviderInput: {
+            base_url: components["schemas"]["EndpointBaseUrl"];
+            /**
+             * @description 引用的凭据，以 `Authorization: Bearer` 头发送；null 表示不发送。必须是已有的凭据，否则 400
+             * @default null
+             */
+            credential: components["schemas"]["CredentialName"] | null;
+            /**
+             * @description 同时发往这个提供方的请求数上限（全部任务共用，先到先得）
+             * @default 2
+             */
+            concurrency: number;
+            /**
+             * @description 每个请求的超时（首字节、读取空闲与总时长都取这个值）
+             * @default 60
+             */
+            timeout_seconds: number;
+            /**
+             * @description 发送的图像长边上限（只缩小不放大）；`/info` 报告了更小的 max_image_edge 时取较小的值
+             * @default 1280
+             */
+            max_image_edge: number;
+        };
+        RegionProvider: {
+            name: components["schemas"]["ProviderName"];
+            /** @description 标注提供方 id：`region:<name>` */
+            provider: components["schemas"]["ProviderId"];
+            /** @description 规范化之后的值 */
+            base_url: string;
+            credential: components["schemas"]["CredentialName"] | null;
+            concurrency: number;
+            timeout_seconds: number;
+            max_image_edge: number;
+            problem: components["schemas"]["RemoteProviderProblem"] | null;
+            /** @description 以这个提供方为自动填充主来源的类型（只可能是 items）；不为空时不能删除 */
+            used_by: components["schemas"]["ProposalKind"][];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        RegionProviderList: {
+            items: components["schemas"]["RegionProvider"][];
+        };
+        /** @description 区域提供方 `/info` 报告的内容（字段含义见 contracts/region-provider.yaml） */
+        RegionInfo: {
+            /** @constant */
+            protocol: "descrit.region.v1";
+            model: string;
+            revision: string | null;
+            adapter: string | null;
+            max_queries: number;
+        };
+        /**
+         * @description 测试区域提供方的失败类别。connect 到 bad_response 与 LlmErrorKind 相同；
+         *     protocol_unsupported：`/info` 的 protocol 不是 `descrit.region.v1`；rejected：locate 返回 401、403、404、429 以外的 4xx（如 413）
+         * @enum {string}
+         */
+        RegionErrorKind: "connect" | "timeout" | "tls" | "blocked" | "auth" | "credential_missing" | "not_found" | "rate_limited" | "server_error" | "bad_response" | "protocol_unsupported" | "rejected";
+        RegionError: {
+            kind: components["schemas"]["RegionErrorKind"];
+            /** @description 上游的 HTTP 状态码；没有收到响应时为 null */
+            status: number | null;
+            /** @description 面向开发者的说明，可能含上游返回的错误摘要；不含凭据 */
+            message: string;
+        };
+        /** @description 步骤见 testRegionProvider。ok 为 true 当且仅当 error 为 null */
+        RegionTestResult: {
+            ok: boolean;
+            /** @description 整个测试的耗时（毫秒） */
+            latency_ms: number;
+            /** @description `/info` 的内容；没有得到时为 null */
+            info: components["schemas"]["RegionInfo"] | null;
+            error: components["schemas"]["RegionError"] | null;
+        };
+        /** @description 凭据的元数据。明文只写，任何接口都不返回 */
+        CredentialInfo: {
+            name: components["schemas"]["CredentialName"];
+            /** @description 引用这个凭据的提供方，按 type、name 排序；不为空时不能删除 */
+            used_by: components["schemas"]["ProviderRef"][];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        CredentialList: {
+            items: components["schemas"]["CredentialInfo"][];
+        };
+        CredentialPut: {
+            /** @description 明文（如 API key）。去掉首尾空白后保存，之后不得为空、不得超过 4096 字节（UTF-8）、不得含控制字符（它会作为 HTTP 头的值发送），否则 400 */
+            secret: string;
         };
         /** @description 等价组成员的引用：一个资源库词条，或一个参考词条 */
         EquivalenceMemberRef: components["schemas"]["LibraryMemberRef"] | components["schemas"]["ReferenceMemberRef"];
@@ -3914,7 +4842,7 @@ export interface components {
          */
         ProfileRender: {
             /**
-             * @description M3 只有 tags；nl / mixed / json 随 M4 加入
+             * @description M3 只有 tags；nl / mixed / json 随 M5 加入
              * @constant
              */
             format: "tags";
@@ -4530,7 +5458,7 @@ export interface components {
          * @description kohya sd-scripts / ai-toolkit 使用的布局：`<目录>/[<subdir>/]<asset_id>.<扩展名>` 与同名的 caption 文件，按快照顺序，只含 ok 与 patched 的产物。
          *     - 图片扩展名按 mime：`.jpg` / `.png` / `.webp`；图片原样复制；
          *     - caption 文件的形式随产物格式：文本格式（M3 的 tags）为 `<asset_id><caption_extension>`，UTF-8、无 BOM、末尾不加换行；
-         *       结构化格式（M4 的 json）为 `<asset_id>.json`，不受 caption_extension 影响；
+         *       结构化格式（M5 的 json）为 `<asset_id>.json`，不受 caption_extension 影响；
          *     - include_images 为 false 时只写 caption 文件。
          */
         FolderExportParams: {
@@ -4556,7 +5484,7 @@ export interface components {
         /**
          * @description Hugging Face imagefolder 的布局：`<目录>/<asset_id>.<扩展名>` 与 `<目录>/metadata.jsonl`，
          *     每行 `{"file_name": "<asset_id>.<扩展名>", "text": "<caption>"}`，按快照顺序，只含 ok 与 patched 的产物；
-         *     metadata.jsonl 在最后写出。结构化格式的产物（M4）以对象写入该行。include_images 为 false 时只写 metadata.jsonl。
+         *     metadata.jsonl 在最后写出。结构化格式的产物（M5）以对象写入该行。include_images 为 false 时只写 metadata.jsonl。
          */
         JsonlExportParams: {
             /**
@@ -4634,7 +5562,7 @@ export interface components {
             /** @description 安装位置的绝对路径（同 CatalogItem.destination） */
             path: string;
         };
-        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"];
+        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"] | components["schemas"]["LlmProvidersChangedEvent"] | components["schemas"]["RegionProvidersChangedEvent"] | components["schemas"]["CredentialsChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
             /**
@@ -4795,6 +5723,36 @@ export interface components {
             type: "profiles.changed";
             profile_ids: components["schemas"]["Ulid"][];
         };
+        /**
+         * @description LLM 提供方新建、替换或删除（含启用、停用模型与修改参数）；或某个模型的 used_by 随 autofill.nl 变化；或提供方的 problem 随凭据的新建而变化。
+         *     客户端重新拉取 /api/llm/providers 与 /api/annotators（运行标注对话框与自动填充来源的候选随之变化）
+         */
+        LlmProvidersChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "llm_providers.changed";
+        };
+        /**
+         * @description 区域提供方新建、替换或删除；或 used_by 随 autofill.items 变化；或 problem 随凭据的新建而变化。
+         *     客户端重新拉取 /api/region/providers 与 /api/annotators
+         */
+        RegionProvidersChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "region_providers.changed";
+        };
+        /** @description 凭据新建、替换或删除，或提供方的保存与删除改变了凭据的 used_by。只有通知，不带任何凭据的内容；客户端重新拉取 /api/credentials */
+        CredentialsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "credentials.changed";
+        };
     };
     responses: {
         /** @description 请求格式或参数错误（invalid_request） */
@@ -4833,7 +5791,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description 与当前状态冲突（conflict / revision_conflict / term_exists / near_duplicate / model_unavailable，见各接口） */
+        /** @description 与当前状态冲突（conflict / revision_conflict / term_exists / near_duplicate / model_unavailable / llm_unavailable / region_unavailable，见各接口） */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -4861,6 +5819,8 @@ export interface components {
         ProposalIdPath: components["schemas"]["Ulid"];
         ModelIdPath: components["schemas"]["ModelId"];
         CatalogItemIdPath: components["schemas"]["CatalogItemId"];
+        ProviderNamePath: components["schemas"]["ProviderName"];
+        CredentialNamePath: components["schemas"]["CredentialName"];
         EntityIdPath: components["schemas"]["Ulid"];
         VocabularyIdPath: components["schemas"]["Ulid"];
         GroupIdPath: components["schemas"]["Ulid"];
@@ -5620,6 +6580,8 @@ export interface operations {
                 include_deprecated?: boolean;
                 /** @description 可重复；只返回这些分类的词条 */
                 category?: components["schemas"]["TermCategory"][];
+                /** @description 只返回 Term.localizable 等于该值的词条（补全与浏览都适用） */
+                localizable?: boolean;
                 /** @description 提供 q 时上限为 50，超过时返回 400 */
                 limit?: number;
                 cursor?: string;
@@ -6137,6 +7099,328 @@ export interface operations {
             };
             400: components["responses"]["InvalidRequest"];
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    listLlmProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProviderList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listLlmEndpointModels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LlmEndpointInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmModelListing"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    testLlmModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LlmTestRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmTestResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putLlmProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LlmProviderInput"];
+            };
+        };
+        responses: {
+            /** @description 已替换 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProvider"];
+                };
+            };
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProvider"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteLlmProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listRegionProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionProviderList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    testRegionProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionProviderInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionTestResult"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putRegionProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionProviderInput"];
+            };
+        };
+        responses: {
+            /** @description 已替换 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionProvider"];
+                };
+            };
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionProvider"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    deleteRegionProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["ProviderNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putCredential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["CredentialNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialPut"];
+            };
+        };
+        responses: {
+            /** @description 已替换 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialInfo"];
+                };
+            };
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialInfo"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    deleteCredential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["parameters"]["CredentialNamePath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     addEquivalence: {

@@ -29,6 +29,7 @@ function baseline(content: Partial<BaselineContent> = {}, revision = 3): Baselin
   const c: BaselineContent = {
     tags: ["1girl", "rain"],
     nl: null,
+    nl_links: [],
     rating: "general",
     items: [],
     ...content,
@@ -64,6 +65,7 @@ const TAGS: Proposal = {
       category: "general",
       in_library: true,
       confidence: 0.9,
+      reason: null,
       resolution: "open",
     },
     {
@@ -73,6 +75,7 @@ const TAGS: Proposal = {
       category: "general",
       in_library: true,
       confidence: 0.6,
+      reason: null,
       resolution: "open",
     },
     {
@@ -82,6 +85,7 @@ const TAGS: Proposal = {
       category: "general",
       in_library: true,
       confidence: 0.5,
+      reason: null,
       resolution: "rejected",
     },
     {
@@ -91,6 +95,7 @@ const TAGS: Proposal = {
       category: "general",
       in_library: true,
       confidence: 0.1,
+      reason: null,
       resolution: "open",
     },
   ],
@@ -131,6 +136,7 @@ describe("本地草稿", () => {
       id: "it_1",
       label: "object" as const,
       text: "",
+      content: null,
       bbox: [0, 0, 1, 1],
       terms: ["rain"],
     };
@@ -203,7 +209,13 @@ describe("本地草稿", () => {
     expect(body).toEqual({
       action: "verify",
       expected_revision: 3,
-      content: { tags: ["1girl", "rain", "umbrella"], nl: "A girl.", rating: "general", items: [] },
+      content: {
+        tags: ["1girl", "rain", "umbrella"],
+        nl: "A girl.",
+        nl_links: [],
+        rating: "general",
+        items: [],
+      },
       reject: [{ proposal_id: TAGS.proposal_id, keys: ["add:night"] }],
     });
     expect(commitBody(createDraft(baseline()), "save_draft", PROPOSALS)).not.toHaveProperty(
@@ -226,7 +238,14 @@ describe("本地草稿", () => {
   });
 
   it("Grounding：切换条目与词条的关联（词条必须在基准中）", () => {
-    const item = { id: "it_1", label: "object" as const, text: "", bbox: [0, 0, 1, 1], terms: [] };
+    const item = {
+      id: "it_1",
+      label: "object" as const,
+      text: "",
+      content: null,
+      bbox: [0, 0, 1, 1],
+      terms: [],
+    };
     let c: BaselineContent = { ...baseline().content, items: [item] };
     c = toggleGrounding(c, "it_1", "rain");
     expect(c.items[0]?.terms).toEqual(["rain"]);

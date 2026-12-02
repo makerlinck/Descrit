@@ -577,6 +577,9 @@ export function createHandlers(db: MockDb) {
             sort,
             includeDeprecated: boolParam(url, "include_deprecated", false),
             categories,
+            localizable: url.searchParams.has("localizable")
+              ? boolParam(url, "localizable", false)
+              : null,
             limit,
             cursor: url.searchParams.get("cursor"),
           }),

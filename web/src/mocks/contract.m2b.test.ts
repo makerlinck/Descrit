@@ -627,7 +627,7 @@ function drafts(db: MockDb, n: number): string[] {
 
 async function verify(db: MockDb, id: string, edit: boolean) {
   const b = db.getBaseline(id);
-  const content = edit ? { ...b.content, nl: `edited ${b.revision}` } : b.content;
+  const content = edit ? { ...b.content, nl: `edited ${b.revision}`, nl_links: [] } : b.content;
   return call("POST", "/api/assets/{asset_id}/baseline", `/api/assets/${id}/baseline`, {
     body: { action: "verify", expected_revision: b.revision, content },
     status: 200,
@@ -974,7 +974,7 @@ describe("mock 后端 M2b 符合契约 · 清除后的成员、次数上限与 q
     db.commitBaseline(id, {
       action: "save_draft",
       expected_revision: base.revision,
-      content: { ...base.content, tags: ["rain"] },
+      content: { ...base.content, tags: ["rain"], nl_links: [] },
     });
     const B = "/api/review-batches";
     const batch = await call("POST", B, B, {
@@ -1264,7 +1264,14 @@ describe("mock 后端 M2b 符合契约 · 统一与下载（1cc23da）", () => {
     const bad = rows.get(ids[0] ?? "");
     if (!bad) throw new Error("row");
     bad.baseline.content.items = [
-      { id: "it_1", label: "object", text: "x", bbox: [-1e6, -1e6, 1e6, 1e6], terms: [] },
+      {
+        id: "it_1",
+        label: "object",
+        text: "x",
+        content: null,
+        bbox: [-1e6, -1e6, 1e6, 1e6],
+        terms: [],
+      },
     ];
     // 同步发起，任务处理之前清除另一个资源（结束后的任务仍经 HTTP 取得并按 schema 校验）
     const job = db.unifyTerms(grp.group_id, { representative: a, deprecate_others: false });
@@ -1756,7 +1763,7 @@ describe("mock 后端 M2b 符合契约 · 抽检与问题", () => {
     db.commitBaseline(touched, {
       action: "save_draft",
       expected_revision: tb.revision,
-      content: { ...tb.content, nl: "edited" },
+      content: { ...tb.content, nl: "edited", nl_links: [] },
     });
     const decided = await call("POST", `${B}/{batch_id}/decide`, `${B}/${batch.batch_id}/decide`, {
       status: 200,
@@ -1847,7 +1854,7 @@ describe("mock 后端 M2b 符合契约 · 抽检与问题", () => {
       body: {
         action: "verify",
         expected_revision: base.revision,
-        content: { tags: [], nl: null, rating: null, items: [] },
+        content: { tags: [], nl: null, nl_links: [], rating: null, items: [] },
       },
       status: 200,
     });

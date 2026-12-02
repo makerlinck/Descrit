@@ -100,6 +100,7 @@ export function AnnotateDialog({
         selection,
         runs: [
           {
+            type: "tagger",
             provider: "builtin:wd14",
             model_id: model.model_id,
             kinds: KINDS.filter((k) => kinds.includes(k)),

@@ -103,6 +103,7 @@ export const zh = {
     censor: "censor",
     border: "border",
     style: "style",
+    text: "text",
   } satisfies Record<ItemLabel, string>,
 
   nlVerdict: {
@@ -160,6 +161,10 @@ export const zh = {
       model_unavailable: "模型不可用",
       network_error: "下载失败：所有来源都无法完成下载",
       checksum_mismatch: "校验不符：下载的内容与内置校验值不符，已丢弃；来源可能被篡改或损坏",
+      llm_unavailable: "LLM 提供方不可用",
+      region_unavailable: "区域提供方不可用",
+      provider_output_invalid: "提供方的输出无效",
+      provider_refused: "提供方拒绝了请求",
       internal: "服务器错误",
       network: "无法连接服务器",
     } satisfies Record<ErrorCode | "network", string>,

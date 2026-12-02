@@ -204,9 +204,14 @@ export function ItemList({
             onSelect={() => {
               if (it.id !== selectedId) onSelect(it.id);
             }}
-            onLabel={(label) =>
-              onChange(it.id, isFixedLabel(label) ? { label, bbox: fullBox(size) } : { label })
-            }
+            onLabel={(label) => {
+              // 原文只用于 watermark 与 text 条目
+              const content = label === "watermark" || label === "text" ? it.content : null;
+              onChange(
+                it.id,
+                isFixedLabel(label) ? { label, content, bbox: fullBox(size) } : { label, content },
+              );
+            }}
             onText={(text) => onChange(it.id, { text }, `text:${it.id}`)}
             onDelete={() => onDelete(it.id)}
             onEscape={onEscape}

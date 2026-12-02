@@ -4,6 +4,7 @@ import type {
   BaselineContent,
   BaselineItem,
   ItemLabel,
+  NlLink,
   NlVerdict,
   Rating,
   RatingScores,
@@ -14,15 +15,40 @@ import { rng } from "./prng";
 import { checkTermName, type TermStore, VOCAB_SEEDS } from "./vocab";
 
 export const RATING_ORDER: readonly Rating[] = ["general", "sensitive", "questionable", "explicit"];
-const LABELS: readonly ItemLabel[] = ["object", "watermark", "censor", "border", "style"];
+const LABELS: readonly ItemLabel[] = ["object", "watermark", "censor", "border", "style", "text"];
+const LINK_ORIGINS: readonly NlLink["origin"][] = ["model", "surface", "human"];
 const ITEM_ID = /^it_[0-9a-z]{1,24}$/;
 
 export function emptyContent(): BaselineContent {
-  return { tags: [], nl: null, rating: null, items: [] };
+  return { tags: [], nl: null, nl_links: [], rating: null, items: [] };
 }
 
 export function isEmptyContent(c: BaselineContent): boolean {
   return c.tags.length === 0 && c.items.length === 0 && c.nl === null && c.rating === null;
+}
+
+/** 区间排序：start 升序、end 降序 */
+export function compareSpans(a: NlLink, b: NlLink): number {
+  return (a.span[0] ?? 0) - (b.span[0] ?? 0) || (b.span[1] ?? 0) - (a.span[1] ?? 0);
+}
+
+/** 两个区间部分交叉（相交但互不包含） */
+export function spansCross(a: readonly number[], b: readonly number[]): boolean {
+  const [as = 0, ae = 0] = a;
+  const [bs = 0, be = 0] = b;
+  if (ae <= bs || be <= as) return false;
+  const aInB = bs <= as && ae <= be;
+  const bInA = as <= bs && be <= ae;
+  return !aInB && !bInA;
+}
+
+function isLow(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** 下标落在代理对中间 */
+function splitsPair(text: string, i: number): boolean {
+  return i > 0 && i < text.length && isLow(text.charCodeAt(i)) && !isLow(text.charCodeAt(i - 1));
 }
 
 function bad(path: string, message = `invalid ${path}`): MockHttpError {
@@ -50,8 +76,10 @@ export function normalizeContent(
   const dedupe = (names: string[]) => [...new Set(names)];
   const tags = dedupe(c.tags.map((t, i) => canon(checkTermName(t, `content.tags[${i}]`))));
   let nl: string | null = null;
+  let lead = 0;
   if (c.nl !== null && c.nl !== undefined) {
     if (typeof c.nl !== "string" || c.nl.length > 10000) throw bad("content.nl");
+    lead = c.nl.length - c.nl.trimStart().length;
     nl = c.nl.trim() || null;
   }
   const rating = c.rating ?? null;
@@ -79,9 +107,73 @@ export function normalizeContent(
     if (!Array.isArray(it.terms) || it.terms.length > 100) throw bad(`${p}.terms`);
     const itemTerms = dedupe(it.terms.map((t, j) => canon(checkTermName(t, `${p}.terms[${j}]`))));
     for (const t of itemTerms) if (!tagSet.has(t)) throw bad(`${p}.terms`, "terms must be in tags");
-    return { id: it.id, label: it.label, text: it.text, bbox: [y0, x0, y1, x1], terms: itemTerms };
+    if (it.content !== null && (typeof it.content !== "string" || it.content.length > 500)) {
+      throw bad(`${p}.content`);
+    }
+    const content = it.content?.trim() || null;
+    if (content !== null && it.label !== "watermark" && it.label !== "text") {
+      throw bad(`${p}.content`, "content only for watermark / text");
+    }
+    return {
+      id: it.id,
+      label: it.label,
+      text: it.text,
+      content,
+      bbox: [y0, x0, y1, x1],
+      terms: itemTerms,
+    };
   });
-  return { tags, nl, rating, items };
+  const nl_links = normalizeLinks(c.nl_links, nl, lead, tagSet, ids, canon);
+  return { tags, nl, nl_links, rating, items };
+}
+
+function normalizeLinks(
+  raw: unknown,
+  nl: string | null,
+  lead: number,
+  tags: ReadonlySet<string>,
+  itemIds: ReadonlySet<string>,
+  canon: (name: string) => string,
+): NlLink[] {
+  if (!Array.isArray(raw)) throw bad("content.nl_links");
+  if (raw.length > 300) throw bad("content.nl_links", "too many links");
+  if (nl === null && raw.length > 0) throw bad("content.nl_links", "links without nl");
+  const text = nl ?? "";
+  const links: NlLink[] = raw.map((l: Partial<NlLink> | null, i) => {
+    const p = `content.nl_links[${i}]`;
+    if (typeof l !== "object" || l === null) throw bad(p);
+    if (!Array.isArray(l.span) || l.span.length !== 2) throw bad(`${p}.span`);
+    if (!l.span.every((v) => Number.isInteger(v) && v >= 0)) throw bad(`${p}.span`);
+    const start = (l.span[0] ?? 0) - lead;
+    const end = (l.span[1] ?? 0) - lead;
+    if (!(start >= 0 && start < end && end <= text.length)) throw bad(`${p}.span`);
+    if (splitsPair(text, start) || splitsPair(text, end)) throw bad(`${p}.span`, "splits a pair");
+    if (!Array.isArray(l.terms)) throw bad(`${p}.terms`);
+    const terms = [...new Set(l.terms.map((t, j) => canon(checkTermName(t, `${p}.terms[${j}]`))))];
+    if (terms.length > 16) throw bad(`${p}.terms`, "too many terms");
+    for (const t of terms) if (!tags.has(t)) throw bad(`${p}.terms`, "terms must be in tags");
+    const item = l.item ?? null;
+    if (item !== null && (typeof item !== "string" || !itemIds.has(item))) throw bad(`${p}.item`);
+    if (terms.length === 0 && item === null) throw bad(p, "empty link");
+    if (!LINK_ORIGINS.includes(l.origin as NlLink["origin"])) throw bad(`${p}.origin`);
+    return { span: [start, end], terms, item, origin: l.origin as NlLink["origin"] };
+  });
+  const seen = new Set<string>();
+  for (const [i, l] of links.entries()) {
+    const key = `${l.span[0]}:${l.span[1]}`;
+    if (seen.has(key)) throw bad(`content.nl_links[${i}].span`, "duplicate span");
+    seen.add(key);
+  }
+  for (let i = 0; i < links.length; i++) {
+    for (let j = i + 1; j < links.length; j++) {
+      const a = links[i];
+      const b = links[j];
+      if (a && b && spansCross(a.span, b.span)) {
+        throw bad(`content.nl_links[${j}].span`, "crossing spans");
+      }
+    }
+  }
+  return links.sort(compareSpans);
 }
 
 export function fullImageBox(size: { width: number; height: number }): number[] {
@@ -243,4 +335,68 @@ export function topRating(scores: RatingScores): { value: Rating; confidence: nu
   let best: Rating = "general";
   for (const r of RATING_ORDER) if (scores[r] > scores[best]) best = r;
   return { value: best, confidence: scores[best] };
+}
+
+// ---------- 片段链接 ----------
+
+/** 词条的表面形式：名称、去掉末尾限定词的名称，下划线换成空格 */
+export function surfaceForms(name: string): string[] {
+  const plain = name.replaceAll("_", " ");
+  const bare = name.replace(/_\([^()]*\)$/, "").replaceAll("_", " ");
+  return [...new Set([plain, bare])].filter((f) => f.trim().length >= 2);
+}
+
+/**
+ * 按表面形式在 NL 中补上链接（origin surface）：每个词条取第一处不区分大小写、按词边界的匹配；
+ * 与已有链接部分交叉的跳过，区间相同的合并词条。items 中 terms 含该词条的第一个条目作为 item。
+ */
+export function surfaceLinks(
+  nl: string | null,
+  tags: readonly string[],
+  items: readonly BaselineItem[] = [],
+  existing: readonly NlLink[] = [],
+): NlLink[] {
+  if (nl === null) return [];
+  const out: NlLink[] = existing.map((l) => ({ ...l, span: [...l.span], terms: [...l.terms] }));
+  const lower = nl.toLowerCase();
+  for (const tag of tags) {
+    if (out.some((l) => l.terms.includes(tag))) continue;
+    for (const form of surfaceForms(tag)) {
+      const f = form.toLowerCase();
+      let at = -1;
+      for (let i = lower.indexOf(f); i >= 0; i = lower.indexOf(f, i + 1)) {
+        const before = i === 0 ? "" : (lower[i - 1] ?? "");
+        const after = lower[i + f.length] ?? "";
+        if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) continue;
+      const span = [at, at + f.length];
+      const same = out.find((l) => l.span[0] === span[0] && l.span[1] === span[1]);
+      if (same) {
+        if (same.terms.length < 16) same.terms.push(tag);
+        break;
+      }
+      if (out.some((l) => spansCross(l.span, span))) continue;
+      const item = items.find((it) => it.terms.includes(tag))?.id ?? null;
+      out.push({ span, terms: [tag], item, origin: "surface" });
+      break;
+    }
+  }
+  return out.sort(compareSpans).slice(0, 300);
+}
+
+/** 自动动作改写 tags 或 items 之后的级联：去掉不在 tags 中的词条，指向不存在条目的 item 置为 null，两者都空的链接删去 */
+export function cascadeLinks(c: BaselineContent): BaselineContent {
+  if (c.nl === null) return { ...c, nl_links: [] };
+  const tags = new Set(c.tags);
+  const ids = new Set(c.items.map((it) => it.id));
+  const nl_links = c.nl_links.flatMap((l) => {
+    const terms = l.terms.filter((t) => tags.has(t));
+    const item = l.item !== null && ids.has(l.item) ? l.item : null;
+    return terms.length === 0 && item === null ? [] : [{ ...l, terms, item }];
+  });
+  return { ...c, nl_links };
 }

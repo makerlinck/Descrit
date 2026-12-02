@@ -166,12 +166,14 @@ describe("mock 后端 M2a 符合契约", () => {
     const content = {
       tags: [" longhair ", "1girl", "long_hair", "brand_new_tag"],
       nl: "  A girl with long hair is standing in the rain.  ",
+      nl_links: [],
       rating: "general",
       items: [
         {
           id: "it_1",
           label: "object",
           text: "Girl.",
+          content: null,
           bbox: [-10.123, -20.456, 30, 40],
           terms: ["1girl"],
         },
@@ -479,13 +481,13 @@ describe("mock 后端 M2a 符合契约", () => {
     const A = "/api/annotate";
     const selection = { kind: "filter", filter: { status: "active" } };
     await call("POST", A, A, {
-      body: { selection, runs: [{ provider: "builtin:wd14", model_id: "nope" }] },
+      body: { selection, runs: [{ type: "tagger", provider: "builtin:wd14", model_id: "nope" }] },
       status: 404,
     });
     const unavailable = await call("POST", A, A, {
       body: {
         selection,
-        runs: [{ provider: "builtin:wd14", model_id: "wd-eva02-large-tagger-v3" }],
+        runs: [{ type: "tagger", provider: "builtin:wd14", model_id: "wd-eva02-large-tagger-v3" }],
       },
       status: 409,
     });
@@ -496,13 +498,23 @@ describe("mock 后端 M2a 符合契约", () => {
     await call("POST", A, A, {
       body: {
         selection,
-        runs: [{ provider: "builtin:wd14", model_id: "wd-vit-tagger-v3", general_threshold: 1.2 }],
+        runs: [
+          {
+            type: "tagger",
+            provider: "builtin:wd14",
+            model_id: "wd-vit-tagger-v3",
+            general_threshold: 1.2,
+          },
+        ],
       },
       status: 400,
     });
     const before = db.stats();
     const job = (await call("POST", A, A, {
-      body: { selection, runs: [{ provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }] },
+      body: {
+        selection,
+        runs: [{ type: "tagger", provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }],
+      },
       status: 202,
     })) as Job;
     expect(job.kind).toBe("annotate");
@@ -518,7 +530,10 @@ describe("mock 后端 M2a 符合契约", () => {
     expect(db.stats().by_review_state.verified).toBe(before.by_review_state.verified);
     // 同样参数再跑一次：没有新提议，也没有新词条
     const job2 = (await call("POST", A, A, {
-      body: { selection, runs: [{ provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }] },
+      body: {
+        selection,
+        runs: [{ type: "tagger", provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }],
+      },
       status: 202,
     })) as Job;
     const done2 = await waitForJob(db, job2.job_id);
@@ -528,7 +543,7 @@ describe("mock 后端 M2a 符合契约", () => {
     const none = (await call("POST", A, A, {
       body: {
         selection: { kind: "filter", filter: { tags_include: ["no_such_term"] } },
-        runs: [{ provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }],
+        runs: [{ type: "tagger", provider: "builtin:wd14", model_id: "wd-vit-tagger-v3" }],
       },
       status: 202,
     })) as Job;

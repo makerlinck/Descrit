@@ -650,6 +650,11 @@
   --item-color: var(--item-style);
 }
 
+.item[data-label="text"],
+.itemRow[data-label="text"] {
+  --item-color: var(--item-text);
+}
+
 .itemRect {
   fill: transparent;
   stroke: var(--item-color);

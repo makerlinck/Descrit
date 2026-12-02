@@ -251,7 +251,7 @@ export function TagEditor({
     }));
     const adds: ChipModel[] = tagEntries
       .filter((e) => e.entry.op === "add")
-      .sort((a, b) => b.entry.confidence - a.entry.confidence)
+      .sort((a, b) => (b.entry.confidence ?? 0) - (a.entry.confidence ?? 0))
       .map((e) => ({
         key: `a:${e.proposalId}:${e.entry.key}`,
         kind: "add",
@@ -428,12 +428,13 @@ export function TagEditor({
               chipIndex += 1;
               const i = chipIndex;
               const variant = m.kind === "add" ? "add" : m.remove ? "remove" : "base";
+              // 没有置信度（LLM 的分歧）时不显示数值
               const confidence =
-                m.kind === "add"
+                (m.kind === "add"
                   ? m.entry.entry.confidence
                   : m.remove
                     ? m.remove.entry.confidence
-                    : undefined;
+                    : undefined) ?? undefined;
               return (
                 <InteractiveChip
                   key={m.key}
