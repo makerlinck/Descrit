@@ -3,7 +3,8 @@
 // - 模型：推理运行库（来源与是否已校验）、模型表格（状态、sha256、输入尺寸、标签数、默认阈值、词表、是否已加载）、
 //   每行「测试」、重新扫描与模型目录（带复制）；状态用中性 ✓ / 红色 ✕，成功不用绿色（design/ui-v1）；
 //   自动获取：运行库的清单项、可获取的模型与确认对话框（Catalog.tsx）；
-// - 自动填充来源：tags、rating 两行，选项为 /api/annotators 中支持该类型的提供方加「无」。
+// - 自动填充来源：tags、rating、nl、items 四行，选项为 /api/annotators 中支持该类型的提供方加「无」；
+//   nl 与 items 没有候选时不显示该行。nl 选定后显示状态行与门槛的四个数值，items 选定后显示整体替换的说明。
 import { Check, RefreshCw, X } from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 import {
@@ -16,7 +17,7 @@ import {
 } from "../../api/annotation";
 import { errorText } from "../../api/errorText";
 import { useQueueJobs } from "../../api/hooks";
-import type { Model, ModelTestResult } from "../../api/types";
+import type { Annotator, Model, ModelTestResult, NlGateSettings } from "../../api/types";
 import { TermChip } from "../../components/TermChip";
 import { showToast } from "../../components/toast";
 import { Button, cx, uiStyles as u } from "../../components/ui";
@@ -41,6 +42,7 @@ import {
   runtimeItemVisible,
 } from "./Catalog";
 import { CopyButton } from "./CopyButton";
+import { CommitInput } from "./ProviderParts";
 import s from "./SettingsDialog.module.css";
 
 export function ReviewSection() {
@@ -335,6 +337,69 @@ export function ModelsSection() {
   );
 }
 
+/** 标注提供方的显示名：llm 为「<提供方> · <模型>」，region 为提供方名，其它为 id */
+export function annotatorLabel(a: Annotator): string {
+  const llm = /^llm:([^/]+)\//.exec(a.provider);
+  if (llm) return `${llm[1]} · ${a.model ?? a.provider.slice(llm[0].length)}`;
+  const region = /^region:(.+)$/.exec(a.provider);
+  return region ? (region[1] ?? a.provider) : a.provider;
+}
+
+/** LLM 提供方名（llm:<提供方>/<key>） */
+export function llmProviderName(provider: string): string | null {
+  return /^llm:([^/]+)\//.exec(provider)?.[1] ?? null;
+}
+
+const GATE_FIELDS: readonly {
+  key: keyof NlGateSettings;
+  min: number;
+  max: number;
+  step: number;
+}[] = [
+  { key: "min_chars", min: 0, max: 10000, step: 1 },
+  { key: "max_chars", min: 1, max: 10000, step: 1 },
+  { key: "max_unaligned_ratio", min: 0, max: 1, step: 0.05 },
+  { key: "min_reference_coverage", min: 0, max: 1, step: 0.05 },
+];
+
+function NlGateInputs({ gate }: { gate: NlGateSettings }) {
+  const patch = usePatchSettings();
+  const [errors, setErrors] = useState<Partial<Record<keyof NlGateSettings, string>>>({});
+  return (
+    <div className={s.gate}>
+      {GATE_FIELDS.map(({ key, min, max, step }) => (
+        <div key={key} className={s.gateField}>
+          <label className={s.gateLabel} htmlFor={`settings-gate-${key}`}>
+            {t.settings.nlGate[key]}
+          </label>
+          <CommitInput
+            id={`settings-gate-${key}`}
+            type="number"
+            min={min}
+            max={max}
+            step={step}
+            value={String(gate[key])}
+            invalid={!!errors[key]}
+            onCommit={(v) => {
+              setErrors(({ [key]: _, ...rest }) => rest);
+              const value = v.trim() === "" ? Number.NaN : Number(v);
+              return patch.mutateAsync({ nl_gate: { [key]: value } }).catch((e) => {
+                setErrors((cur) => ({ ...cur, [key]: errorText(e) }));
+                throw e;
+              });
+            }}
+          />
+          {errors[key] ? (
+            <span id={`settings-gate-${key}-error`} className={s.gateError} role="alert">
+              {errors[key]}
+            </span>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function AutofillSection() {
   const settings = useSettings();
   const annotators = useAnnotators();
@@ -342,36 +407,69 @@ export function AutofillSection() {
   const autofill = settings.data?.autofill;
   return (
     <div className={s.rows}>
-      {(["tags", "rating"] as const).map((kind) => {
+      {(["tags", "rating", "nl", "items"] as const).map((kind) => {
         const options = (annotators.data ?? []).filter((a) => a.kinds.includes(kind));
         const value = autofill?.[kind] ?? null;
+        // 某类型还没有可选的提供方时不显示该行
+        if ((kind === "nl" || kind === "items") && options.length === 0 && value === null) {
+          return null;
+        }
+        // nl 的候选按 LLM 提供方分组
+        const groups = new Map<string, Annotator[]>();
+        for (const a of options) {
+          const g = kind === "nl" ? (llmProviderName(a.provider) ?? "") : "";
+          groups.set(g, [...(groups.get(g) ?? []), a]);
+        }
+        const option = (a: Annotator) => (
+          <option key={a.provider} value={a.provider}>
+            {kind === "nl" || kind === "items" ? annotatorLabel(a) : a.provider}
+            {a.problem === "credential_missing" ? ` · ${t.providers.credentialMissing}` : ""}
+          </option>
+        );
         return (
-          <div key={kind} className={s.row}>
-            <label className={s.label} htmlFor={`settings-autofill-${kind}`}>
-              {t.settings.autofillKind[kind]}
-            </label>
-            <select
-              id={`settings-autofill-${kind}`}
-              className={cx(u.select, s.selectWide)}
-              value={value ?? ""}
-              disabled={!autofill || patch.isPending}
-              onChange={(e) =>
-                patch.mutate(
-                  { autofill: { [kind]: e.target.value === "" ? null : e.target.value } },
-                  { onError: (err) => showToast({ kind: "error", title: errorText(err) }) },
-                )
-              }
-            >
-              {options.map((a) => (
-                <option key={a.provider} value={a.provider}>
-                  {a.provider}
-                </option>
-              ))}
-              {value !== null && !options.some((a) => a.provider === value) ? (
-                <option value={value}>{value}</option>
-              ) : null}
-              <option value="">{t.common.noneOption}</option>
-            </select>
+          <div key={kind} className={s.autofillRow}>
+            <div className={s.row}>
+              <label className={s.label} htmlFor={`settings-autofill-${kind}`}>
+                {t.settings.autofillKind[kind]}
+              </label>
+              <select
+                id={`settings-autofill-${kind}`}
+                className={cx(u.select, s.selectWide)}
+                value={value ?? ""}
+                disabled={!autofill || !annotators.data || patch.isPending}
+                onChange={(e) =>
+                  patch.mutate(
+                    { autofill: { [kind]: e.target.value === "" ? null : e.target.value } },
+                    { onError: (err) => showToast({ kind: "error", title: errorText(err) }) },
+                  )
+                }
+              >
+                {[...groups].map(([g, list]) =>
+                  g === "" ? (
+                    list.map(option)
+                  ) : (
+                    <optgroup key={g} label={g}>
+                      {list.map(option)}
+                    </optgroup>
+                  ),
+                )}
+                {value !== null && !options.some((a) => a.provider === value) ? (
+                  <option value={value}>{value}</option>
+                ) : null}
+                <option value="">{t.common.noneOption}</option>
+              </select>
+            </div>
+            {kind === "nl" && value !== null && settings.data ? (
+              <div className={s.autofillDetail}>
+                <p className={s.autofillStatus}>{t.settings.nlGateStatus}</p>
+                <NlGateInputs gate={settings.data.nl_gate} />
+              </div>
+            ) : null}
+            {kind === "items" && value !== null ? (
+              <div className={s.autofillDetail}>
+                <p className={s.autofillStatus}>{t.settings.itemsReplaceNote}</p>
+              </div>
+            ) : null}
           </div>
         );
       })}

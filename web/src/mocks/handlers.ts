@@ -1,7 +1,7 @@
 // MSW handler：按契约实现 /api 与 /media 的全部接口，以及 /api/events（WebSocket）。
 // 请求体与响应体都用契约生成的类型标注；数据来自 MockDb。
 
-import { HttpResponse, http, ws } from "msw";
+import { delay, HttpResponse, http, ws } from "msw";
 import { eventsUrl } from "../api/client";
 import type {
   AnnotateRequest,
@@ -26,6 +26,9 @@ import type {
   CompileRun,
   CompileRunCreate,
   CountResult,
+  CredentialInfo,
+  CredentialList,
+  CredentialPut,
   Dataset,
   DatasetCreate,
   DatasetFunnel,
@@ -62,6 +65,13 @@ import type {
   JobPage,
   JobStatus,
   LibraryStats,
+  LlmEndpointInput,
+  LlmModelListing,
+  LlmProvider,
+  LlmProviderInput,
+  LlmProviderList,
+  LlmTestRequest,
+  LlmTestResult,
   MemberChangeKind,
   MemberChangePage,
   Meta,
@@ -98,6 +108,10 @@ import type {
   ReferenceVocabularyList,
   ReferenceVocabularyOrder,
   ReferenceVocabularyPatch,
+  RegionProvider,
+  RegionProviderInput,
+  RegionProviderList,
+  RegionTestResult,
   ReviewBatch,
   ReviewBatchCreate,
   ReviewBatchMemberPage,
@@ -184,6 +198,11 @@ function guarded(db: MockDb, fn: Handler, auth = true): Handler {
       return errorResponse(500, "internal", String(e));
     }
   };
+}
+
+/** 远程提供方接口的模拟耗时（列出模型与测试为 factor 倍） */
+async function remoteDelay(db: MockDb, factor = 1) {
+  if (db.remoteDelayMs > 0) await delay(db.remoteDelayMs * factor);
 }
 
 function param(
@@ -1411,6 +1430,104 @@ export function createHandlers(db: MockDb) {
       guarded(db, async ({ request }) => {
         const body = await json<SettingsPatch>(request);
         return HttpResponse.json<Settings>(db.patchSettings(body));
+      }),
+    ),
+
+    // ---------- M4 · 远程提供方与凭据（带模拟耗时） ----------
+    http.get(
+      "*/api/llm/providers",
+      guarded(db, async () => {
+        await remoteDelay(db);
+        return HttpResponse.json<LlmProviderList>({ items: db.remote.listLlm() });
+      }),
+    ),
+    http.post(
+      "*/api/llm/providers/models",
+      guarded(db, async ({ request }) => {
+        const body = await json<LlmEndpointInput>(request);
+        await remoteDelay(db, 3);
+        return HttpResponse.json<LlmModelListing>(db.remote.listModels(body));
+      }),
+    ),
+    http.post(
+      "*/api/llm/providers/test",
+      guarded(db, async ({ request }) => {
+        const body = await json<LlmTestRequest>(request);
+        await remoteDelay(db, 3);
+        return HttpResponse.json<LlmTestResult>(db.remote.testLlm(body));
+      }),
+    ),
+    http.put(
+      "*/api/llm/providers/:name",
+      guarded(db, async ({ request, params }) => {
+        const body = await json<LlmProviderInput>(request);
+        await remoteDelay(db);
+        const r = db.remote.putLlm(param(params, "name"), body);
+        return HttpResponse.json<LlmProvider>(r.provider, { status: r.created ? 201 : 200 });
+      }),
+    ),
+    http.delete(
+      "*/api/llm/providers/:name",
+      guarded(db, async ({ params }) => {
+        await remoteDelay(db);
+        db.remote.deleteLlm(param(params, "name"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.get(
+      "*/api/region/providers",
+      guarded(db, async () => {
+        await remoteDelay(db);
+        return HttpResponse.json<RegionProviderList>({ items: db.remote.listRegion() });
+      }),
+    ),
+    http.post(
+      "*/api/region/providers/test",
+      guarded(db, async ({ request }) => {
+        const body = await json<RegionProviderInput>(request);
+        await remoteDelay(db, 3);
+        return HttpResponse.json<RegionTestResult>(db.remote.testRegion(body));
+      }),
+    ),
+    http.put(
+      "*/api/region/providers/:name",
+      guarded(db, async ({ request, params }) => {
+        const body = await json<RegionProviderInput>(request);
+        await remoteDelay(db);
+        const r = db.remote.putRegion(param(params, "name"), body);
+        return HttpResponse.json<RegionProvider>(r.provider, { status: r.created ? 201 : 200 });
+      }),
+    ),
+    http.delete(
+      "*/api/region/providers/:name",
+      guarded(db, async ({ params }) => {
+        await remoteDelay(db);
+        db.remote.deleteRegion(param(params, "name"));
+        return new HttpResponse(null, { status: 204 });
+      }),
+    ),
+    http.get(
+      "*/api/credentials",
+      guarded(db, async () => {
+        await remoteDelay(db);
+        return HttpResponse.json<CredentialList>({ items: db.remote.listCredentials() });
+      }),
+    ),
+    http.put(
+      "*/api/credentials/:name",
+      guarded(db, async ({ request, params }) => {
+        const body = await json<CredentialPut>(request);
+        await remoteDelay(db);
+        const r = db.remote.putCredential(param(params, "name"), body);
+        return HttpResponse.json<CredentialInfo>(r.info, { status: r.created ? 201 : 200 });
+      }),
+    ),
+    http.delete(
+      "*/api/credentials/:name",
+      guarded(db, async ({ params }) => {
+        await remoteDelay(db);
+        db.remote.deleteCredential(param(params, "name"));
+        return new HttpResponse(null, { status: 204 });
       }),
     ),
 

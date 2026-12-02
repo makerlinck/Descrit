@@ -4,6 +4,7 @@
 // ?mock-issues=N 另外合成已解决的历史问题。M3：?mock-no-datasets 不预置数据集。
 // 自动获取：?mock-fresh 为空的数据目录（没有运行库与模型）；?mock-damaged=<item_id>,… 为校验不符的模型；
 // ?mock-fetch-fail=<item_id>:<network_error|checksum_mismatch|internal>,… 让获取在下载到一半时失败。
+// M4：?mock-no-remote 不预置 LLM 提供方、区域提供方与凭据。
 import { setupWorker } from "msw/browser";
 import type { FetchFailure } from "./catalog";
 import { MockDb } from "./db";
@@ -22,6 +23,9 @@ export async function startMockWorker(): Promise<MockDb> {
     seedBatches: true,
     // M3：两份预设建的 profile、两个数据集与一个已完成的构建（?mock-no-datasets 关闭）
     seedDatasets: params.get("mock-no-datasets") === null,
+    // M4：预置的 LLM 提供方、区域提供方与凭据（?mock-no-remote 关闭）；远程接口带模拟耗时
+    seedRemote: params.get("mock-no-remote") === null,
+    remoteDelayMs: 250,
     extraTermCount: count0(params.get("mock-terms")),
     referenceTermCount: count0(params.get("mock-refterms")) || undefined,
     historicalIssues: count0(params.get("mock-issues")),

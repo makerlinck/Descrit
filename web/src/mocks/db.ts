@@ -143,6 +143,7 @@ import { sniffImage } from "./images";
 import { type IssueRow, IssueStore } from "./issues";
 import { fakeSha256, hash32, isoSeconds, rng, sha256Hex, ulid } from "./prng";
 import type { RefEntry, RefTermRow } from "./reference";
+import { RemoteStore } from "./remote";
 import { checkTermName, syntheticReferenceNames, TermStore, VOCAB_SEEDS } from "./vocab";
 
 export { MockHttpError };
@@ -190,6 +191,10 @@ export interface MockDbOptions {
   historicalIssues?: number;
   /** 预置 M3 的 profile、数据集、目标与一个已完成的构建（dev-seed --datasets 的简化）；默认关闭 */
   seedDatasets?: boolean;
+  /** M4：预置 LLM 提供方、区域提供方与凭据（见 remote.ts）；默认关闭 */
+  seedRemote?: boolean;
+  /** M4：远程提供方接口（列出模型、测试、保存）的模拟耗时；由 handler 等待 */
+  remoteDelayMs?: number;
 }
 
 /** 一个修订（完整内容随修订保存） */
@@ -593,10 +598,17 @@ export class MockDb {
     "/srv/descrit/data/runtime/managed/onnxruntime-1.32.0-cpu/libonnxruntime.so";
   /** 测试用：带 remove 条目的提议所在的资源 */
   removeFixtureAssetId: string | null = null;
+  /** M4：LLM 提供方、区域提供方与凭据 */
+  readonly remote: RemoteStore;
+  /** M4：远程提供方接口的模拟耗时 */
+  readonly remoteDelayMs: number;
 
   constructor(opts: MockDbOptions) {
     const seed = opts.seed ?? 20261125;
     this.random = rng(seed);
+    this.remote = this.createRemote();
+    if (opts.seedRemote) this.remote.seed();
+    this.remoteDelayMs = opts.remoteDelayMs ?? 0;
     this.authenticated = opts.authenticated ?? true;
     this.token = opts.token ?? "mock-token";
     this.itemDelayMs = opts.itemDelayMs ?? 30;
@@ -669,6 +681,14 @@ export class MockDb {
     if (opts.seedDatasets) this.seedDatasets();
     this.issuesDirty = false;
     if (opts.seedRunningJob) this.seedRunningJob();
+  }
+
+  /** 远程提供方的事件；used_by 随 autofill 计算 */
+  private createRemote(): RemoteStore {
+    return new RemoteStore(
+      (type) => this.emit({ type }),
+      () => ({ nl: this.autofill.nl, items: this.autofill.items }),
+    );
   }
 
   private hostAsset(row: AssetRow): HostAsset {
@@ -4553,6 +4573,7 @@ export class MockDb {
         problem: null,
         model: null,
       },
+      ...this.remote.annotators(),
     ];
   }
 
@@ -5211,9 +5232,13 @@ export class MockDb {
       }
       next[kind as keyof AutofillSettings] = provider as string | null;
     }
+    const prev = this.autofill;
     this.autofill = next;
     this.nlGate = gate;
     this.emit({ type: "settings.changed" });
+    // used_by 随之变化
+    if (prev.nl !== next.nl) this.emit({ type: "llm_providers.changed" });
+    if (prev.items !== next.items) this.emit({ type: "region_providers.changed" });
     return this.settings();
   }
 

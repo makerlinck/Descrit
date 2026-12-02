@@ -12,6 +12,7 @@ import {
   invalidateProfile,
 } from "./datasets";
 import { noteJobEvent, queryKeys, refreshAll, refreshAssetLists, upsertJob } from "./hooks";
+import { providerKeys } from "./providers";
 import { reviewKeys } from "./review";
 import type { ApiEvent, AssetQuery, Collection, Job } from "./types";
 import { vocabKeys } from "./vocab";
@@ -72,6 +73,9 @@ const KNOWN_EVENTS: ReadonlySet<string> = new Set([
   "datasets.changed",
   "builds.changed",
   "profiles.changed",
+  "llm_providers.changed",
+  "region_providers.changed",
+  "credentials.changed",
 ]);
 
 /** 解析一条事件；未知的事件类型忽略（契约：客户端遇到未知的事件类型时应忽略） */
@@ -185,6 +189,14 @@ export function connectEvents(opts: EventsOptions): () => void {
           void qc.invalidateQueries({ queryKey: annotationKeys.annotators });
         } else if (k === "models") {
           void qc.invalidateQueries({ queryKey: annotationKeys.models });
+        } else if (k === "llm-providers" || k === "region-providers") {
+          void qc.invalidateQueries({
+            queryKey: k === "llm-providers" ? providerKeys.llm : providerKeys.region,
+          });
+          void qc.invalidateQueries({ queryKey: annotationKeys.annotators });
+          void qc.invalidateQueries({ queryKey: annotationKeys.settings });
+        } else if (k === "credentials") {
+          void qc.invalidateQueries({ queryKey: providerKeys.credentials });
         }
       }
     }, coalesceMs);
@@ -340,6 +352,16 @@ export function connectEvents(opts: EventsOptions): () => void {
         break;
       case "settings.changed":
         schedule("settings");
+        break;
+      // M4：提供方变化时运行标注与自动填充的候选随之变化；凭据只影响凭据列表
+      case "llm_providers.changed":
+        schedule("llm-providers");
+        break;
+      case "region_providers.changed":
+        schedule("region-providers");
+        break;
+      case "credentials.changed":
+        schedule("credentials");
         break;
       // M2b：问题计数与列表、批次、实体、参考词库（按 400 ms 合并）
       case "issues.changed":

@@ -1,13 +1,14 @@
 // 设置弹窗（docs/07 S10，design/ui-v1 S10）：左侧分区列表，右侧分区内容。
-// 已实现的分区：外观、审核、模型、自动填充来源、关于；尚未实现的分区不显示。
-// 偏好修改后立即生效，没有保存按钮。
-import { ClipboardCheck, Cpu, Info, Sparkles, Sun, X } from "lucide-react";
-import { useId, useRef } from "react";
+// 已实现的分区：外观、审核、模型、LLM 提供方、区域提供方、凭据、自动填充来源、关于；尚未实现的分区不显示。
+// 偏好修改后立即生效，没有保存按钮。提供方有问题（凭据缺失）或本次会话中最近一次请求失败时，分区上显示红点。
+import { Bot, ClipboardCheck, Cpu, Info, KeyRound, ScanSearch, Sparkles, Sun } from "lucide-react";
+import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useModels } from "../../api/annotation";
 import { useMeta } from "../../api/hooks";
+import { useLlmProviders, useRegionProviders } from "../../api/providers";
 import { LogoMark, Wordmark } from "../../components/Logo";
-import { cx, IconButton, Kbd, Segmented, uiStyles as u } from "../../components/ui";
+import { cx, Segmented, uiStyles as u } from "../../components/ui";
 import { useModal } from "../../components/useModal";
 import { t } from "../../i18n/zh";
 import { formatCount } from "../../lib/format";
@@ -19,16 +20,38 @@ import {
 } from "../../lib/theme";
 import { type SettingsSection, ui, useUi } from "../../shell/uiStore";
 import { CopyButton } from "./CopyButton";
+import { CredentialsSection } from "./Credentials";
+import { LlmSection } from "./LlmProviders";
 import { AutofillSection, ModelsSection, ReviewSection } from "./ModelSections";
+import { useProviderSession } from "./providerSession";
+import { RegionSection } from "./RegionProviders";
 import s from "./SettingsDialog.module.css";
+import { SettingsHeader } from "./SettingsHeader";
 
 const SECTIONS: { key: SettingsSection; Icon: typeof Sun }[] = [
   { key: "appearance", Icon: Sun },
   { key: "review", Icon: ClipboardCheck },
   { key: "models", Icon: Cpu },
+  { key: "llm", Icon: Bot },
+  { key: "regions", Icon: ScanSearch },
+  { key: "credentials", Icon: KeyRound },
   { key: "autofill", Icon: Sparkles },
   { key: "about", Icon: Info },
 ];
+
+/** 提供方需要注意：有 problem，或本次会话中最近一次请求失败 */
+function useProviderAttention(open: boolean): { llm: boolean; regions: boolean } {
+  const llm = useLlmProviders(open);
+  const region = useRegionProviders(open);
+  const status = useProviderSession((st) => st.llmStatus);
+  const regionTests = useProviderSession((st) => st.regionTests);
+  return {
+    llm: (llm.data ?? []).some((p) => p.problem !== null || status.get(p.name)?.ok === false),
+    regions: (region.data ?? []).some(
+      (p) => p.problem !== null || regionTests.get(p.name)?.result.ok === false,
+    ),
+  };
+}
 
 function Appearance() {
   const pref = useThemePreference();
@@ -85,6 +108,8 @@ export function SettingsDialog() {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const models = useModels(open);
+  const attention = useProviderAttention(open);
+  const [visit, setVisit] = useState(0);
 
   useModal(
     ref,
@@ -111,42 +136,52 @@ export function SettingsDialog() {
                 type="button"
                 className={cx(s.sectionItem, section === key && s.sectionActive)}
                 aria-current={section === key ? "true" : undefined}
-                onClick={() => ui.setSettingsSection(key)}
+                onClick={() => {
+                  ui.setSettingsSection(key);
+                  // 再次点击当前分区：从子页回到分区首页
+                  setVisit((v) => v + 1);
+                }}
               >
                 <Icon aria-hidden="true" />
                 {t.settings.sections[key]}
                 {key === "models" && models.data ? (
                   <span className={s.sectionCount}>{formatCount(models.data.items.length)}</span>
                 ) : null}
+                {(key === "llm" || key === "regions") && attention[key] ? (
+                  <span className={s.sectionDot}>
+                    <span className="visually-hidden">{t.settings.sectionAttention}</span>
+                  </span>
+                ) : null}
               </button>
             </div>
           ))}
         </nav>
         <section className={s.content}>
-          <header className={s.header}>
-            <h3 id={titleId} className={s.title}>
-              {t.settings.sections[section]}
-            </h3>
-            <div className={s.headerActions}>
-              <Kbd>Esc</Kbd>
-              <IconButton label={t.common.close} onClick={() => ui.closeSettings()}>
-                <X />
-              </IconButton>
-            </div>
-          </header>
-          <div className={s.body}>
-            {section === "appearance" ? (
-              <Appearance />
-            ) : section === "review" ? (
-              <ReviewSection />
-            ) : section === "models" ? (
-              <ModelsSection />
-            ) : section === "autofill" ? (
-              <AutofillSection />
-            ) : (
-              <About />
-            )}
-          </div>
+          {/* 提供方分区有自己的标头（表格与编辑子页） */}
+          {section === "llm" ? (
+            <LlmSection key={visit} titleId={titleId} />
+          ) : section === "regions" ? (
+            <RegionSection key={visit} titleId={titleId} />
+          ) : (
+            <>
+              <SettingsHeader titleId={titleId} title={t.settings.sections[section]} />
+              <div className={s.body}>
+                {section === "appearance" ? (
+                  <Appearance />
+                ) : section === "review" ? (
+                  <ReviewSection />
+                ) : section === "models" ? (
+                  <ModelsSection />
+                ) : section === "credentials" ? (
+                  <CredentialsSection />
+                ) : section === "autofill" ? (
+                  <AutofillSection />
+                ) : (
+                  <About />
+                )}
+              </div>
+            </>
+          )}
         </section>
       </div>
     </div>,

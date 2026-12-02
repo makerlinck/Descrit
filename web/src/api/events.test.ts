@@ -9,6 +9,7 @@ import { datasetKeys } from "./datasets";
 import { markDeleted } from "./deleted";
 import { BACKOFF_MS, connectEvents, parseEvent } from "./events";
 import { queryKeys, refreshAll } from "./hooks";
+import { providerKeys } from "./providers";
 import { reviewKeys } from "./review";
 import type { Job, JobStatus } from "./types";
 import { vocabKeys } from "./vocab";
@@ -508,6 +509,85 @@ describe("M3 的事件", () => {
     send({ type: "profiles.changed", profile_ids: [PROFILE] });
     vi.advanceTimersByTime(400);
     for (const [name, k] of Object.entries(keys)) expect(invalidated(k), name).toBe(true);
+    stop();
+  });
+});
+
+describe("M4 的事件", () => {
+  const send = (e: unknown) => last().onmessage?.({ data: JSON.stringify(e) });
+  const invalidated = (key: readonly unknown[]) => qc.getQueryState(key)?.isInvalidated;
+  const keys = {
+    llm: providerKeys.llm,
+    region: providerKeys.region,
+    credentials: providerKeys.credentials,
+    annotators: annotationKeys.annotators,
+    settings: annotationKeys.settings,
+    models: annotationKeys.models,
+  };
+  const fill = () => {
+    for (const k of Object.values(keys)) qc.setQueryData(k, {});
+  };
+  const state = () =>
+    Object.fromEntries(Object.entries(keys).map(([name, k]) => [name, invalidated(k)]));
+
+  it("llm_providers.changed、region_providers.changed、credentials.changed 被识别", () => {
+    for (const type of [
+      "llm_providers.changed",
+      "region_providers.changed",
+      "credentials.changed",
+    ]) {
+      expect(parseEvent(JSON.stringify({ type }))).toEqual({ type });
+    }
+  });
+
+  it("LLM 提供方变化：提供方列表、标注提供方与设置失效；区域提供方、凭据与模型不受影响", () => {
+    vi.useFakeTimers();
+    fill();
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "llm_providers.changed" });
+    vi.advanceTimersByTime(400);
+    expect(state()).toEqual({
+      llm: true,
+      region: false,
+      credentials: false,
+      annotators: true,
+      settings: true,
+      models: false,
+    });
+    stop();
+  });
+
+  it("区域提供方变化：区域提供方列表、标注提供方与设置失效", () => {
+    vi.useFakeTimers();
+    fill();
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "region_providers.changed" });
+    vi.advanceTimersByTime(400);
+    expect(state()).toEqual({
+      llm: false,
+      region: true,
+      credentials: false,
+      annotators: true,
+      settings: true,
+      models: false,
+    });
+    stop();
+  });
+
+  it("credentials.changed 只让凭据列表失效", () => {
+    vi.useFakeTimers();
+    fill();
+    const stop = connectEvents({ queryClient: qc, url: "ws://x" });
+    send({ type: "credentials.changed" });
+    vi.advanceTimersByTime(400);
+    expect(state()).toEqual({
+      llm: false,
+      region: false,
+      credentials: true,
+      annotators: false,
+      settings: false,
+      models: false,
+    });
     stop();
   });
 });

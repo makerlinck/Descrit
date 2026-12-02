@@ -53,6 +53,12 @@ export function formatTime(ts: string): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** 14:02:31（本次会话中的请求时间） */
+export function formatClock(ms: number): string {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /** 秒数 → 数据形式的时长：45s、6m、1h 20m（单位符号由 i18n 提供） */
 export function splitDuration(seconds: number): { h: number; m: number; s: number } {
   const total = Math.max(0, Math.round(seconds));

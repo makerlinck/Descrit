@@ -362,3 +362,77 @@
   min-width: 240px;
   font-family: var(--font-mono);
 }
+
+/* 提供方有问题：分区上的红点（读屏另有文字） */
+.sectionDot {
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--issue-default);
+}
+
+/* 子页的标头：‹ 分区 / 名称 */
+.back {
+  margin-right: var(--space-4);
+  margin-left: calc(-1 * var(--space-4));
+}
+
+.titleParent {
+  color: var(--text-secondary);
+  font-weight: var(--font-weight-regular);
+}
+
+.titleSep {
+  margin: 0 var(--space-4);
+  color: var(--text-tertiary);
+  font-weight: var(--font-weight-regular);
+}
+
+.titleSub {
+  font-family: var(--font-mono);
+}
+
+/* 自动填充来源：nl 的状态行与门槛、items 的说明 */
+.autofillRow {
+  border-bottom: 1px solid var(--border-default);
+}
+
+.autofillRow .row {
+  border-bottom: none;
+}
+
+.autofillDetail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: 0 0 var(--space-6) 160px;
+}
+
+.autofillStatus {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.gate {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-5);
+}
+
+.gateField {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.gateLabel {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.gateError {
+  color: var(--issue-default);
+  font-size: var(--font-size-xs);
+}

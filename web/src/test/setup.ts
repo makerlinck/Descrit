@@ -6,6 +6,7 @@ import { resetEventsSync } from "../api/events";
 import { resetJobEvents, resetRefreshState } from "../api/hooks";
 import { authStore } from "../auth/authStore";
 import { resetToasts } from "../components/toast";
+import { providerSession } from "../features/settings/providerSession";
 import { setCurrentRouter } from "../lib/currentLocation";
 import { draftStore } from "../lib/draft";
 import { resetReviewPrefs } from "../lib/reviewPrefs";
@@ -61,6 +62,7 @@ afterEach(() => {
   resetEventsSync();
   authStore.reset();
   ui.reset();
+  providerSession.reset();
   draftStore.reset();
   setCurrentRouter(null);
   termCache.reset();

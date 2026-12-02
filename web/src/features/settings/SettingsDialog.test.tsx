@@ -122,7 +122,7 @@ describe("设置 · M2a 分区", () => {
     expect(within(eva).getByRole("button", { name: t.settings.test })).toBeDisabled();
   });
 
-  it("自动填充来源：tags、rating 两行，选项为支持该类型的提供方加「无」，修改后 PATCH", async () => {
+  it("自动填充来源：没有远程提供方时只有 tags、rating 两行，选项为支持该类型的提供方加「无」，修改后 PATCH", async () => {
     const { db } = renderApp("/library");
     act(() => ui.openSettings("autofill"));
     const dialog = await screen.findByRole("dialog", { name: t.settings.sections.autofill });
@@ -135,7 +135,12 @@ describe("设置 · M2a 分区", () => {
         .getAllByRole("option")
         .map((o) => o.textContent),
     ).toEqual(["builtin:wd14", t.common.noneOption]);
-    expect(within(dialog).queryByRole("combobox", { name: /nl|items/ })).toBeNull();
+    // 没有 LLM 与区域提供方：nl、items 两行不显示
+    expect(within(dialog).getAllByRole("combobox")).toHaveLength(2);
+    expect(within(dialog).queryByRole("combobox", { name: t.settings.autofillKind.nl })).toBeNull();
+    expect(
+      within(dialog).queryByRole("combobox", { name: t.settings.autofillKind.items }),
+    ).toBeNull();
     const rec = recordRequests();
     await userEvent
       .setup()

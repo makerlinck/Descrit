@@ -9,7 +9,7 @@ let current: MockDb | null = null;
 
 export function installMockDb(opts: Partial<MockDbOptions> = {}): MockDb {
   current?.dispose();
-  const db = new MockDb({ assetCount: 300, itemDelayMs: 0, seed: 7, ...opts });
+  const db = new MockDb({ assetCount: 300, itemDelayMs: 0, seed: 7, remoteDelayMs: 40, ...opts });
   server.resetHandlers(...createHandlers(db));
   current = db;
   return db;
