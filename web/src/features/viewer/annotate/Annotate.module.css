@@ -369,6 +369,7 @@
 }
 
 .nl {
+  position: relative;
   display: block;
   width: 100%;
   height: auto;
@@ -377,6 +378,403 @@
   resize: vertical;
   line-height: var(--line-height-md);
   font-family: var(--font-en);
+  /* 镜像层在下面画链接 */
+  background: transparent;
+}
+
+/* ---------- NL 的片段链接 ---------- */
+
+.nlWrap {
+  position: relative;
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+}
+
+/* 与 textarea 同字体、同内边距、同换行；文字透明，只显示链接的下划线 */
+.nlMirror {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: var(--space-4) var(--space-5);
+  border: 0;
+  color: transparent;
+  font-family: var(--font-en);
+  font-size: var(--font-size-md);
+  line-height: var(--line-height-md);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  pointer-events: none;
+}
+
+.link {
+  text-decoration-line: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
+}
+
+.link .link {
+  text-underline-offset: 6px;
+}
+
+.linkModel {
+  text-decoration-style: solid;
+  text-decoration-color: var(--accent-default);
+}
+
+.linkSurface {
+  text-decoration-style: dotted;
+  text-decoration-color: var(--text-secondary);
+}
+
+.linkHuman {
+  text-decoration-style: double;
+  text-decoration-color: var(--state-verified);
+}
+
+.linkActive {
+  border-radius: 2px;
+  background: var(--accent-subtle);
+}
+
+.nlNotice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.linkSection {
+  margin-top: var(--space-5);
+}
+
+.linkTitle {
+  margin: 0 0 var(--space-3);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-secondary);
+}
+
+.linkList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-height: 240px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.linkRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 28px;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+}
+
+.linkRowActive {
+  background: var(--bg-hover);
+}
+
+.linkOrigin {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+.linkOrigin svg {
+  width: 14px;
+  height: 14px;
+}
+
+.linkQuote {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-en);
+}
+
+.linkArrow {
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+.linkTargets {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.linkTerm,
+.linkItem {
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 20px;
+}
+
+.linkTermMissing {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+}
+
+.linkDelete {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.linkDelete svg {
+  width: 14px;
+  height: 14px;
+}
+
+.linkDelete:hover,
+.linkDelete:focus-visible {
+  color: var(--issue-default);
+}
+
+.linkDelete:focus-visible {
+  outline: 2px solid var(--focus-ring);
+}
+
+.linkPicker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  margin: var(--space-4) 0 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+
+.linkPickerTitle {
+  float: left;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--font-weight-medium);
+}
+
+.linkPickerGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.linkPickerLegend {
+  float: left;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.linkPickerFilter {
+  height: var(--control-h-sm);
+}
+
+.linkPickerOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  max-height: 160px;
+  overflow: auto;
+}
+
+.linkPickerOption {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+
+.linkPickerError {
+  color: var(--issue-default);
+  font-size: var(--font-size-sm);
+}
+
+.linkPickerActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+/* ---------- 提议卡片（NL 与区域条目） ---------- */
+
+.proposalCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.proposalHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.proposalTitle {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+}
+
+.proposalProvider {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.gateRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.gateLabel,
+.proposalSub {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.proposalDiff {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.gate {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  font-size: var(--font-size-xs);
+  line-height: 18px;
+}
+
+.gate svg {
+  width: 12px;
+  height: 12px;
+}
+
+.gateFailed {
+  border-color: var(--issue-default);
+  color: var(--issue-default);
+}
+
+.gateChecks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.proposalStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-5);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.proposalNl {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  font-family: var(--font-en);
+  line-height: var(--line-height-md);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.diffDel {
+  background: var(--diff-remove-bg);
+  color: var(--diff-remove);
+  text-decoration: line-through;
+}
+
+.diffIns {
+  background: var(--diff-add-bg);
+  color: var(--diff-add);
+  text-decoration: none;
+  border-bottom: 1px solid var(--diff-add);
+}
+
+.outside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+
+.outsideTitle {
+  color: var(--text-secondary);
+}
+
+.outsideList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.outsideTerm {
+  margin-right: var(--space-3);
+  font-family: var(--font-mono);
+}
+
+.outsideReason {
+  color: var(--text-secondary);
+  font-family: var(--font-en);
+}
+
+.proposalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
 }
 
 /* 区域条目 */
@@ -671,6 +1069,12 @@
   stroke: var(--accent-default);
   stroke-width: 2;
   fill: rgb(78 141 245 / 0.06);
+}
+
+.itemHighlighted .itemRect {
+  stroke-width: 3;
+  stroke-dasharray: none;
+  fill: rgb(78 141 245 / 0.12);
 }
 
 .itemTag {

@@ -5497,6 +5497,95 @@ export class MockDb {
     };
   }
 
+  /**
+   * 测试用：直接加入一个待审的 nl 或 items 提议（替换同一提供方同类的待审提议），推送 proposals.changed。
+   * 返回 proposal_id
+   */
+  injectProposal(
+    assetId: string,
+    p:
+      | {
+          kind: "nl";
+          provider: string;
+          nl: string;
+          links: NlLink[];
+          signals?: Partial<NlSignals>;
+        }
+      | {
+          kind: "items";
+          provider: string;
+          entries: {
+            item: BaselineItem;
+            query: { kind: RegionQueryKind; text: string };
+            score: number | null;
+          }[];
+          signals?: Partial<ItemsSignals>;
+        },
+  ): string {
+    const row = this.requireRow(assetId);
+    const now = Date.now();
+    const entries: EntryRow[] =
+      p.kind === "nl"
+        ? [
+            {
+              key: nlKey(p.nl),
+              op: "set",
+              confidence: null,
+              nl: p.nl,
+              nlLinks: structuredClone(p.links),
+              resolution: "open",
+            },
+          ]
+        : p.entries.map((e) => ({
+            key: `add:${e.item.id}`,
+            op: "add",
+            confidence: null,
+            item: structuredClone(e.item),
+            query: { ...e.query },
+            score: e.score,
+            resolution: "open",
+          }));
+    const signals: NlSignals | ItemsSignals =
+      p.kind === "nl"
+        ? {
+            links_total: p.links.filter((l) => l.origin === "model").length,
+            links_dropped: { unaligned: 0, unresolved: 0, crossing: 0 },
+            reference_terms: [],
+            covered_terms: [],
+            gate: { passed: true, checks: [] },
+            base_nl_empty: row.baseline.content.nl === null,
+            disagreements_outside_base: [],
+            ...p.signals,
+          }
+        : {
+            queries: [],
+            truncated_queries: 0,
+            not_located: [],
+            dropped_boxes: 0,
+            dropped_results: 0,
+            ...p.signals,
+          };
+    this.supersede(row, p.provider, p.kind);
+    const id = this.newUlid(now);
+    this.addProposal(row, {
+      id,
+      assetId,
+      kind: p.kind,
+      provider: p.provider,
+      providerVersion: "test@-",
+      paramsHash: "{}",
+      status: "pending",
+      baseRevision: row.baseline.revision,
+      entries,
+      scores: null,
+      signals,
+      createdAt: now,
+    });
+    this.syncAssetIssues([row]);
+    this.emit({ type: "proposals.changed", asset_ids: [assetId] });
+    return id;
+  }
+
   /** 测试用：运行库变为可用（例如在配置中指定了运行库），推送 settings.changed */
   setRuntimeAvailable() {
     this.runtime = this.initialRuntime("available");

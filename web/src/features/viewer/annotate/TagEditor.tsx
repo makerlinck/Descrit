@@ -43,7 +43,13 @@ import s from "./Annotate.module.css";
 import { TermInput, type TermInputHandle } from "./TermInput";
 
 type ChipModel =
-  | { key: string; kind: "base"; look: TermLook; linked: boolean; remove: DraftEntry | null }
+  | {
+      key: string;
+      kind: "base";
+      look: TermLook;
+      linked: boolean;
+      remove: (DraftEntry & { kind: "tags" }) | null;
+    }
   | { key: string; kind: "add"; look: TermLook; entry: DraftEntry & { kind: "tags" } };
 
 /** 把基准中的一个词条换成另一个，保持原位置（替代词条已存在时去掉原词条）；条目关联同样处理 */

@@ -42,10 +42,14 @@ export function tagsProposal(db: MockDb, assetId: string): TagsProposal {
   return p;
 }
 
-/** 以标注模式打开单图视图，等到面板出现 */
-export async function openAnnotate(assetId: string, opts: Partial<MockDbOptions> = {}) {
+/** 以标注模式打开单图视图，等到面板出现；setup 在渲染之前修改 MockDb */
+export async function openAnnotate(
+  assetId: string,
+  opts: Partial<MockDbOptions> = {},
+  setup?: (db: MockDb) => void,
+) {
   localStorage.setItem("descrit.viewerMode", "annotate");
-  const r = renderApp(`/library?asset=${assetId}`, { ...BASE_OPTS, ...opts });
+  const r = renderApp(`/library?asset=${assetId}`, { ...BASE_OPTS, ...opts }, setup);
   await screen.findByRole("button", { name: new RegExp(`^${t.review.verify}`) });
   const viewer = await screen.findByRole("dialog", { name: r.db.getAsset(assetId).title });
   await waitFor(() => expect(viewer.contains(document.activeElement)).toBe(true));

@@ -4,7 +4,7 @@ import { render } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { createQueryClient, routes } from "../App";
 import { setCurrentRouter } from "../lib/currentLocation";
-import type { MockDbOptions } from "../mocks/db";
+import type { MockDb, MockDbOptions } from "../mocks/db";
 import { installMockDb, server } from "../mocks/node";
 
 export interface RecordedRequest {
@@ -15,8 +15,14 @@ export interface RecordedRequest {
   body: unknown;
 }
 
-export function renderApp(path = "/library", dbOpts: Partial<MockDbOptions> = {}) {
+/** setup 在渲染之前修改 MockDb（例如预置基准内容或提议） */
+export function renderApp(
+  path = "/library",
+  dbOpts: Partial<MockDbOptions> = {},
+  setup?: (db: MockDb) => void,
+) {
   const db = installMockDb(dbOpts);
+  setup?.(db);
   const queryClient = createQueryClient();
   const router = createMemoryRouter(routes, { initialEntries: [path] });
   // 同 App：写地址栏时读取这个路由的当前地址（测试结束时取消登记）

@@ -53,3 +53,74 @@ export function conflictDiff(server: BaselineContent, local: BaselineContent): C
       sOnly + lOnly + changed === 0,
   };
 }
+
+export type WordDiffPart = { op: "keep" | "add" | "remove"; text: string };
+
+/** 按词的差异的上限：去掉公共的首尾之后，两边词数之积超过它时中间整段替换 */
+const WORD_DIFF_CELLS = 2_000_000;
+
+/**
+ * 两段文字按词（连同其后的空白）的差异：先去掉公共的开头与结尾，中间求最长公共子序列；删除在前、
+ * 加入在后；相邻的同类片段合并。保留的片段用新文字中的写法。中间部分过长时退化为整段删除与加入。
+ */
+export function wordDiff(from: string, to: string): WordDiffPart[] {
+  const split = (s: string) => s.match(/\S+\s*|\s+/g) ?? [];
+  const a = split(from);
+  const b = split(to);
+  // 比较时忽略词后的空白
+  const ka = a.map((x) => x.trimEnd());
+  const kb = b.map((x) => x.trimEnd());
+  const parts: WordDiffPart[] = [];
+  const push = (op: WordDiffPart["op"], text: string) => {
+    if (!text) return;
+    const last = parts[parts.length - 1];
+    if (last && last.op === op) last.text += text;
+    else parts.push({ op, text });
+  };
+  let pre = 0;
+  while (pre < a.length && pre < b.length && ka[pre] === kb[pre]) pre += 1;
+  let suf = 0;
+  while (
+    suf < a.length - pre &&
+    suf < b.length - pre &&
+    ka[a.length - 1 - suf] === kb[b.length - 1 - suf]
+  ) {
+    suf += 1;
+  }
+  push("keep", b.slice(0, pre).join(""));
+  const n = a.length - pre - suf;
+  const m = b.length - pre - suf;
+  if (n * m > WORD_DIFF_CELLS) {
+    push("remove", a.slice(pre, pre + n).join(""));
+    push("add", b.slice(pre, pre + m).join(""));
+  } else {
+    // lcs[i][j]：a 中间部分从 i 起与 b 中间部分从 j 起的最长公共子序列长度
+    const w = m + 1;
+    const lcs = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        lcs[i * w + j] =
+          ka[pre + i] === kb[pre + j]
+            ? (lcs[(i + 1) * w + j + 1] ?? 0) + 1
+            : Math.max(lcs[(i + 1) * w + j] ?? 0, lcs[i * w + j + 1] ?? 0);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && ka[pre + i] === kb[pre + j]) {
+        push("keep", b[pre + j] ?? "");
+        i += 1;
+        j += 1;
+      } else if (j >= m || (i < n && (lcs[(i + 1) * w + j] ?? 0) >= (lcs[i * w + j + 1] ?? 0))) {
+        push("remove", a[pre + i] ?? "");
+        i += 1;
+      } else {
+        push("add", b[pre + j] ?? "");
+        j += 1;
+      }
+    }
+  }
+  push("keep", b.slice(b.length - suf).join(""));
+  return parts;
+}

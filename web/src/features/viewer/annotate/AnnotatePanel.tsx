@@ -2,7 +2,7 @@
 // 冲突横幅，词条区、NL 区、区域条目列表、分级。
 import { CircleAlert } from "lucide-react";
 import { type Ref, useMemo, useState } from "react";
-import type { Baseline, BaselineItem, Proposal, TermBrief } from "../../../api/types";
+import type { Baseline, BaselineItem, NlProposal, Proposal, TermBrief } from "../../../api/types";
 import { Button, cx } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import type { Size } from "../../../lib/bbox";
@@ -13,13 +13,17 @@ import {
   type Draft,
   type DraftEntry,
   edit,
+  editFrom,
+  editQuiet,
   rejectEntry,
+  undo,
   visibleEntries,
 } from "../../../lib/draft";
 import { modLabel } from "../../../lib/keys";
 import { lookTerm } from "../../../lib/termCache";
 import s from "./Annotate.module.css";
-import { ItemList, NlEditor, RatingControl } from "./AnnotateSections";
+import { ItemList, RatingControl } from "./AnnotateSections";
+import { NlEditor, NlProposalCard } from "./NlSection";
 import { TagEditor } from "./TagEditor";
 import type { TermInputHandle } from "./TermInput";
 
@@ -163,6 +167,7 @@ export function AnnotatePanel({
   onConflictReload,
   onConflictResubmit,
   onEscape,
+  onHighlightItem,
   inputHandle,
 }: {
   baseline: Baseline;
@@ -182,12 +187,15 @@ export function AnnotatePanel({
   onConflictReload: () => void;
   onConflictResubmit: () => void;
   onEscape: () => void;
+  /** 片段链接指向的条目（悬停或聚焦链接时在画布上高亮） */
+  onHighlightItem: (id: string | null) => void;
   inputHandle: Ref<TermInputHandle>;
 }) {
   const visible = useMemo(() => visibleEntries(draft, proposals), [draft, proposals]);
   const ratingEntry =
     (visible.find((e) => e.kind === "rating") as (DraftEntry & { kind: "rating" }) | undefined) ??
     null;
+  const nlEntries = visible.filter((e): e is DraftEntry & { kind: "nl" } => e.kind === "nl");
   const terms = useMemo(
     () => new Map(baseline.terms.map((x) => [x.name, x] as const)),
     [baseline.terms],
@@ -249,11 +257,50 @@ export function AnnotatePanel({
           onEscape={onEscape}
           inputHandle={inputHandle}
         />
+        {nlEntries.map((e) => (
+          <NlProposalCard
+            key={`${e.proposalId}:${e.entry.key}`}
+            entry={e}
+            proposal={
+              (proposals.find((p) => p.proposal_id === e.proposalId && p.kind === "nl") as
+                | NlProposal
+                | undefined) ?? null
+            }
+            current={draft.content.nl}
+            terms={terms}
+            onAccept={() => onDraft((d) => acceptEntry(d, e))}
+            onReject={() => onDraft((d) => rejectEntry(d, e))}
+          />
+        ))}
         <NlEditor
           value={draft.content.nl ?? ""}
-          onChange={(v) =>
-            onDraft((d) => edit(d, { content: { ...d.content, nl: v === "" ? null : v } }, "nl"))
+          links={draft.content.nl_links}
+          tags={draft.content.tags}
+          items={items}
+          terms={terms}
+          onText={(v, links) =>
+            onDraft((d) => editQuiet(d, { ...d.content, nl: v === "" ? null : v, nl_links: links }))
           }
+          onEdit={(v, links, dropped, before) =>
+            onDraft((d) =>
+              editFrom(
+                d,
+                {
+                  ...d.content,
+                  nl: before.text === "" ? null : before.text,
+                  nl_links: [...before.links],
+                },
+                { ...d.content, nl: v === "" ? null : v, nl_links: links },
+                // 有链接失效的一步单独撤销
+                dropped > 0 ? undefined : "nl",
+              ),
+            )
+          }
+          onLinks={(links) =>
+            onDraft((d) => edit(d, { content: { ...d.content, nl_links: links } }))
+          }
+          onUndo={() => onDraft(undo)}
+          onHighlightItem={onHighlightItem}
           onEscape={onEscape}
         />
         <ItemList

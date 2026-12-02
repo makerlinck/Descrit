@@ -1,5 +1,6 @@
-// 标注模式的本地草稿：每个打开的资源一份 { baseRevision, content, rejects, undo 栈 }。
+// 标注模式的本地草稿：每个打开的资源一份 { baseRevision, content, rejects, accepts, undo 栈 }。
 // 接受条目 = 修改本地内容；拒绝条目 = 记入 rejects；提交时发送完整 content 与 rejects，接受由内容推出。
+// 例外：接受 nl 提议之后又编辑了 NL，内容不再等于提议，所以接受时另记入 accepts，提交时作为 accept 发送。
 // 这里只有纯函数与一个很小的外部存储（模式切换、组件重新挂载时草稿保留）。
 import { useSyncExternalStore } from "react";
 import type {
@@ -8,7 +9,10 @@ import type {
   BaselineItem,
   BaselineSaveDraft,
   BaselineVerify,
+  ItemProposalEntry,
+  NlProposalEntry,
   Proposal,
+  ProposalAcceptance,
   ProposalRejection,
   Rating,
   TagProposalEntry,
@@ -17,9 +21,12 @@ import { effectiveLinks, normalizedLinks, trimLinks } from "./nlLinks";
 
 export const UNDO_LIMIT = 100;
 
+type KeyMap = ReadonlyMap<string, ReadonlySet<string>>;
+
 interface Snapshot {
   content: BaselineContent;
-  rejects: ReadonlyMap<string, ReadonlySet<string>>;
+  rejects: KeyMap;
+  accepts: KeyMap;
   /** 合并连续的同类修改（例如 NL 的逐字输入）为一步撤销 */
   coalesce?: string;
   at?: number;
@@ -33,7 +40,9 @@ export interface Draft {
   base: BaselineContent;
   content: BaselineContent;
   /** proposal_id → 拒绝的条目 key */
-  rejects: ReadonlyMap<string, ReadonlySet<string>>;
+  rejects: KeyMap;
+  /** proposal_id → 显式接受的 nl 条目 key（接受之后再编辑 NL 也算接受） */
+  accepts: KeyMap;
   undo: Snapshot[];
   redo: Snapshot[];
   /** 服务端已有更新的修订：409 revision_conflict，或收到 baseline.changed 时有未保存修改 */
@@ -47,6 +56,7 @@ export function createDraft(b: Baseline): Draft {
     base: b.content,
     content: b.content,
     rejects: new Map(),
+    accepts: new Map(),
     undo: [],
     redo: [],
     conflict: null,
@@ -96,15 +106,15 @@ export function sameContent(a: BaselineContent, b: BaselineContent): boolean {
   );
 }
 
-/** 有未保存修改：本地内容与服务端不同，或有拒绝 */
+/** 有未保存修改：本地内容与服务端不同，或有拒绝、显式接受 */
 export function isDirty(d: Draft): boolean {
-  return d.rejects.size > 0 || !sameContent(d.content, d.base);
+  return d.rejects.size > 0 || d.accepts.size > 0 || !sameContent(d.content, d.base);
 }
 
 // ---------- 修改与撤销 ----------
 
 function snapshot(d: Draft, coalesce?: string): Snapshot {
-  return { content: d.content, rejects: d.rejects, coalesce, at: Date.now() };
+  return { content: d.content, rejects: d.rejects, accepts: d.accepts, coalesce, at: Date.now() };
 }
 
 /**
@@ -112,12 +122,13 @@ function snapshot(d: Draft, coalesce?: string): Snapshot {
  */
 export function edit(
   d: Draft,
-  next: { content?: BaselineContent; rejects?: ReadonlyMap<string, ReadonlySet<string>> },
+  next: { content?: BaselineContent; rejects?: KeyMap; accepts?: KeyMap },
   coalesce?: string,
 ): Draft {
   const content = next.content ?? d.content;
   const rejects = next.rejects ?? d.rejects;
-  if (content === d.content && rejects === d.rejects) return d;
+  const accepts = next.accepts ?? d.accepts;
+  if (content === d.content && rejects === d.rejects && accepts === d.accepts) return d;
   const top = d.undo[d.undo.length - 1];
   const merge =
     coalesce !== undefined &&
@@ -127,7 +138,28 @@ export function edit(
   const undo = merge
     ? [...d.undo.slice(0, -1), { ...top, at: Date.now() }]
     : [...d.undo, snapshot(d, coalesce)].slice(-UNDO_LIMIT);
-  return { ...d, content, rejects, undo, redo: [] };
+  return { ...d, content, rejects, accepts, undo, redo: [] };
+}
+
+/**
+ * 不记撤销步的修改：输入法组合期间的中间文字（连同随之平移的链接，保持一致）。
+ * 组合结束时用 editFrom 把整个组合记为一步。
+ */
+export function editQuiet(d: Draft, content: BaselineContent): Draft {
+  return content === d.content ? d : { ...d, content };
+}
+
+/**
+ * 从 before 到 content 记为一步撤销，中间经过的 editQuiet 不留痕迹：撤销回到 before。
+ * coalesce 同 edit。
+ */
+export function editFrom(
+  d: Draft,
+  before: BaselineContent,
+  content: BaselineContent,
+  coalesce?: string,
+): Draft {
+  return edit({ ...d, content: before }, { content }, coalesce);
 }
 
 export function undo(d: Draft): Draft {
@@ -137,6 +169,7 @@ export function undo(d: Draft): Draft {
     ...d,
     content: prev.content,
     rejects: prev.rejects,
+    accepts: prev.accepts,
     undo: d.undo.slice(0, -1),
     redo: [...d.redo, snapshot(d)],
   };
@@ -149,6 +182,7 @@ export function redo(d: Draft): Draft {
     ...d,
     content: next.content,
     rejects: next.rejects,
+    accepts: next.accepts,
     redo: d.redo.slice(0, -1),
     undo: [...d.undo, snapshot(d)],
   };
@@ -204,15 +238,24 @@ export type DraftEntry =
       proposalId: string;
       kind: "rating";
       entry: { key: string; rating: Rating; confidence: number };
-    };
+    }
+  | { proposalId: string; kind: "nl"; provider: string; entry: NlProposalEntry }
+  | { proposalId: string; kind: "items"; provider: string; entry: ItemProposalEntry };
 
+/** 条目被本地内容满足（与服务端的判断一致；nl 的显式接受另见 accepts） */
 export function entrySatisfied(e: DraftEntry, c: BaselineContent): boolean {
   if (e.kind === "rating") return c.rating === e.entry.rating;
+  if (e.kind === "nl") return text(c.nl) === text(e.entry.nl);
+  if (e.kind === "items") return c.items.some((it) => it.id === e.entry.item.id);
   return e.entry.op === "add" ? c.tags.includes(e.entry.tag) : !c.tags.includes(e.entry.tag);
 }
 
+function has(map: KeyMap, e: DraftEntry): boolean {
+  return map.get(e.proposalId)?.has(e.entry.key) ?? false;
+}
+
 function isRejected(d: Draft, e: DraftEntry): boolean {
-  return d.rejects.get(e.proposalId)?.has(e.entry.key) ?? false;
+  return has(d.rejects, e);
 }
 
 /** 待审提议中的 open 条目 */
@@ -235,6 +278,18 @@ export function openEntries(proposals: readonly Proposal[]): DraftEntry[] {
           });
         }
       }
+    } else if (p.kind === "nl") {
+      for (const e of p.entries) {
+        if (e.resolution === "open") {
+          out.push({ proposalId: p.proposal_id, kind: "nl", provider: p.provider, entry: e });
+        }
+      }
+    } else if (p.kind === "items") {
+      for (const e of p.entries) {
+        if (e.resolution === "open") {
+          out.push({ proposalId: p.proposal_id, kind: "items", provider: p.provider, entry: e });
+        }
+      }
     }
   }
   return out;
@@ -245,7 +300,9 @@ export function openEntries(proposals: readonly Proposal[]): DraftEntry[] {
  * 按基准词条显示，不计入 diff 摘要与待审条目数。
  */
 export function visibleEntries(d: Draft, proposals: readonly Proposal[]): DraftEntry[] {
-  return openEntries(proposals).filter((e) => !entrySatisfied(e, d.content) && !isRejected(d, e));
+  return openEntries(proposals).filter(
+    (e) => !entrySatisfied(e, d.content) && !isRejected(d, e) && !has(d.accepts, e),
+  );
 }
 
 export function diffSummary(entries: readonly DraftEntry[]): { add: number; remove: number } {
@@ -262,16 +319,18 @@ export function diffSummary(entries: readonly DraftEntry[]): { add: number; remo
 function applyEntry(c: BaselineContent, e: DraftEntry): BaselineContent {
   if (e.kind === "rating")
     return c.rating === e.entry.rating ? c : { ...c, rating: e.entry.rating };
+  if (e.kind === "nl") return { ...c, nl: e.entry.nl, nl_links: e.entry.nl_links };
+  if (e.kind === "items") {
+    if (c.items.some((it) => it.id === e.entry.item.id)) return c;
+    return { ...c, items: [...c.items, e.entry.item] };
+  }
   return e.entry.op === "add" ? addTags(c, [e.entry.tag]) : removeTag(c, e.entry.tag);
 }
 
-function withoutReject(
-  rejects: ReadonlyMap<string, ReadonlySet<string>>,
-  e: DraftEntry,
-): ReadonlyMap<string, ReadonlySet<string>> {
-  const set = rejects.get(e.proposalId);
-  if (!set?.has(e.entry.key)) return rejects;
-  const next = new Map(rejects);
+function withoutKey(map: KeyMap, e: DraftEntry): KeyMap {
+  const set = map.get(e.proposalId);
+  if (!set?.has(e.entry.key)) return map;
+  const next = new Map(map);
   const keys = new Set(set);
   keys.delete(e.entry.key);
   if (keys.size === 0) next.delete(e.proposalId);
@@ -279,35 +338,53 @@ function withoutReject(
   return next;
 }
 
-/** 接受一条：add 追加到 tags 末尾，set 设置分级，remove 从 tags 与条目关联中移除 */
+function withKey(map: KeyMap, e: DraftEntry): KeyMap {
+  if (has(map, e)) return map;
+  const next = new Map(map);
+  next.set(e.proposalId, new Set([...(map.get(e.proposalId) ?? []), e.entry.key]));
+  return next;
+}
+
+/**
+ * 接受一条：add 追加到 tags 末尾，set 设置分级，remove 从 tags 与条目关联中移除；nl 用提议的 NL 与链接
+ * 替换草稿中的，并记入 accepts（之后再编辑也算接受）；区域条目追加到 items。
+ * accepts 只记 nl：草稿中的 NL 只能来自一条提议，接受新的一条时撤销先前的接受（那一条回到待审）。
+ */
 export function acceptEntry(d: Draft, e: DraftEntry): Draft {
-  return edit(d, { content: applyEntry(d.content, e), rejects: withoutReject(d.rejects, e) });
+  return edit(d, {
+    content: applyEntry(d.content, e),
+    rejects: withoutKey(d.rejects, e),
+    accepts: e.kind === "nl" ? new Map([[e.proposalId, new Set([e.entry.key])]]) : d.accepts,
+  });
 }
 
 export function rejectEntry(d: Draft, e: DraftEntry): Draft {
-  const rejects = new Map(d.rejects);
-  const keys = new Set(rejects.get(e.proposalId) ?? []);
-  keys.add(e.entry.key);
-  rejects.set(e.proposalId, keys);
-  return edit(d, { rejects });
+  return edit(d, { rejects: withKey(d.rejects, e), accepts: withoutKey(d.accepts, e) });
 }
 
-/** 全部接受：全部待审提议中显示的条目（加入按置信度降序追加），一步撤销 */
+/** 「全部接受」与「全部拒绝」只作用于词条与分级（NL 与区域条目逐条处理） */
+function bulkEntries(d: Draft, proposals: readonly Proposal[]): DraftEntry[] {
+  return visibleEntries(d, proposals).filter((e) => e.kind === "tags" || e.kind === "rating");
+}
+
+/** 全部接受：全部待审提议中显示的词条与分级条目（加入按置信度降序追加），一步撤销 */
 export function acceptAll(d: Draft, proposals: readonly Proposal[]): Draft {
-  const entries = visibleEntries(d, proposals);
+  const entries = bulkEntries(d, proposals);
   if (entries.length === 0) return d;
-  const sorted = [...entries].sort((a, b) => (b.entry.confidence ?? 0) - (a.entry.confidence ?? 0));
+  const conf = (e: DraftEntry) =>
+    e.kind === "tags" || e.kind === "rating" ? (e.entry.confidence ?? 0) : 0;
+  const sorted = [...entries].sort((a, b) => conf(b) - conf(a));
   let content = d.content;
   let rejects = d.rejects;
   for (const e of sorted) {
     content = applyEntry(content, e);
-    rejects = withoutReject(rejects, e);
+    rejects = withoutKey(rejects, e);
   }
   return edit(d, { content, rejects });
 }
 
 export function rejectAll(d: Draft, proposals: readonly Proposal[]): Draft {
-  const entries = visibleEntries(d, proposals);
+  const entries = bulkEntries(d, proposals);
   if (entries.length === 0) return d;
   const rejects = new Map(d.rejects);
   for (const e of entries) {
@@ -320,7 +397,7 @@ export function rejectAll(d: Draft, proposals: readonly Proposal[]): Draft {
 
 /**
  * 提交请求体。拒绝中已被本地内容满足的条目不发送（用户之后又自己加上了同一个词条：按接受处理，
- * 否则服务端会以 400 拒绝）；rating 的拒绝同理。
+ * 否则服务端会以 400 拒绝）；rating 的拒绝同理。显式接受的 nl 条目只在 NL 不为空、仍是 open 时发送。
  */
 export function commitBody(
   d: Draft,
@@ -341,14 +418,30 @@ export function commitBody(
   }
   const c = d.content;
   const nl = c.nl === null ? null : c.nl.trim() || null;
+  const accept: ProposalAcceptance[] = [];
+  if (nl !== null) {
+    for (const [proposalId, keys] of d.accepts) {
+      const list = [...keys].filter(
+        (k) =>
+          entries.get(`${proposalId}\u0000${k}`)?.kind === "nl" &&
+          !d.rejects.get(proposalId)?.has(k),
+      );
+      if (list.length > 0) accept.push({ proposal_id: proposalId, keys: list });
+    }
+  }
   const links = effectiveLinks(
     c.nl_links,
     c.tags,
     c.items.map((it) => it.id),
   );
   const content: BaselineContent = { ...c, nl, nl_links: trimLinks(c.nl, links) };
-  const body = { action, expected_revision: expectedRevision, content };
-  return reject.length > 0 ? { ...body, reject } : body;
+  return {
+    action,
+    expected_revision: expectedRevision,
+    content,
+    ...(reject.length > 0 ? { reject } : {}),
+    ...(accept.length > 0 ? { accept } : {}),
+  };
 }
 
 // ---------- 与服务端同步 ----------
@@ -373,17 +466,31 @@ export function afterCommit(
   sent: Draft,
   b: Baseline,
 ): { draft: Draft; kept: boolean } {
-  if (!current || (current.content === sent.content && current.rejects === sent.rejects)) {
+  if (
+    !current ||
+    (current.content === sent.content &&
+      current.rejects === sent.rejects &&
+      current.accepts === sent.accepts)
+  ) {
     return { draft: createDraft(b), kept: false };
   }
-  const rejects = new Map<string, ReadonlySet<string>>();
-  for (const [id, keys] of current.rejects) {
-    const sentKeys = sent.rejects.get(id);
-    const left = [...keys].filter((k) => !sentKeys?.has(k));
-    if (left.length > 0) rejects.set(id, new Set(left));
-  }
+  const left = (now: KeyMap, done: KeyMap): KeyMap => {
+    const out = new Map<string, ReadonlySet<string>>();
+    for (const [id, keys] of now) {
+      const rest = [...keys].filter((k) => !done.get(id)?.has(k));
+      if (rest.length > 0) out.set(id, new Set(rest));
+    }
+    return out;
+  };
   return {
-    draft: { ...current, baseRevision: b.revision, base: b.content, rejects, conflict: null },
+    draft: {
+      ...current,
+      baseRevision: b.revision,
+      base: b.content,
+      rejects: left(current.rejects, sent.rejects),
+      accepts: left(current.accepts, sent.accepts),
+      conflict: null,
+    },
     kept: true,
   };
 }

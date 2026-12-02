@@ -220,6 +220,8 @@ export function Viewer({
   /** 离开时的未保存提示：run 继续离开，cancel 取消（被拦下的路由跳转需要复位） */
   const [leave, setLeave] = useState<{ run: () => void; cancel?: () => void } | null>(null);
   const [annotating, setAnnotating] = useState(false);
+  /** 片段链接指向的条目（悬停或聚焦链接时） */
+  const [highlightId, setHighlightId] = useState<string | null>(null);
   const cancelLeave = useCallback(() => {
     // 复位被拦下的跳转不放进状态更新函数：更新函数应当没有副作用（严格模式下会执行两次）
     leave?.cancel?.();
@@ -786,6 +788,7 @@ export function Viewer({
                         scale={scale}
                         tool={tool}
                         selectedId={selectedId}
+                        highlightId={highlightId}
                         hidden={layerHidden}
                         onSelect={setSelectedId}
                         onChangeBox={onChangeBox}
@@ -851,6 +854,7 @@ export function Viewer({
                 onConflictReload={onConflictReload}
                 onConflictResubmit={onConflictResubmit}
                 onEscape={() => root.current?.focus({ preventScroll: true })}
+                onHighlightItem={setHighlightId}
                 inputHandle={termInput}
               />
             ) : null

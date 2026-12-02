@@ -493,6 +493,34 @@ describe("运行标注 · 画面描述与区域条目", () => {
     expect(runButton(dialog)).toBeEnabled();
   });
 
+  it("画面描述：自动填充的 nl 来源正是所选模型时直接填入；换成同一来源之外的模型只待审", async () => {
+    storePrefs((p) => {
+      p.mode = "nl";
+      p.description.provider = VLM;
+    });
+    const { db, dialog, user, queryClient } = await openDialog({ seedRemote: true });
+    expect(within(dialog).queryByText(t.annotateDialog.condNl)).toBeNull();
+    db.patchSettings({ autofill: { nl: VLM } });
+    await act(() => queryClient.invalidateQueries({ queryKey: annotationKeys.settings }));
+    await waitFor(() =>
+      expect(within(dialog).getByText(t.annotateDialog.condNl)).toBeInTheDocument(),
+    );
+    expect(within(dialog).getByText(t.annotateDialog.fill)).toBeInTheDocument();
+
+    const picker = within(dialog).getByRole("combobox", { name: t.annotateDialog.provider });
+    await user.click(picker);
+    await user.click(
+      within(within(dialog).getByRole("listbox")).getByRole("option", { name: /aster\/chat-70b/ }),
+    );
+    expect(picker).toHaveTextContent("hub-remote · aster/chat-70b");
+    expect(within(dialog).queryByText(t.annotateDialog.condNl)).toBeNull();
+    expect(within(dialog).queryByText(t.annotateDialog.fill)).toBeNull();
+    // 自动填充的来源仍是原来的模型
+    expect(
+      within(dialog).getByRole("button", { name: /vlm-local · vision-7b/ }),
+    ).toBeInTheDocument();
+  });
+
   it("区域条目：固定查询、自定义查询（Enter 添加，空输入时 Backspace 移除最后一个，不重复）与框数；自动填充为该提供方时直接填入", async () => {
     storePrefs((p) => {
       p.mode = "items";

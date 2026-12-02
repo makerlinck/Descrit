@@ -45,6 +45,7 @@ export function BboxOverlay({
   scale,
   tool,
   selectedId,
+  highlightId = null,
   hidden,
   onSelect,
   onChangeBox,
@@ -56,6 +57,8 @@ export function BboxOverlay({
   scale: number;
   tool: AnnotateTool;
   selectedId: string | null;
+  /** 从别处指向的条目（例如悬停的片段链接）：加粗显示 */
+  highlightId?: string | null;
   hidden: boolean;
   onSelect: (id: string | null) => void;
   onChangeBox: (id: string, box: Box, coalesce?: string) => void;
@@ -206,9 +209,14 @@ export function BboxOverlay({
         return (
           <g
             key={it.id}
-            className={cx(s.item, isSel && s.itemSelected)}
+            className={cx(
+              s.item,
+              isSel && s.itemSelected,
+              it.id === highlightId && s.itemHighlighted,
+            )}
             data-label={it.label}
             data-item={it.id}
+            data-highlighted={it.id === highlightId || undefined}
           >
             <rect
               className={cx(s.itemRect, fixed && s.itemFixed)}

@@ -1,7 +1,6 @@
-// 标注模式面板的其余各区：NL（EN 标记，400ms 去抖检测）、区域条目列表、分级（含 rating 提议）。
+// 标注模式面板的其余各区：区域条目列表、分级（含 rating 提议）。NL 区见 NlSection。
 import { Check, SquareDashed, Trash2, X } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
-import { useNlVerdict } from "../../../api/annotation";
+import { type KeyboardEvent, useEffect, useRef } from "react";
 import {
   type BaselineItem,
   ITEM_LABELS,
@@ -10,67 +9,12 @@ import {
   type Rating,
 } from "../../../api/types";
 import { chipStyles } from "../../../components/TermChip";
-import { Button, cx, Kbd, uiStyles as u } from "../../../components/ui";
+import { Button, cx, Kbd } from "../../../components/ui";
 import { t } from "../../../i18n/zh";
 import { fullBox, isFixedLabel, type Size } from "../../../lib/bbox";
 import type { DraftEntry } from "../../../lib/draft";
 import { formatCount } from "../../../lib/format";
 import s from "./Annotate.module.css";
-
-export const NL_DEBOUNCE_MS = 400;
-
-export function NlEditor({
-  value,
-  onChange,
-  onEscape,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  onEscape: () => void;
-}) {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const id = setTimeout(() => setDebounced(value), NL_DEBOUNCE_MS);
-    return () => clearTimeout(id);
-  }, [value]);
-  const verdict = useNlVerdict(debounced.trim());
-  const v = debounced.trim() ? verdict.data : undefined;
-  return (
-    <section className={s.section} aria-labelledby="annotate-nl-title">
-      <header className={s.sectionHeader}>
-        <h3 id="annotate-nl-title" className={s.sectionTitle}>
-          {t.review.nl}
-        </h3>
-        <span
-          className={cx(s.enBadge, v === "not_english" && s.enBadgeWarn)}
-          role="img"
-          aria-label={`${t.review.en} · ${v ? t.nlVerdict[v] : t.nlVerdict.undetermined}`}
-          title={v ? t.nlVerdict[v] : undefined}
-          data-verdict={v ?? "none"}
-        >
-          {t.review.en}
-          {v === "english" ? <Check /> : v === "not_english" ? <X /> : null}
-        </span>
-      </header>
-      <textarea
-        className={cx(u.input, s.nl)}
-        aria-label={t.review.nlInput}
-        value={value}
-        rows={4}
-        maxLength={10000}
-        spellCheck={false}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            onEscape();
-          }
-        }}
-      />
-    </section>
-  );
-}
 
 function ItemRow({
   item,
