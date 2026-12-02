@@ -453,6 +453,7 @@ CREATE TABLE annotation_call_replacements (
   replaced_by    TEXT NOT NULL,              -- 替换它的记录所属的任务（之后再被替换时改为最新的）
   PRIMARY KEY (job_id, item_key, step)
 );
+CREATE INDEX annotation_call_replacements_asset ON annotation_call_replacements (asset_id, step);
 ```
 
 ## 7. 安全
