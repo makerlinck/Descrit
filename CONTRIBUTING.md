@@ -33,13 +33,16 @@ design/               品牌与视觉稿
 
 ## 检查命令
 
-两边都必须在提交前通过：
+以下检查都必须在提交前通过：
 
 ```bash
-# 后端
+# 契约
+uvx --from openapi-spec-validator openapi-spec-validator contracts/openapi.yaml
+
+# 后端（--locked：Cargo.lock 必须已与各 Cargo.toml 同步并入库）
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # 前端（在 web/ 下）
 npm ci
@@ -48,6 +51,8 @@ npm run check        # biome 检查 + tsc --noEmit
 npm test             # vitest
 npm run build
 ```
+
+GitHub Actions（`.github/workflows/ci.yml`）在推送到 `main` 与每个 PR 上运行同样的检查：契约校验、后端在 Linux / Windows（MSVC）/ macOS 三个平台、前端在 Linux。
 
 ## 规则
 
