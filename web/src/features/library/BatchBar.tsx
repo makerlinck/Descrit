@@ -17,7 +17,7 @@ import { useDatasets } from "../../api/datasets";
 import { useCollections } from "../../api/hooks";
 import type { Collection } from "../../api/types";
 import { Popover } from "../../components/Popover";
-import { Button, uiStyles as u } from "../../components/ui";
+import { Button, cx, uiStyles as u } from "../../components/ui";
 import { t } from "../../i18n/zh";
 import { formatCount } from "../../lib/format";
 import s from "./BatchBar.module.css";
@@ -45,7 +45,7 @@ function DatasetMenu({ onPick }: { onPick: (datasetId: string, name: string) => 
   const list = useDatasets(["active"]);
   const items = list.data?.pages.flatMap((p) => p.items) ?? [];
   return (
-    <div className={s.menu} role="menu">
+    <div className={cx(u.menu, s.menu)} role="menu">
       {items.map((d) => (
         <button
           key={d.dataset_id}
@@ -151,7 +151,7 @@ export function BatchBar({
             placement="top-start"
             label={t.selection.addToCollection}
           >
-            <div className={s.menu} role="menu">
+            <div className={cx(u.menu, s.menu)} role="menu">
               {options.map(({ c, depth }) => (
                 <button
                   key={c.collection_id}

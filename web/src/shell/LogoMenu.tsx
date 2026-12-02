@@ -5,7 +5,7 @@ import { useNavigate } from "react-router";
 import { useMeta, useQueueJobs } from "../api/hooks";
 import { LogoMark, Wordmark } from "../components/Logo";
 import { Popover } from "../components/Popover";
-import { uiStyles as u } from "../components/ui";
+import { cx, uiStyles as u } from "../components/ui";
 import { t } from "../i18n/zh";
 import { groupJobs, queueSummary } from "../lib/jobGroups";
 import s from "./LogoMenu.module.css";
@@ -41,7 +41,7 @@ export function LogoMenu() {
         <ChevronDown className={s.chevron} aria-hidden="true" />
       </button>
       <Popover anchor={anchor} open={open} onClose={() => setOpen(false)} label={t.shell.logoMenu}>
-        <div className={s.menu} role="menu">
+        <div className={cx(u.menu, s.menu)} role="menu">
           <div className={s.header}>
             <LogoMark size={20} />
             <div className={s.headerText}>

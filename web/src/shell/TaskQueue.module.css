@@ -22,10 +22,6 @@
   color: var(--text-secondary);
 }
 
-.spinning {
-  composes: spin from "../components/ui.module.css";
-}
-
 .indicatorText {
   white-space: nowrap;
 }

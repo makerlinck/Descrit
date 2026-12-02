@@ -44,8 +44,8 @@
   margin: 0 var(--space-2);
 }
 
+/* 与 ui 的 menu 一起使用（min-width 覆盖它的值） */
 .menu {
-  composes: menu from "../../components/ui.module.css";
   max-height: 360px;
   overflow-y: auto;
   min-width: 240px;

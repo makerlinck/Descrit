@@ -19,7 +19,7 @@ import { useClearFinishedJobs, useJobAction, useQueueJobs, useRemoveJob } from "
 import type { Job } from "../api/types";
 import { Popover } from "../components/Popover";
 import { showToast } from "../components/toast";
-import { Button, cx, ProgressBar } from "../components/ui";
+import { Button, cx, ProgressBar, uiStyles as u } from "../components/ui";
 import {
   errorLabel,
   formatEta,
@@ -242,7 +242,7 @@ export function TaskQueue() {
         aria-haspopup="dialog"
         onClick={() => setOpen((v) => !v)}
       >
-        <LoaderCircle className={cx(s.indicatorIcon, busy && s.spinning)} aria-hidden="true" />
+        <LoaderCircle className={cx(s.indicatorIcon, busy && u.spin)} aria-hidden="true" />
         {busy ? (
           <>
             <span className={s.indicatorText}>{t.taskQueue.running(summary.running)}</span>
