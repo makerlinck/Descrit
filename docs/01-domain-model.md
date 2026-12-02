@@ -385,9 +385,9 @@ CREATE TABLE proposals (
   asset_id      TEXT NOT NULL REFERENCES assets(asset_id),
   provider      TEXT NOT NULL,              -- 'builtin:wd14' / 'llm:<提供方>/<模型 key>' / 'region:<提供方>' / 'plugin:<id>' / 'source:<source_id>'；替代按 (asset_id, provider, kind)
   provider_version TEXT NOT NULL,           -- 'wd-vit-tagger-v3@<模型sha 前 12 位>' / '<模型>@<revision 或 ->' / '<ver>#<hash>'
-  params_hash   TEXT NOT NULL,              -- 阈值、prompt 版本、查询配置等
+  params_hash   TEXT NOT NULL,              -- 阈值、提示词（固定部分的版本与正文的哈希）、查询配置等
   kind          TEXT NOT NULL CHECK (kind IN ('tags','nl','items','rating')),
-  payload_json  TEXT NOT NULL,              -- 提供方输出与运行元数据：tags 带置信度；nl 与 items 带信号、发送的图像尺寸、用量与耗时
+  payload_json  TEXT NOT NULL,              -- 提供方输出与运行元数据：tags 带置信度；nl 与 items 带信号、发送的图像尺寸、用量与耗时；nl 另带所用的提示词
   entries_json  TEXT NOT NULL,              -- 相对 base_revision 的条目（add / remove / set ……），各自带处理结果
   open_entries  INTEGER NOT NULL,           -- 尚未处理的条目数
   base_revision INTEGER,                    -- 生成时对应的基准修订
@@ -421,7 +421,8 @@ CREATE TABLE measurements (
 
 - 区域条目的 id 是确定性的：`"it_" + base36(sha256(provider_version | label | 查询文字 | 按 1/200 量化的 bbox))` 的前 12 位，与基准中内容不同的条目同名时追加序号重新生成。同一模型与参数再次运行时，被拒绝过的框得到同一个 id，所以不再提出；
 - NL 与区域条目的提议中，链接与条目的词条可以不在当前基准中（例如同一次运行中仍在待审的词条）；接受时按草稿中的 tags 与 items 过滤；
-- `nl` 与 `items` 提议的 payload 还带信号：丢弃的链接数、门槛的逐项结果、没有定位到的词条、丢弃的框等，只用于显示与是否自动填入的判断（02 §4.2）。
+- `nl` 与 `items` 提议的 payload 还带信号：丢弃的链接数、门槛的逐项结果、没有定位到的词条、丢弃的框等，只用于显示与是否自动填入的判断（02 §4.2）；
+- `nl` 提议的 payload 另记所用的提示词：预设、版本与正文的 SHA-256（05 §6.4）。预设之后被修改或删除，这条记录不变；每次调用的完整请求与回复只保留最近一次，在调用记录中（05 §6.5），不在提议里。
 
 ### 3.5 集合、数据集成员与快照
 
