@@ -592,7 +592,8 @@ paths:
         - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
         - 被取消的 compile 与 export 任务：skipped 的项重新置为 pending，任务回到 queued，编译运行或导出记录回到 queued；
         - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
-        - failed 的 fetch 任务：回到 queued，从已下载的部分续传；清单项此时已是 installed 或 present，或已有另一个 fetch 任务：409；
+        - failed 的 fetch 任务：回到 queued，从已下载的部分续传；清单项此时已是 installed 或 present（409 `conflict`，details.state），
+          或已有另一个 fetch 任务（409 `conflict`，details.job_id），与 fetchCatalogItem 相同；
         - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
       responses:
         "200":
@@ -3665,7 +3666,7 @@ components:
         queue_position:
           type: [integer, "null"]
           minimum: 1
-          description: 仅 queued 时有值，1 表示下一个执行
+          description: 仅 queued 时有值。各 resource_class 有各自的并发槽位，按类分别排队：这是在同类排队任务中的位置，1 表示该类下一个执行
         eta_seconds:
           type: [number, "null"]
           minimum: 0
