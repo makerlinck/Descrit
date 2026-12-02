@@ -462,7 +462,8 @@ export interface paths {
          *     review_promote 与 review_revoke 不能取消（409 `conflict`）：它们执行批次已经做出的决定，中途停止会让批次与成员的状态不一致。
          *     compile 与 export 可以取消：编译运行或导出记录随之为 cancelled，已处理的项保留；之后可以 retry 继续。
          *     含远程调用的 annotate 任务（有 region 或 description 的 run）一次处理一批资源：取消时在途的远程请求在 1 秒内中止，
-         *     这些资源不写入任何结果，与其余 pending 项一样标为 skipped；已写入的项保留，之后可以 retry 继续。
+         *     这些资源不写入任何结果（只留下 outcome 为 cancelled 的调用记录，见 getCall），与其余 pending 项一样标为 skipped；
+         *     已写入的项保留，之后可以 retry 继续。
          */
         post: operations["cancelJob"];
         delete?: never;
@@ -488,10 +489,11 @@ export interface paths {
          *     - 有失败项的任务：只把可重试的失败项重新置为 pending（只因内容本身失败的项保持 failed）；
          *     - 被取消的 compile、export 与 annotate 任务：skipped 的项重新置为 pending，任务回到 queued（compile 与 export 的编译运行或导出记录同样回到 queued）；
          *       annotate 重试时重新读取提供方的配置与凭据，提供方已被删除或凭据缺失时任务整体 failed（llm_unavailable / region_unavailable）；
+         *       提示词预设同样重新解析（跟随最新版本的取重试时的最新版本），预设已被删除时任务整体 failed（prompt_not_found）；
          *     - compile / export 任务的编译运行或导出记录已被删除（删除了构建、目标或数据集）：409；
          *     - failed 的 fetch 任务：回到 queued，从已下载的部分续传；清单项此时已是 installed 或 present（409 `conflict`，details.state），
          *       或已有另一个 fetch 任务（409 `conflict`，details.job_id），与 fetchCatalogItem 相同；
-         *     - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试）：返回 409。
+         *     - retryable=false 的任务（包括 queued / running、已结束且没有失败项、失败项全部不可重试、因 prompt_not_found 整体失败）：返回 409。
          */
         post: operations["retryJob"];
         delete?: never;
@@ -779,7 +781,9 @@ export interface paths {
          *     **提交时的检查**（不连接任何提供方）
          *     - 模型或推理运行库不可用：409 `model_unavailable`；执行时才变为不可用的，任务整体 failed（error.code 为 model_unavailable）；
          *     - 远程提供方（或 LLM 提供方下的模型）不存在，或它引用的凭据不存在：409 `llm_unavailable` / `region_unavailable`
-         *       （details.provider 为 run 的 provider，details.problem 为 `not_found` 或 `credential_missing`）。
+         *       （details.provider 为 run 的 provider，details.problem 为 `not_found` 或 `credential_missing`）；
+         *     - description 的 prompt 指向的预设不存在、预设的用途不是 acquire.description，或 version 指定的版本不存在：
+         *       400 `invalid_request`（details.path 为 `runs[<下标>].prompt`）。
          *
          *     **名称解析**
          *     - 模型的标签表是一个参考词库（Model.reference_vocabulary_id），**不会**导入资源库词表。提供方输出的名称按顺序解析：
@@ -794,12 +798,23 @@ export interface paths {
          *     - description：一个 nl 提议（NlProposal，一个 set 条目，带片段链接）。自动填入 nl 另需通过门槛（Settings.nl_gate）且基准的 nl 为 null。
          *       模型认为与画面矛盾、且在写入后的基准 tags 中的参考词条，产生同一提供方名下的 tags 提议（只有带理由的 remove 条目，永远不自动填入）；
          *       其余的分歧只记在 NlSignals.disagreements_outside_base 中；
-         *     - 一个资源中任何一步失败，这个资源整体失败，什么都不写（包括 tagger 的结果），可以按错误码重试；失败项的 error.message 写明失败的是哪一步；
+         *     - 一个资源中任何一步失败，这个资源整体失败，什么都不写（包括 tagger 的结果；调用记录除外），可以按错误码重试；失败项的 error.message 写明失败的是哪一步；
          *     - LLM 与区域提供方的输出不缓存，重跑就是重新采样。同一提供方、同一模型与参数再次运行时，已被拒绝的 NL（按内容哈希）与区域条目（按确定性的 id）不再提出。
+         *       description 的参数中，提示词只计固定部分的版本（PromptPurposeInfo.prompt_version）与正文的 SHA-256，不计预设的 id、名称与版本号：
+         *       改名不改变参数，内容相同的两个预设（或两个版本）参数也相同。
+         *
+         *     **调用记录**
+         *     - 每个资源的 region 与 description 步骤各保存一条调用记录（CallRecord）：每次 HTTP 尝试的请求体（图像换成占位）、回复体、
+         *       LLM 回复中提取出的正文与思考链，以及发送图像的清单。这一步开始调用之后，无论成功、失败还是取消都写入；
+         *     - 每个资源的每一步只保留最近一次的记录，之后任何任务再运行这一步都整条替换；任务被移除不影响记录，资源被清除时一并删除。
+         *       查看见 listJobItemCalls、listAssetCalls 与 getCall。
          *
          *     **执行**
          *     - 每次开始执行（首次与重启后续跑）时读取提供方的配置与凭据，并读取一次区域提供方的 `/info`。提供方或模型已不存在、凭据缺失、`/info` 失败、
          *       鉴权失败（401、403）或返回 404：任务整体 failed（llm_unavailable / region_unavailable）；
+         *     - 同样在每次开始执行（首次、重试与重启后续跑）时，把 description 的 prompt 解析为具体的版本与正文，本次执行的全部资源都用它：
+         *       跟随最新版本（version 为 null）的取这时的最新版本，之后保存的新版本从下一次开始执行起生效；正在执行的任务不受预设的修改与删除影响。
+         *       预设已被删除（固定的版本随预设一起删除）：任务整体 failed（prompt_not_found），不可重试；
          *     - 只有 tagger 的任务逐项处理。含远程 run 的任务一次处理一批资源（2–16 项，随提供方的 concurrency），每个提供方同时的请求数不超过它的 concurrency；
          *     - 失败项的错误码：not_found（资源已不存在或在回收站）、unsupported_media / media_too_large、invalid_request（写入时内容校验失败），都不可重试；
          *       llm_unavailable / region_unavailable（重试之后仍然连不上、超时或 5xx）、provider_output_invalid（输出无法解析或不合格，LLM 已追问修复一次），
@@ -1163,6 +1178,222 @@ export interface paths {
          *     成功后推送 credentials.changed。
          */
         delete: operations["deleteCredential"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/purposes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 提示词的用途（设置 · LLM 提示词的分组）
+         * @description 按固定的顺序列出每种用途，带它的内置预设、固定部分的版本与输出约定的全文。用途的显示名由前端按 purpose 生成。
+         *     LLM 的 system 消息由预设的正文、一个换行（`\n`）与输出约定依次连接而成：正文可以编辑（见 PromptPreset），
+         *     输出约定由 Descrit 固定附加、只读。user 消息的格式、输出 schema 与回复的解析规则同样固定，不随预设变化。
+         */
+        get: operations["listPromptPurposes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 提示词预设（每项带最新版本的摘要）
+         * @description 按用途的固定顺序（同 listPromptPurposes）分组；每种用途中内置预设在前，其余按 name 升序。
+         *     不分页：预设由人手动建立，数量有限。
+         */
+        get: operations["listPromptPresets"];
+        put?: never;
+        /**
+         * 新建用户预设（得到版本 1）
+         * @description name 与 body 按 PromptPresetName、PromptBody 的规则规范化与校验，不合法时 400（details.path 为 `name` 或 `body`）；
+         *     同一用途中名称已存在（含内置预设的名称）：409 `conflict`。
+         *     「从内置预设开始」由客户端完成：读取内置预设的正文（getPromptPreset）作为 body 的初始内容，没有专门的复制接口。
+         *     成功后推送 prompts.changed。
+         */
+        post: operations["createPromptPreset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/prompts/{preset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 预设与全部版本（含正文）
+         * @description 版本按 version 降序（最新的在前），不分页：每个版本的正文至多 8000 个字符，版本由人手动保存。不存在（含 id 格式不合法）：404。
+         */
+        get: operations["getPromptPreset"];
+        put?: never;
+        post?: never;
+        /**
+         * 删除用户预设（连同全部版本）
+         * @description 内置预设：409 `conflict`。不存在（含 id 格式不合法）：404。成功后推送 prompts.changed。
+         *     不检查引用：已经产生的提议与调用记录保留（其中 PromptUse.name 之后为 null）；正在执行的标注任务沿用开始执行时解析出的正文，不受影响；
+         *     引用它的标注任务在下一次开始执行（排队的任务开始、重试、重启后续跑）时整体失败，错误码为 prompt_not_found（见 annotateAssets）。
+         */
+        delete: operations["deletePromptPreset"];
+        options?: never;
+        head?: never;
+        /**
+         * 改名（不产生版本）
+         * @description 名称不在版本中：改名不产生新版本，也不改变标注的参数（见 annotateAssets）。
+         *     - 名称不合法：400（details.path 为 `name`）；
+         *     - 内置预设：409 `conflict`；同一用途中名称已存在：409 `conflict`。
+         *     成功后推送 prompts.changed。
+         */
+        patch: operations["patchPromptPreset"];
+        trace?: never;
+    };
+    "/api/prompts/{preset_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 保存新版本
+         * @description 版本不可变，每次保存产生新的版本号（最新版本 + 1）；版本不能单独删除。
+         *     - body 按 PromptBody 的规则规范化与校验，不合法时 400（details.path 为 `body`）；
+         *     - 内置预设：409 `conflict`（内置预设只读，只能以它的正文新建用户预设）；
+         *     - 规范化后的正文与最新版本完全相同时不产生新版本，返回 200 与当前的预设；否则产生新版本，返回 201。
+         *       只与最新版本比较：内容回到某个更早的版本时同样产生新版本；
+         *     - 跟随最新版本的标注任务从下一次开始执行起使用新版本，正在执行的任务不受影响。
+         *     产生新版本时推送 prompts.changed。
+         */
+        post: operations["savePromptVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}/items/{item_key}/calls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: components["parameters"]["JobIdPath"];
+                /** @description 任务项的 item_key（JobItem.item_key）；annotate 任务中为资源的 asset_id */
+                item_key: components["parameters"]["ItemKeyPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 任务项各步的调用记录（任务页的「调用记录」）
+         * @description 按执行顺序（region → description）列出这个任务含有的远程步骤，每步一项（JobItemCallStep）；tagger 是本地推理，没有调用记录。
+         *     每个资源的每一步只保留最近一次的记录，所以本任务的记录可能已被之后的运行覆盖，state 区分三种情况：
+         *     - current：记录属于本任务的这一项，call 为它的摘要；
+         *     - superseded：资源这一步现在的记录属于在本任务之后创建的任务（本任务的记录如果有，已被覆盖），superseded_by 为那个任务。
+         *       服务端不追踪本任务是否执行到了这一步，所以前一步已经失败的项也可能显示为 superseded；
+         *     - none：其它情况：没有本任务的记录（还在 pending、被跳过，或前一步已经失败），也没有之后的任务的记录，或资源已被清除。
+         *     只有 annotate 任务的项有调用记录，其它任务的项返回空列表。任务或任务项不存在：404。
+         */
+        get: operations["listJobItemCalls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/assets/{asset_id}/calls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 资源各步最近一次的调用记录（审核面板的「调用记录」）
+         * @description 按执行顺序（region、description）每步至多一条；没有调用过的步骤不出现。资源在回收站中时照常返回；资源已被清除或不存在：404。
+         *     从提议打开调用记录时，在这里找 proposal_ids 含有该提议的记录；找不到时，产生这条提议的调用记录已被之后的运行覆盖。
+         */
+        get: operations["listAssetCalls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/calls/{call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                call_id: components["parameters"]["CallIdPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 一次调用的完整记录
+         * @description 内容、截断与保留的规则见 CallRecord。记录已被之后的运行覆盖、或随资源清除而删除：404。
+         */
+        get: operations["getCall"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/calls/{call_id}/images/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                call_id: components["parameters"]["CallIdPath"];
+                /** @description CallRecord.images 中的下标（从 0 开始），即请求体中占位的 `$image` */
+                index: components["parameters"]["ImageIndexPath"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 重新生成的发送图像
+         * @description 调用记录不保存发送的图像本身：按资源的原图与记录的预处理参数（解码时的长边与这一步的长边上限 CallImage.max_edge）重新生成
+         *     （按 EXIF 方向校正、只缩小、透明区域合成到白底、按发送时同样的规则编码为 JPEG），再与记录的 sha256 比较，结论在响应头 `X-Descrit-Image-Match` 中。
+         *     不一致时同样返回重新生成的图像，界面提示「与当时发送的不一致」（原图不会改变，不一致说明生成图像的处理方式在之后的版本中变了）。
+         *     结果取决于当前的处理代码，响应带 `Cache-Control: no-store`。
+         *     调用记录不存在、index 超出 CallRecord.images、资源已被清除：404。
+         */
+        get: operations["getCallImage"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2491,9 +2722,13 @@ export interface components {
          *     - provider_refused：模型拒绝回答，或提供方以 401、403、404、429 以外的 4xx（如 400、413、422）拒绝请求。只用作任务项的错误，不可重试，不计入熔断；
          *     - conflict：删除被自动填充引用的 LLM / 区域提供方，或在替换时移除被引用的模型，带 details.used_by（ProposalKind 数组）；
          *       删除被提供方引用的凭据，带 details.used_by（ProviderRef 数组）。
+         *     M4b 新增（提示词预设）：
+         *     - prompt_not_found：只用作 annotate 任务的整体错误：开始执行（首次、重试或重启后续跑）时，description 引用的提示词预设已被删除。
+         *       不可重试（预设的 id 不会再出现）：需要重新运行标注并选择其它预设。提交时预设或版本不存在为 400 `invalid_request`，不用这个错误码；
+         *     - conflict：改名、删除内置预设或为它保存版本；预设的名称在同一用途中已存在。
          * @enum {string}
          */
-        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "network_error" | "checksum_mismatch" | "llm_unavailable" | "region_unavailable" | "provider_output_invalid" | "provider_refused" | "internal";
+        ErrorCode: "unauthorized" | "forbidden" | "path_not_allowed" | "not_found" | "invalid_request" | "conflict" | "payload_too_large" | "unsupported_media" | "media_too_large" | "revision_conflict" | "term_exists" | "near_duplicate" | "model_unavailable" | "network_error" | "checksum_mismatch" | "llm_unavailable" | "region_unavailable" | "provider_output_invalid" | "provider_refused" | "prompt_not_found" | "internal";
         Health: {
             /** @constant */
             status: "ok";
@@ -2869,6 +3104,7 @@ export interface components {
              *     annotate 的失败项中，资源已不存在或已移入回收站（not_found）同样不可重试。写入基准时内容校验失败（invalid_request，例如现有内容按当前规则不再合法）同样不可重试。
              *     被取消的 compile、export 与 annotate 任务为 true（重试时继续处理剩余的项；远程调用要花费时间与费用，不必重新选择资源再跑）。
              *     annotate 的失败项中，llm_unavailable、region_unavailable、provider_output_invalid 可以重试；provider_refused 不可重试（重试结果不会改变）。
+             *     annotate 因 prompt_not_found 整体失败时为 false（预设已被删除，重试的结果不会改变）。
              *     fetch：status=failed 时为 true（重试时从已下载的部分续传）；被取消的为 false（取消时已删除下载的部分，从清单重新获取）。
              */
             retryable: boolean;
@@ -3439,6 +3675,11 @@ export interface components {
             base_revision: number;
             entries: components["schemas"]["NlProposalEntry"][];
             signals: components["schemas"]["NlSignals"];
+            /**
+             * @description 生成这条提议所用的提示词：提议的运行记录中保存预设的 id、版本号与正文的 SHA-256（不随预设之后的修改而变），
+             *     读取时补上预设现在的名称（预设已被删除时为 null）。画面描述产生的 nl 提议都带有；界面在提议卡片上显示「提示词：<名称> v<版本>」
+             */
+            prompt?: components["schemas"]["PromptUse"];
             created_at: components["schemas"]["Timestamp"];
         };
         /**
@@ -3602,7 +3843,7 @@ export interface components {
         };
         /**
          * @description 用 LLM 看图写英文画面描述（nl 提议，带片段链接），并报告与参考词条的分歧。参考词条与区域以文字形式随图发给模型，
-         *     模型提到它们时沿用给出的写法并标出片段
+         *     模型提到它们时沿用给出的写法并标出片段。system 消息为所选提示词预设的正文、一个换行与固定的输出约定（见 listPromptPurposes）
          */
         DescriptionRun: {
             /**
@@ -3629,6 +3870,8 @@ export interface components {
             };
             /** @default 48 */
             max_reference_terms: number;
+            /** @description 所用的提示词预设与版本；省略时为内置预设 `builtin:acquire.description`（它只有一个版本） */
+            prompt?: components["schemas"]["PromptRef"];
         };
         AnnotatorRun: components["schemas"]["TaggerRun"] | components["schemas"]["RegionRun"] | components["schemas"]["DescriptionRun"];
         AnnotateRequest: {
@@ -4103,6 +4346,319 @@ export interface components {
         CredentialPut: {
             /** @description 明文（如 API key）。去掉首尾空白后保存，之后不得为空、不得超过 4096 字节（UTF-8）、不得含控制字符（它会作为 HTTP 头的值发送），否则 400 */
             secret: string;
+        };
+        /**
+         * @description 提示词的用途。预设按用途分组，每种用途有自己的内置预设、输出约定与固定部分的版本。
+         *     acquire.description：采集中的画面描述（DescriptionRun）。以后用到 LLM 的功能各自新增一种用途
+         * @enum {string}
+         */
+        PromptPurpose: "acquire.description";
+        /** @description 内置预设为 `builtin:<用途>`（如 `builtin:acquire.description`），用户预设为 ULID */
+        PromptPresetId: string;
+        PromptPurposeInfo: {
+            purpose: components["schemas"]["PromptPurpose"];
+            /** @description 这种用途的内置预设 */
+            builtin_preset: components["schemas"]["PromptPresetId"];
+            /**
+             * @description 固定部分的版本，如 `desc.v2`。固定部分是这种用途中预设正文之外的全部：输出约定、user 消息的格式、修复轮的追问、输出 schema、
+             *     回复的解析规则与参考的选择规则，任何一项改变都换新的版本。正文另以 SHA-256 标识（PromptVersion.sha256）
+             */
+            prompt_version: string;
+            /** @description 输出约定的全文。Descrit 把它附加在正文与一个换行之后，只读；界面在正文下方灰显，让用户看到完整的 system 消息 */
+            output_contract: string;
+        };
+        PromptPurposeList: {
+            items: components["schemas"]["PromptPurposeInfo"][];
+        };
+        /**
+         * @description 预设的名称。去掉首尾空白后为 1–64 个字符，不得含控制字符（Unicode 通用类别 Cc），否则 400；
+         *     同一用途中唯一（含内置预设的名称，区分大小写），重复时 409 `conflict`
+         */
+        PromptPresetName: string;
+        /**
+         * @description 预设的正文（system 消息中输出约定之前的部分）。保存前把 CRLF 与单独的 CR 换成 LF、去掉首尾空白，
+         *     之后为 1–8000 个字符（Unicode 码点），除换行与制表符外不得含控制字符（Unicode 通用类别 Cc），否则 400。
+         *     sha256 按规范化之后的 UTF-8 字节计算
+         */
+        PromptBody: string;
+        PromptVersionSummary: {
+            version: number;
+            /** @description 正文的 SHA-256（界面显示前 8 位） */
+            sha256: components["schemas"]["Sha256Hex"];
+            /** @description 内置预设为 null */
+            created_at: components["schemas"]["Timestamp"] | null;
+        };
+        PromptVersion: {
+            version: number;
+            /** @description 规范化之后的正文（见 PromptBody） */
+            body: string;
+            /** @description 正文的 SHA-256 */
+            sha256: components["schemas"]["Sha256Hex"];
+            /** @description 内置预设为 null */
+            created_at: components["schemas"]["Timestamp"] | null;
+        };
+        PromptPresetSummary: {
+            preset_id: components["schemas"]["PromptPresetId"];
+            purpose: components["schemas"]["PromptPurpose"];
+            name: string;
+            /** @description 内置预设只读：不能改名、删除或保存新版本 */
+            builtin: boolean;
+            /** @description 最新版本。版本号从 1 起连续递增且不能删除，所以 1 到 latest.version 的每个版本都存在（运行标注时的版本选择据此列出） */
+            latest: components["schemas"]["PromptVersionSummary"];
+            /** @description 内置预设为 null */
+            created_at: components["schemas"]["Timestamp"] | null;
+            /** @description 最近一次改名或保存新版本的时间；内置预设为 null */
+            updated_at: components["schemas"]["Timestamp"] | null;
+        };
+        PromptPresetList: {
+            items: components["schemas"]["PromptPresetSummary"][];
+        };
+        /**
+         * @description 一个提示词预设：名称加上不可变的版本。
+         *     - 内置预设（每种用途一个，id 为 `builtin:<用途>`）：名称固定为「默认」，正文来自程序，只有版本 1。
+         *       升级 Descrit 时内置的正文可能改变（版本号仍为 1，sha256 随之变化），所以固定版本 1 与跟随最新没有区别；
+         *     - 用户预设：版本从 1 起递增，每个版本的正文不可变；可以改名、删除，版本不能单独删除。
+         */
+        PromptPreset: {
+            preset_id: components["schemas"]["PromptPresetId"];
+            purpose: components["schemas"]["PromptPurpose"];
+            name: string;
+            builtin: boolean;
+            /** @description 全部版本，按 version 降序（最新的在前） */
+            versions: components["schemas"]["PromptVersion"][];
+            /** @description 内置预设为 null */
+            created_at: components["schemas"]["Timestamp"] | null;
+            /** @description 最近一次改名或保存新版本的时间；内置预设为 null */
+            updated_at: components["schemas"]["Timestamp"] | null;
+        };
+        PromptPresetCreate: {
+            purpose: components["schemas"]["PromptPurpose"];
+            name: components["schemas"]["PromptPresetName"];
+            body: components["schemas"]["PromptBody"];
+        };
+        PromptPresetPatch: {
+            name: components["schemas"]["PromptPresetName"];
+        };
+        PromptVersionCreate: {
+            body: components["schemas"]["PromptBody"];
+        };
+        /**
+         * @description 运行标注时引用的提示词预设与版本。提交时校验（见 annotateAssets）；每次开始执行时解析为具体的版本与正文，
+         *     解析的结果记在提议（NlProposal.prompt）与调用记录（CallRecord.prompt）中
+         */
+        PromptRef: {
+            /** @description 用途必须是 acquire.description */
+            preset: components["schemas"]["PromptPresetId"];
+            /**
+             * @description 固定的版本；null（默认）跟随最新版本
+             * @default null
+             */
+            version: number | null;
+        };
+        /** @description 一次画面描述实际使用的提示词（开始执行时解析出的版本） */
+        PromptUse: {
+            preset: components["schemas"]["PromptPresetId"];
+            /** @description 预设现在的名称（读取时取得）；预设已被删除时为 null，界面改为显示 sha256 的前 8 位 */
+            name: string | null;
+            version: number;
+            /** @description 正文的 SHA-256；预设被删除之后仍可以用它辨认内容 */
+            sha256: components["schemas"]["Sha256Hex"];
+            /** @description 固定部分的版本，如 `desc.v2` */
+            prompt_version: string;
+        };
+        /**
+         * @description 标注任务中调用远程提供方的步骤：region 为区域提供方的一次 locate；description 为 LLM 写画面描述（含修复轮）。
+         *     tagger 是本地推理，没有调用记录
+         * @enum {string}
+         */
+        CallStep: "region" | "description";
+        /**
+         * @description 这一步的结果：ok 得到可用的结果（region：响应符合协议，部分查询出错也算；description：回复可用）；
+         *     failed 这一步失败（error 同任务项的错误）；cancelled 在途的请求因取消或熔断而中止
+         * @enum {string}
+         */
+        CallOutcome: "ok" | "failed" | "cancelled";
+        CallSummary: {
+            /** @description 每次写入记录时新生成；记录被之后的运行覆盖后，旧的 call_id 不再存在 */
+            call_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            step: components["schemas"]["CallStep"];
+            /** @description 产生这条记录的任务；任务被移除后记录仍然保留 */
+            job_id: components["schemas"]["Ulid"];
+            /** @description 任务项的 item_key（annotate 任务中为 asset_id） */
+            item_key: string;
+            provider: components["schemas"]["ProviderId"];
+            /** @description 同提议的 provider_version */
+            provider_version: string;
+            /** @description 这一步的参数的哈希，与这次写入的提议相同（界面显示前 8 位） */
+            params_hash: components["schemas"]["Sha256Hex"];
+            started_at: components["schemas"]["Timestamp"];
+            finished_at: components["schemas"]["Timestamp"];
+            outcome: components["schemas"]["CallOutcome"];
+            /** @description outcome 为 failed 时为这一项的错误；否则为 null */
+            error: components["schemas"]["JobError"] | null;
+            /** @description HTTP 尝试的次数（含传输重试与修复轮） */
+            attempt_count: number;
+            /**
+             * @description 这一项的结果中由这一步产生的提议（含自动填入的）：description 为 nl 提议，以及分歧产生的 tags 提议；region 为 items 提议。
+             *     没有写入时为空：这一步或同一项的其它步骤失败、被取消，或结果与基准或待审的提议相同
+             */
+            proposal_ids: components["schemas"]["Ulid"][];
+        };
+        CallSummaryList: {
+            items: components["schemas"]["CallSummary"][];
+        };
+        /** @description 任务项的一个远程步骤与它的调用记录。state 的含义见 listJobItemCalls */
+        JobItemCallStep: {
+            step: components["schemas"]["CallStep"];
+            /** @enum {string} */
+            state: "current" | "superseded" | "none";
+            /** @description state 为 current 时为本任务的记录；否则为 null */
+            call: components["schemas"]["CallSummary"] | null;
+            /** @description state 为 superseded 时为覆盖它的记录所属的任务（界面提示「已被之后的运行覆盖」并链接到该任务）；否则为 null */
+            superseded_by: components["schemas"]["Ulid"] | null;
+        };
+        JobItemCallList: {
+            /** @description 按执行顺序（region → description），只含这个任务的 run 中有的远程步骤 */
+            items: components["schemas"]["JobItemCallStep"][];
+        };
+        /**
+         * @description 一个资源一步的完整调用记录。摘要部分的字段同 CallSummary。
+         *     - **保留**：每个资源的每一步只保留最近一次；之后任何任务再运行这一步时整条替换（换新的 call_id）。任务被移除不影响记录，资源被清除时一并删除；
+         *     - **写入**：这一步开始调用之后，无论成功、失败还是取消都写入，与这一项的结果在同一个写事务中或紧随其后；写事务不跨越网络调用；
+         *     - **内容**：每次 HTTP 尝试按时间顺序列出，包括传输重试与描述的修复轮。请求体与发出的字节逐一对应，只是图像数据换成占位
+         *       （见 CallRequest.body）；不记录请求头，凭据（`Authorization`、`x-api-key` 等）不出现在记录的任何地方；
+         *     - **上限**：每次的回复体（CallResponse.body）与提取出的正文、思考链（CallExtraction）各至多 256 KiB（UTF-8），超出时截断；
+         *       整条记录（未压缩的 JSON）至多 2 MiB，超出时从最早的尝试起依次截短回复体，仍然超出时再截短提取出的思考链。
+         *       截短的部分各自标记 truncated，整条记录因上限而截短时 truncated 为 true。
+         */
+        CallRecord: {
+            call_id: components["schemas"]["Ulid"];
+            asset_id: components["schemas"]["AssetId"];
+            step: components["schemas"]["CallStep"];
+            job_id: components["schemas"]["Ulid"];
+            item_key: string;
+            provider: components["schemas"]["ProviderId"];
+            provider_version: string;
+            params_hash: components["schemas"]["Sha256Hex"];
+            started_at: components["schemas"]["Timestamp"];
+            finished_at: components["schemas"]["Timestamp"];
+            outcome: components["schemas"]["CallOutcome"];
+            error: components["schemas"]["JobError"] | null;
+            attempt_count: number;
+            proposal_ids: components["schemas"]["Ulid"][];
+            /** @description description 为本次使用的提示词；region 为 null */
+            prompt: components["schemas"]["CallPrompt"] | null;
+            /** @description 按时间顺序的 HTTP 尝试；长度为 attempt_count。在发出第一个请求之前就结束（例如被取消、图像无法编码）时为空 */
+            attempts: components["schemas"]["CallAttempt"][];
+            /** @description 发送的图像，按首次出现的顺序；同一张图像在多次尝试中重复发送时只列一次（各次请求体中的占位都指向它） */
+            images: components["schemas"]["CallImage"][];
+            /** @description 整条记录超过 2 MiB 而截短了回复体或思考链 */
+            truncated: boolean;
+        };
+        /** @description 一次画面描述使用的提示词（字段同 PromptUse），另带正文的长度，用于在 system 消息中分开正文与输出约定 */
+        CallPrompt: {
+            preset: components["schemas"]["PromptPresetId"];
+            /** @description 预设现在的名称；预设已被删除时为 null */
+            name: string | null;
+            version: number;
+            sha256: components["schemas"]["Sha256Hex"];
+            prompt_version: string;
+            /**
+             * @description 正文的长度，以 UTF-16 码元计（与浏览器中字符串的下标一致）：system 消息的前 body_length 个码元是正文，
+             *     之后是一个换行与输出约定（界面据此分色显示）
+             */
+            body_length: number;
+        };
+        /**
+         * @description initial：这一步的第一个请求；retry：传输重试，请求与前一次尝试相同（连接错误、超时与可重试的状态，规则见 docs/05 §5.1）；
+         *     repair：描述的修复轮，回复无效时追问一次（在原来的消息之后加上模型上一次的回复与追问）
+         * @enum {string}
+         */
+        CallAttemptKind: "initial" | "retry" | "repair";
+        CallAttempt: {
+            kind: components["schemas"]["CallAttemptKind"];
+            started_at: components["schemas"]["Timestamp"];
+            request: components["schemas"]["CallRequest"];
+            response: components["schemas"]["CallResponse"];
+            /** @description 只用于 LLM：收到 2xx、回复体符合协议的形状时为提取出的内容；区域提供方，以及没有得到这样的回复时为 null */
+            extracted: components["schemas"]["CallExtraction"] | null;
+        };
+        CallRequest: {
+            /** @description 如 `POST` */
+            method: string;
+            /** @description 提供方的 base_url 加接口路径，如 `http://127.0.0.1:8000/v1/chat/completions`。base_url 不允许带用户信息与查询串，所以不含凭据 */
+            url: string;
+            /**
+             * @description 请求体的原文（UTF-8 的 JSON 文本）。与发出的字节逐一相同，只是每张图像的数据所在的 JSON 字符串整个换成对象 `{"$image": <index>}`
+             *     （index 为 CallRecord.images 中的下标）：openai 为 `image_url.url`（整个 data URL），anthropic 为 `source.data`，
+             *     区域提供方为 `image.data`。其余（模型、消息、结构化输出的 schema、max_tokens 等）原样保留；
+             *     界面可以按消息渲染（system 消息按 CallRecord.prompt.body_length 分开正文与输出约定），也可以切换为原始 JSON
+             */
+            body: string;
+        };
+        CallResponse: {
+            /** @description HTTP 状态码；没有收到响应时为 null */
+            status: number | null;
+            /** @description 没有收到完整的响应时的说明（如连接失败、超时、被取消、响应体超过上限），面向开发者的英文，不含凭据；收到完整的响应时为 null */
+            error: string | null;
+            /** @description 从发出请求到读完响应（或出错）的时间（毫秒） */
+            latency_ms: number;
+            /**
+             * @description 回复体的原文，按 UTF-8 宽容解码（无效的字节换成 U+FFFD），超过 256 KiB 时截断（不截断在字符中间）；
+             *     没有收到响应体时为 null
+             */
+            body: string | null;
+            /** @description 回复体原本的字节数（截断之前；没有收到响应时为 0） */
+            body_bytes: number;
+            /** @description body 被截短（超过 256 KiB，或因整条记录的上限） */
+            truncated: boolean;
+        };
+        /**
+         * @description 从 LLM 的回复中取出的部分，只为便于查看，原文以 response.body 为准。后端不改写原文：
+         *     正文中内联的 `<think>…</think>` 原样保留在 content 中（由界面高亮），不移到 reasoning
+         */
+        CallExtraction: {
+            /** @description 正文：openai 为 `choices[0].message.content`（部件数组时按顺序拼接其中的 text），anthropic 为全部 text 块按顺序拼接；没有时为 null */
+            content: string | null;
+            /**
+             * @description 思考链：openai 协议为 `choices[0].message` 的 `reasoning_content` 或 `reasoning`（OpenAI 兼容的本地服务常用，前者优先）；
+             *     anthropic 为全部 thinking 块的 thinking 按顺序以空行连接（redacted_thinking 块不可读，不取）。没有时为 null
+             */
+            reasoning: string | null;
+            /** @description 结束原因的原文：openai 为 finish_reason，anthropic 为 stop_reason */
+            finish: string | null;
+            /** @description 用量：openai 为 usage.prompt_tokens / completion_tokens，anthropic 为 usage.input_tokens / output_tokens；回复中没有时为 null */
+            usage: {
+                input_tokens: number;
+                output_tokens: number;
+            } | null;
+            verdict: components["schemas"]["LlmReplyVerdict"];
+            /** @description content 或 reasoning 被截短（超过 256 KiB，或因整条记录的上限） */
+            truncated: boolean;
+        };
+        /**
+         * @description 对这次回复的解析结论。ok：可用；refused：模型拒绝回答（openai 的 message.refusal 非空或 finish_reason 为 content_filter，
+         *     anthropic 的 stop_reason 为 refusal）。其余为回复无效的原因，决定修复轮的追问：truncated 达到输出长度上限而被截断；
+         *     not_json 解析不出 JSON 对象；nl_missing nl 缺失、不是字符串或为空；too_long nl 超过 10000 个字符；not_english nl 判为非英文
+         * @enum {string}
+         */
+        LlmReplyVerdict: "ok" | "refused" | "truncated" | "not_json" | "nl_missing" | "too_long" | "not_english";
+        CallImage: {
+            /** @description 在 CallRecord.images 中的下标，即请求体中占位的 `$image`，也是 getCallImage 的 index */
+            index: number;
+            /** @description 如 `image/jpeg` */
+            media_type: string;
+            /** @description 发送的宽（像素） */
+            width: number;
+            /** @description 发送的高（像素） */
+            height: number;
+            /** @description 发送的字节数（base64 之前） */
+            bytes: number;
+            /** @description 发送的字节的 SHA-256，getCallImage 据此判断重新生成的图像是否一致 */
+            sha256: components["schemas"]["Sha256Hex"];
+            /** @description 生成时的长边上限（只缩小不放大） */
+            max_edge: number;
         };
         /** @description 等价组成员的引用：一个资源库词条，或一个参考词条 */
         EquivalenceMemberRef: components["schemas"]["LibraryMemberRef"] | components["schemas"]["ReferenceMemberRef"];
@@ -5562,7 +6118,7 @@ export interface components {
             /** @description 安装位置的绝对路径（同 CatalogItem.destination） */
             path: string;
         };
-        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"] | components["schemas"]["LlmProvidersChangedEvent"] | components["schemas"]["RegionProvidersChangedEvent"] | components["schemas"]["CredentialsChangedEvent"];
+        Event: components["schemas"]["JobUpdatedEvent"] | components["schemas"]["AssetsChangedEvent"] | components["schemas"]["CollectionsChangedEvent"] | components["schemas"]["LibraryChangedEvent"] | components["schemas"]["BaselineChangedEvent"] | components["schemas"]["ProposalsChangedEvent"] | components["schemas"]["TermsChangedEvent"] | components["schemas"]["SettingsChangedEvent"] | components["schemas"]["IssuesChangedEvent"] | components["schemas"]["ReviewBatchesChangedEvent"] | components["schemas"]["EntitiesChangedEvent"] | components["schemas"]["ReferenceVocabulariesChangedEvent"] | components["schemas"]["DatasetsChangedEvent"] | components["schemas"]["BuildsChangedEvent"] | components["schemas"]["ProfilesChangedEvent"] | components["schemas"]["LlmProvidersChangedEvent"] | components["schemas"]["RegionProvidersChangedEvent"] | components["schemas"]["CredentialsChangedEvent"] | components["schemas"]["PromptsChangedEvent"];
         /** @description 任务状态或进度变化。进度事件对同一任务至多每 250ms 一条。 */
         JobUpdatedEvent: {
             /**
@@ -5753,6 +6309,17 @@ export interface components {
              */
             type: "credentials.changed";
         };
+        /**
+         * @description 提示词预设新建、改名、保存了新版本或被删除。客户端重新拉取 /api/prompts 与打开的预设详情（编辑中的正文不被覆盖），
+         *     运行标注对话框中的预设与版本选择随之刷新
+         */
+        PromptsChangedEvent: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "prompts.changed";
+        };
     };
     responses: {
         /** @description 请求格式或参数错误（invalid_request） */
@@ -5833,6 +6400,12 @@ export interface components {
         RunIdPath: components["schemas"]["Ulid"];
         ExportIdPath: components["schemas"]["Ulid"];
         VersionPath: number;
+        PresetIdPath: components["schemas"]["PromptPresetId"];
+        /** @description 任务项的 item_key（JobItem.item_key）；annotate 任务中为资源的 asset_id */
+        ItemKeyPath: string;
+        CallIdPath: components["schemas"]["Ulid"];
+        /** @description CallRecord.images 中的下标（从 0 开始），即请求体中占位的 `$image` */
+        ImageIndexPath: number;
     };
     requestBodies: never;
     headers: never;
@@ -7421,6 +7994,297 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    listPromptPurposes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPurposeList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listPromptPresets: {
+        parameters: {
+            query?: {
+                /** @description 只列出这种用途的预设；省略时列出全部 */
+                purpose?: components["schemas"]["PromptPurpose"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPresetList"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createPromptPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromptPresetCreate"];
+            };
+        };
+        responses: {
+            /** @description 已创建 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPreset"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getPromptPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPreset"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deletePromptPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已删除 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchPromptPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromptPresetPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPreset"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    savePromptVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                preset_id: components["parameters"]["PresetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromptVersionCreate"];
+            };
+        };
+        responses: {
+            /** @description 正文与最新版本相同，没有产生新版本 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPreset"];
+                };
+            };
+            /** @description 已保存为新版本 */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromptPreset"];
+                };
+            };
+            400: components["responses"]["InvalidRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listJobItemCalls: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: components["parameters"]["JobIdPath"];
+                /** @description 任务项的 item_key（JobItem.item_key）；annotate 任务中为资源的 asset_id */
+                item_key: components["parameters"]["ItemKeyPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobItemCallList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listAssetCalls: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                asset_id: components["parameters"]["AssetIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CallSummaryList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                call_id: components["parameters"]["CallIdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CallRecord"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCallImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                call_id: components["parameters"]["CallIdPath"];
+                /** @description CallRecord.images 中的下标（从 0 开始），即请求体中占位的 `$image` */
+                index: components["parameters"]["ImageIndexPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description match：与当时发送的字节完全相同（sha256 一致）；mismatch：不同 */
+                    "X-Descrit-Image-Match": "match" | "mismatch";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     addEquivalence: {

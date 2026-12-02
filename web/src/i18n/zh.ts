@@ -174,6 +174,7 @@ export const zh = {
       region_unavailable: "区域提供方不可用",
       provider_output_invalid: "提供方的输出无效",
       provider_refused: "提供方拒绝了请求",
+      prompt_not_found: "提示词预设已被删除",
       internal: "服务器错误",
       network: "无法连接服务器",
     } satisfies Record<ErrorCode | "network", string>,

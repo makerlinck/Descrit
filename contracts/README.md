@@ -34,7 +34,7 @@
 | 未知路由与方法 | `/api/` 下不存在的路径返回 404 `not_found`；方法不允许返回 405，响应体为 Error（`invalid_request`）；所有错误响应都是 JSON 的 Error 结构 |
 | 媒体过大 | 图片像素数或解码所需内存超过服务端上限时，导入项失败，错误码 `media_too_large`（与「格式不支持」的 `unsupported_media` 区分） |
 | 非法路径参数 | `asset_id`、ULID、`term_id`、`model_id`、`revision`、profile 的 `version` 格式不合法时返回 404 `not_found` |
-| ID | `asset_id` 为 SHA-256 小写十六进制；`term_id`、`reference_term_id` 为正整数（词条量大、被大量引用，用整数）；`model_id` 为模型目录名；其它 ID（含 `entity_id`、`batch_id`、`issue_id`、`vocabulary_id`、`group_id`、`profile_id`、`dataset_id`、`target_id`、`build_id`、`run_id`、`export_id`）为 ULID；profile 的 `version` 为正整数 |
+| ID | `asset_id` 为 SHA-256 小写十六进制；`term_id`、`reference_term_id` 为正整数（词条量大、被大量引用，用整数）；`model_id` 为模型目录名；其它 ID（含 `entity_id`、`batch_id`、`issue_id`、`vocabulary_id`、`group_id`、`profile_id`、`dataset_id`、`target_id`、`build_id`、`run_id`、`export_id`、`call_id`，以及用户的提示词预设 `preset_id`）为 ULID；内置提示词预设的 id 为 `builtin:<用途>`；profile 的 `version` 为正整数 |
 | 时间 | RFC 3339 UTC，以 `Z` 结尾 |
 | 分页 | 游标分页：请求带 `cursor`，响应返回 `next_cursor`（没有下一页时为 `null`） |
 | 批量操作 | 资源统一使用 `Selection`（含数据集成员的加入与移除）：`ids`（显式列表）或 `filter`（当前筛选结果，可用 `except` 排除个别资源）。问题使用同样形状的 `IssueSelection`：`ids` 或按类型与状态的 `filter`。批量动作只作用于可以转换的对象，返回实际改变的数量（`CountResult`） |
