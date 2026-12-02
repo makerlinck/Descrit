@@ -425,7 +425,9 @@ CREATE TABLE prompt_versions (               -- 删除预设时一并删除；�
 - **上限**：每次的回复体、提取出的正文与思考链各至多 256 KiB，超出时截断并标记；整条记录（未压缩的 JSON）至多 2 MiB，超出时从最早的尝试起依次截短回复体，仍然超出时再截短思考链，并标记。存储时用 deflate 压缩（工作区已有的 flate2）；
 - **保留**：每个资源的每一步只保留最近一次，任何任务重新运行这一步都整条替换。资源被清除时一并删除，任务被移除不影响。任务视图中某一项的记录已被之后的运行覆盖时，接口给出新记录所属的任务，界面提示「已被之后的运行覆盖」；
 - **端口**：`LlmClient::chat` 与 `RegionClient::locate` 无论成功还是失败，都交回本次调用的尝试记录，由 `descrit-llm` 的传输层逐次收集（图像也在这里换成占位）。端口仍然不认识用途；
-- **写入**：每项每步结束时（含失败与取消）写入，与这一项写提议在同一个写事务中，或紧随其后的短事务；不让写事务跨越网络调用（§5.1）。这一项整体失败、什么结果都不写时，调用记录照常写入；
+- **写入**：每项每步发出第一个 HTTP 请求之后，在这一步结束时（含失败与取消）写入，与这一项写提议在同一个写事务中，或紧随其后的短事务；不让写事务跨越网络调用（§5.1），压缩在事务之外完成。这一项整体失败、什么结果都不写时，调用记录照常写入；一个请求都没有发出就结束的不写入，也不替换已有的记录；
+- **替换的追踪**：新记录替换旧记录时，在 `annotation_call_replacements` 中记下被替换的 (任务, 任务项, 步骤) 与替换它的任务，任务页据此精确显示「已被之后的运行覆盖」，不依赖任务的创建时间；
+- **摘要不解压**：列表接口需要的摘要字段单独存成一小段未压缩的 JSON，只有读取完整记录时才解压正文；
 - **发送的图像不存本体**：记录中保存生成它的预处理参数（解码时的长边、这一步的长边上限；方向取自原图的 EXIF），查看时用资源的原图按同样的步骤（§6.3 的图像传输：EXIF 校正、两次只缩小、白底合成与 JPEG 编码）重新生成，再与记录的 sha256 比对；不一致时照常返回图像并在响应头中标明，界面提示「与当时发送的不一致」。这样不占存储，也能直观看到方向、缩放等问题。
 
 ```sql
@@ -438,10 +440,19 @@ CREATE TABLE annotation_calls (
   provider    TEXT NOT NULL,
   started_at  TEXT NOT NULL,
   status      TEXT NOT NULL CHECK (status IN ('ok','failed','cancelled')),
+  summary     TEXT NOT NULL,                 -- 摘要（未压缩的 JSON），列表接口只读它
   body        BLOB NOT NULL,                 -- 压缩后的完整记录（JSON）
   PRIMARY KEY (asset_id, step)               -- 每个资源每一步只保留最近一次
 );
-CREATE INDEX annotation_calls_job ON annotation_calls (job_id, item_key);
+
+CREATE TABLE annotation_call_replacements (
+  job_id         TEXT NOT NULL,              -- 被替换的记录所属的任务与任务项
+  item_key       TEXT NOT NULL,
+  step           TEXT NOT NULL,
+  asset_id       TEXT NOT NULL REFERENCES assets(asset_id),
+  replaced_by    TEXT NOT NULL,              -- 替换它的记录所属的任务（之后再被替换时改为最新的）
+  PRIMARY KEY (job_id, item_key, step)
+);
 ```
 
 ## 7. 安全

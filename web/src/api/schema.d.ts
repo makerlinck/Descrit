@@ -805,7 +805,8 @@ export interface paths {
          *
          *     **调用记录**
          *     - 每个资源的 region 与 description 步骤各保存一条调用记录（CallRecord）：每次 HTTP 尝试的请求体（图像换成占位）、回复体、
-         *       LLM 回复中提取出的正文与思考链，以及发送图像的清单。这一步开始调用之后，无论成功、失败还是取消都写入；
+         *       LLM 回复中提取出的正文与思考链，以及发送图像的清单。这一步发出第一个 HTTP 请求之后，无论成功、失败还是取消都写入；
+         *       一个请求都没有发出就结束的（排队时被取消、图像无法编码等）不写入，也不替换已有的记录；
          *     - 每个资源的每一步只保留最近一次的记录，之后任何任务再运行这一步都整条替换；任务被移除不影响记录，资源被清除时一并删除。
          *       查看见 listJobItemCalls、listAssetCalls 与 getCall。
          *
@@ -1312,9 +1313,9 @@ export interface paths {
          * @description 按执行顺序（region → description）列出这个任务含有的远程步骤，每步一项（JobItemCallStep）；tagger 是本地推理，没有调用记录。
          *     每个资源的每一步只保留最近一次的记录，所以本任务的记录可能已被之后的运行覆盖，state 区分三种情况：
          *     - current：记录属于本任务的这一项，call 为它的摘要；
-         *     - superseded：资源这一步现在的记录属于在本任务之后创建的任务（本任务的记录如果有，已被覆盖），superseded_by 为那个任务。
-         *       服务端不追踪本任务是否执行到了这一步，所以前一步已经失败的项也可能显示为 superseded；
-         *     - none：其它情况：没有本任务的记录（还在 pending、被跳过，或前一步已经失败），也没有之后的任务的记录，或资源已被清除。
+         *     - superseded：本任务这一项这一步写过记录，之后被另一次运行（任何任务，包括本任务之前创建、之后重试的任务）替换，
+         *       superseded_by 为替换它的记录所属的任务（按写入顺序记录，不依赖任务的创建时间）；
+         *     - none：本任务这一项这一步没有写过记录（还在 pending、被跳过、前一步已经失败，或一个请求都没有发出），或资源已被清除。
          *     只有 annotate 任务的项有调用记录，其它任务的项返回空列表。任务或任务项不存在：404。
          */
         get: operations["listJobItemCalls"];
@@ -4376,7 +4377,8 @@ export interface components {
          */
         PromptPresetName: string;
         /**
-         * @description 预设的正文（system 消息中输出约定之前的部分）。保存前把 CRLF 与单独的 CR 换成 LF、去掉首尾空白，
+         * @description 预设的正文（system 消息中输出约定之前的部分）。保存前把 CRLF 与单独的 CR 换成 LF、去掉首尾空白
+         *     （Unicode White_Space 属性的字符；U+FEFF 不算空白），
          *     之后为 1–8000 个字符（Unicode 码点），除换行与制表符外不得含控制字符（Unicode 通用类别 Cc），否则 400。
          *     sha256 按规范化之后的 UTF-8 字节计算
          */
@@ -4528,11 +4530,14 @@ export interface components {
         /**
          * @description 一个资源一步的完整调用记录。摘要部分的字段同 CallSummary。
          *     - **保留**：每个资源的每一步只保留最近一次；之后任何任务再运行这一步时整条替换（换新的 call_id）。任务被移除不影响记录，资源被清除时一并删除；
-         *     - **写入**：这一步开始调用之后，无论成功、失败还是取消都写入，与这一项的结果在同一个写事务中或紧随其后；写事务不跨越网络调用；
+         *     - **写入**：这一步发出第一个 HTTP 请求之后，无论成功、失败还是取消都写入，与这一项的结果在同一个写事务中或紧随其后；
+         *       一个请求都没有发出就结束时不写入，也不替换已有的记录；写事务不跨越网络调用；
          *     - **内容**：每次 HTTP 尝试按时间顺序列出，包括传输重试与描述的修复轮。请求体与发出的字节逐一对应，只是图像数据换成占位
-         *       （见 CallRequest.body）；不记录请求头，凭据（`Authorization`、`x-api-key` 等）不出现在记录的任何地方；
+         *       （见 CallRequest.body）；不记录请求头，凭据（`Authorization`、`x-api-key` 等）不出现在记录的任何地方。上游在回复体或错误信息中
+         *       回显了凭据或发送的图像数据时，同样替换（图像换成 `{"$image": <index>}` 字样的文本），先替换、后截断；
          *     - **上限**：每次的回复体（CallResponse.body）与提取出的正文、思考链（CallExtraction）各至多 256 KiB（UTF-8），超出时截断；
-         *       整条记录（未压缩的 JSON）至多 2 MiB，超出时从最早的尝试起依次截短回复体，仍然超出时再截短提取出的思考链。
+         *       整条记录（未压缩的 JSON）以 2 MiB 为限，超出时从最早的尝试起依次截短回复体，仍然超出时再截短提取出的思考链、正文。
+         *       请求体不截短（它与发出的字节逐一对应），所以在请求体本身很大的少数情况下，记录可能略超 2 MiB。
          *       截短的部分各自标记 truncated，整条记录因上限而截短时 truncated 为 true。
          */
         CallRecord: {
@@ -4552,7 +4557,7 @@ export interface components {
             proposal_ids: components["schemas"]["Ulid"][];
             /** @description description 为本次使用的提示词；region 为 null */
             prompt: components["schemas"]["CallPrompt"] | null;
-            /** @description 按时间顺序的 HTTP 尝试；长度为 attempt_count。在发出第一个请求之前就结束（例如被取消、图像无法编码）时为空 */
+            /** @description 按时间顺序的 HTTP 尝试；长度为 attempt_count，至少为 1（一个请求都没有发出时不写记录） */
             attempts: components["schemas"]["CallAttempt"][];
             /** @description 发送的图像，按首次出现的顺序；同一张图像在多次尝试中重复发送时只列一次（各次请求体中的占位都指向它） */
             images: components["schemas"]["CallImage"][];
