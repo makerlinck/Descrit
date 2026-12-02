@@ -42,7 +42,7 @@ info:
     - 同一查询中 IoU ≥ 0.9 的框只保留第一个；watermark 与 text 查询的框 IoU ≥ 0.9 时合并为一个 watermark 条目（原文取 text 查询的结果）；
       每张图片至多 64 个条目；
     - points 与框是不同的输出：点不会转成框，只随结果记录；
-    - score 只用于显示，没有校准过的置信度时应当为 null，不要伪造。
+    - score 是模型给出的分数，不要求校准，只用于显示（不参与筛选或自动接受）；模型不给分数时为 null，不要伪造。
 
 servers:
   - url: "{base_url}"
@@ -263,7 +263,7 @@ components:
           minimum: 0
           maximum: 1
           default: null
-          description: 置信度；模型没有校准过的置信度时为 null 或省略，不要伪造
+          description: 模型给出的分数（越高越可信）。不要求校准，不同模型的分数不可互相比较；Descrit 只在审核界面显示它，不据此筛选或自动接受。模型不给分数时为 null 或省略，不要伪造
         text:
           type: [string, "null"]
           default: null

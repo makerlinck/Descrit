@@ -3479,7 +3479,7 @@ export interface components {
                 kind: components["schemas"]["RegionQueryKind"];
                 text: string;
             };
-            /** @description 提供方给出的分数；提供方没有校准过的置信度时为 null（不伪造），界面不显示 */
+            /** @description 提供方给出的分数（不保证校准，不同提供方之间不可比较），只用于显示，不参与筛选或自动接受；提供方不给分数时为 null（不伪造），界面不显示 */
             score: number | null;
             resolution: components["schemas"]["EntryResolution"];
         };
