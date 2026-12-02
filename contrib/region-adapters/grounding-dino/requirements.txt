@@ -1,0 +1,5 @@
+# 只有 --backend grounding-dino 需要这些包；桩后端（--backend stub）与 test_adapter.py 只用 Python 标准库。
+# torch 与 torchvision 按本机的 CUDA 版本单独安装（https://pytorch.org/get-started/locally/）。
+# adapter.py 按 transformers 4.57.1 的接口编写（post_process_grounded_object_detection 的参数名在不同版本中变过），升级前请核对。
+transformers==4.57.1
+Pillow
