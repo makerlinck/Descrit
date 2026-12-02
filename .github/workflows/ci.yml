@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate OpenAPI
-        run: pipx run --spec openapi-spec-validator==0.9.0 openapi-spec-validator contracts/openapi.yaml
+        run: pipx run --spec openapi-spec-validator==0.9.0 openapi-spec-validator contracts/openapi.yaml contracts/region-provider.yaml
 
   rust:
     name: rust (${{ matrix.os }})

@@ -1,0 +1,272 @@
+openapi: 3.1.0
+info:
+  title: Descrit 区域提供方协议（descrit.region.v1）
+  version: "1"
+  description: |
+    Descrit 调用外部区域提供方（开放词汇的检测、定位与文字识别模型的适配服务）所用的 HTTP 协议。
+    服务端是适配器（由用户运行，任何语言实现），客户端是 Descrit；Descrit 中的配置见 contracts/openapi.yaml 的 RegionProviderInput。
+
+    **地址与鉴权**
+    - 配置的 base_url 可以带路径前缀，Descrit 在其后拼接 `/info`、`/locate`；
+    - 配置了凭据时，Descrit 在两个接口的请求上都带 `Authorization: Bearer <secret>`；没有配置时不带。
+      需要鉴权的适配器在缺少或不匹配时返回 401 或 403；
+    - 请求与响应都是 `application/json`（UTF-8）。
+
+    **调用方式**
+    - 每次标注任务开始执行（首次与重启后续跑）时调用一次 `/info`；测试连接时也调用；
+    - 每张图片只调用一次 `/locate`，一次带上这张图片的全部查询（至多 `/info` 的 max_queries 个）。适配器内部如何分批与 Descrit 无关；
+    - 同时发往一个适配器的请求不超过该提供方配置的 concurrency；每个请求的超时（首字节、读取空闲与总时长）为配置的 timeout_seconds，
+      超时或取消时 Descrit 直接断开连接，适配器应当容忍；
+    - 响应体至多 4 MiB，超出时中止并按无效输出处理。
+
+    **状态码**（适配器只需返回其中适用的；错误响应的响应体任意，Descrit 只用于日志与错误说明，不解析）
+    - 200：成功；单个查询的失败放在结果的 status 中，不用 HTTP 状态表达；
+    - 401、403：鉴权失败。正在执行的任务立即整体失败（`region_unavailable`），不重试；
+    - 404：接口不存在（通常是 base_url 不对）。同上，任务立即整体失败；
+    - 429、500、502、503、504：暂时不可用。Descrit 至多重试 2 次（间隔 1 秒、4 秒；带 `Retry-After` 时遵从它，上限 30 秒），
+      仍然失败时这张图片失败（可以重试），同一任务中连续 5 张图片如此时任务整体失败；
+    - 其它 4xx（如 400、413、422）：Descrit 认为这张图片被拒绝，不重试、不可重试（`provider_refused`）；
+    - 200 但响应体不符合本协议（无法解析、缺少必填字段），或全部查询的 status 都是 error：这张图片的输出无效（`provider_output_invalid`，可以重试），
+      连续 10 张时任务整体失败。
+    Descrit 解析响应时忽略未声明的字段，但适配器不应依赖这一点。
+
+    **坐标约定**
+    - 坐标相对于**本次发送的图像**，归一化到 [0, 1]：原点在左上角，x 向右、y 向下；框为 `[x_min, y_min, x_max, y_max]`，点为 `[x, y]`；
+    - 发送的图像已按 EXIF 方向校正（JPEG 中不再带方向标记，适配器不得再旋转），透明区域已合成到白底，只缩小不裁剪、不补边，宽高比与原图一致；
+    - Descrit 对框的处理：落在 [-0.01, 1.01] 内的值夹到 [0, 1]；超出这个范围、`x_max ≤ x_min` 或 `y_max ≤ y_min`、面积小于整图 0.05% 的框丢弃并计数。
+      之后按原图尺寸换算为 Descrit 的基准坐标（原点在图像中心的绝对像素）。
+
+    **结果的使用**（适配器无需实现，供理解各字段的作用）
+    - term、custom 查询的框成为 object 条目；watermark 的框成为 watermark 条目，text 为它识别出的原文；text 查询的框成为 text 条目，
+      text 为原文；border 查询只判断有没有边框，找到任何框都只产生一个整图的 border 条目；
+    - 同一查询中 IoU ≥ 0.9 的框只保留第一个；watermark 与 text 查询的框 IoU ≥ 0.9 时合并为一个 watermark 条目（原文取 text 查询的结果）；
+      每张图片至多 64 个条目；
+    - points 与框是不同的输出：点不会转成框，只随结果记录；
+    - score 只用于显示，没有校准过的置信度时应当为 null，不要伪造。
+
+servers:
+  - url: "{base_url}"
+    description: 提供方配置的 base_url
+    variables:
+      base_url:
+        default: http://127.0.0.1:8000
+
+security:
+  - {}
+  - bearer: []
+
+paths:
+  /info:
+    get:
+      operationId: getInfo
+      summary: 协议版本与模型信息
+      description: |
+        模型与 revision 构成 Descrit 中提议的 provider_version（`<model>@<revision>`），同一模型与参数再次运行时，被拒绝过的框不再提出。
+        换了模型或权重时应当报告不同的 model 或 revision。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Info" }
+        "401": { description: 缺少凭据或凭据不匹配 }
+        "403": { description: 凭据没有权限 }
+
+  /locate:
+    post:
+      operationId: locate
+      summary: 对一张图片执行一组查询
+      description: |
+        对每个查询独立地定位。results 中每个查询恰好一项，按 id 对应；单个查询出错不影响其它查询。
+        id 缺失、重复或不在请求中的结果被丢弃并计数，没有有效结果的查询按 error 处理。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LocateRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LocateResponse" }
+        "400": { description: 请求不合法；Descrit 视为这张图片被拒绝，不重试 }
+        "401": { description: 缺少凭据或凭据不匹配 }
+        "403": { description: 凭据没有权限 }
+        "413": { description: 图像过大；Descrit 视为这张图片被拒绝，不重试 }
+        "429":
+          description: 请求过多，稍后重试
+          headers:
+            Retry-After:
+              description: 秒数；Descrit 等待的上限为 30 秒
+              schema: { type: integer, minimum: 0 }
+        "503":
+          description: 暂时不可用（例如模型正在加载），稍后重试
+          headers:
+            Retry-After:
+              description: 秒数；Descrit 等待的上限为 30 秒
+              schema: { type: integer, minimum: 0 }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: Descrit 中为该提供方配置的凭据；没有配置时不发送
+
+  schemas:
+    Protocol:
+      type: string
+      const: descrit.region.v1
+      description: 协议标识。不兼容的修改换新的标识；Descrit 只接受它支持的标识（测试连接时报告 protocol_unsupported）
+
+    Info:
+      type: object
+      required: [protocol, model, revision, adapter, max_queries, max_image_edge]
+      additionalProperties: false
+      properties:
+        protocol: { $ref: "#/components/schemas/Protocol" }
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 模型的名称，如 `LocateAnything-3B`
+        revision:
+          type: [string, "null"]
+          maxLength: 100
+          description: 模型权重的版本，如上游仓库的提交哈希；不知道时为 null（Descrit 记为 `-`）
+        adapter:
+          type: [string, "null"]
+          maxLength: 100
+          description: 适配器的名称与版本，如 `descrit-locateanything/0.1.0`；只用于记录
+        max_queries:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: 一次 locate 至多接受的查询数。Descrit 按固定查询、自定义查询、可定位词条的顺序排列查询，超出时从末尾截去
+        max_image_edge:
+          type: [integer, "null"]
+          minimum: 64
+          description: 适配器能接受的图像长边上限；Descrit 发送的长边取它与提供方配置的较小值。null 表示没有要求
+
+    LocateRequest:
+      type: object
+      required: [protocol, image, queries, max_boxes_per_query]
+      additionalProperties: false
+      properties:
+        protocol: { $ref: "#/components/schemas/Protocol" }
+        image: { $ref: "#/components/schemas/Image" }
+        queries:
+          type: array
+          minItems: 1
+          maxItems: 256
+          description: 不超过 /info 的 max_queries
+          items: { $ref: "#/components/schemas/Query" }
+        max_boxes_per_query:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: 每个查询至多返回的框数；多出的框 Descrit 丢弃
+
+    Image:
+      type: object
+      required: [media_type, data, width, height]
+      additionalProperties: false
+      description: 要定位的图像（见「坐标约定」）。JPEG，单张不超过 3.5 MiB（base64 之前）
+      properties:
+        media_type: { type: string, const: image/jpeg }
+        data: { type: string, contentEncoding: base64, description: JPEG 字节的标准 base64（带填充，不带 data URL 前缀） }
+        width: { type: integer, minimum: 1, description: 发送的图像的宽（像素），与 JPEG 本身一致 }
+        height: { type: integer, minimum: 1, description: 发送的图像的高（像素），与 JPEG 本身一致 }
+
+    QueryKind:
+      type: string
+      enum: [term, custom, watermark, text, border]
+      description: |
+        term：一个词条的表面形式（如 `red umbrella`、`school uniform`）；custom：用户写的查询文字；
+        watermark：水印或署名；text：画面中的文字（招牌、对白、标题等）；border：图像的边框。
+        watermark 与 text 查询应当在结果的框上给出识别出的原文（text 字段）
+
+    Query:
+      type: object
+      required: [id, text, kind]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 16
+          description: 在本次请求中唯一（Descrit 使用 `q1`、`q2`……）；适配器应当把它当作不透明的字符串原样返回
+        text:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: 查询文字（英文）。watermark、text、border 查询的文字分别是 `watermark`、`text`、`border`
+        kind: { $ref: "#/components/schemas/QueryKind" }
+
+    LocateResponse:
+      type: object
+      required: [model, revision, results]
+      additionalProperties: false
+      properties:
+        model: { type: string, description: 实际使用的模型，应当与 /info 一致（Descrit 记录它，不用它判断） }
+        revision: { type: [string, "null"] }
+        results:
+          type: array
+          description: 每个查询恰好一项，顺序不限
+          items: { $ref: "#/components/schemas/QueryResult" }
+
+    QueryResult:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: { type: string, description: 对应的查询 id }
+        status:
+          type: string
+          enum: [ok, empty, error]
+          description: |
+            ok：找到了（boxes 或 points 不为空）；empty：确实没有找到；error：这个查询处理失败（例如模型输出被截断或无法解析），
+            Descrit 把它记为出错的查询，不当作「没有找到」
+        boxes:
+          type: array
+          default: []
+          description: status 为 ok 时找到的框，至多 max_boxes_per_query 个；empty 与 error 时为空或省略
+          items: { $ref: "#/components/schemas/Box" }
+        points:
+          type: array
+          default: []
+          description: 模型给出的点（不是框），可以省略
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            description: "[x, y]，归一化坐标"
+            items: { type: number }
+        message:
+          type: [string, "null"]
+          description: status 为 error 时的说明，只用于记录（Descrit 截断过长的内容）
+
+    Box:
+      type: object
+      required: [box]
+      additionalProperties: false
+      properties:
+        box:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: "[x_min, y_min, x_max, y_max]，归一化坐标（见「坐标约定」）"
+          items: { type: number }
+        score:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          default: null
+          description: 置信度；模型没有校准过的置信度时为 null 或省略，不要伪造
+        text:
+          type: [string, "null"]
+          default: null
+          description: |
+            框中文字的原文（任何语言，原样），只用于 watermark 与 text 查询；其它查询为 null 或省略（给出时 Descrit 忽略）。
+            Descrit 去掉首尾空白，超过 500 个字符的截断，空串当作 null

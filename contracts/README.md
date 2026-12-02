@@ -5,13 +5,14 @@
 | 文件 | 内容 |
 | --- | --- |
 | `openapi.yaml` | HTTP 接口、WebSocket 事件结构、错误格式（OpenAPI 3.1） |
+| `region-provider.yaml` | 区域提供方协议 `descrit.region.v1`：Descrit 调用外部区域定位服务（适配器）的 HTTP 接口（OpenAPI 3.1） |
 
 ## 规则
 
 1. **契约先行**：新增或修改接口，先改契约并合入 main，再写实现；
 2. **只在 main 上改**：开发分支不得修改 `contracts/`。实现中发现契约有错或不够用时，向负责人报告，由负责人在 main 上修改后通知双方合并 main；
 3. **1.0 前不保证兼容**：契约可以不兼容地修改，不保留旧字段、旧接口，也不做过渡期（见 `docs/README.md` §7）；
-4. **校验**：每次修改后运行 `uvx --from openapi-spec-validator openapi-spec-validator contracts/openapi.yaml`。
+4. **校验**：每次修改后对两个文件分别运行 `uvx --from openapi-spec-validator openapi-spec-validator contracts/<文件>`。
 
 ## 双方如何使用
 
@@ -47,6 +48,9 @@
 | 等价关系 | 两个指同一个东西的词条（资源库或参考词条）记录为等价（`/api/equivalences`）：对称、可传递，每个参考词库在一组中至多一个成员；只是词表层面的记录，不改动基准、可以撤销。改写基准只在用户执行「统一资源库中的词条记录」时发生 |
 | 词条与参考词条的 ID | `term_id`、`reference_term_id` 为正整数；`reference_term_id` 在所属参考词库中按名称稳定（参考词库更新时，仍存在的名称保留 ID） |
 | 同步的推理 | `POST /api/models/{model_id}/test` 同步执行，首次加载模型可能需要数秒；客户端不设短于 120 秒的超时。批量推理一律走任务（`POST /api/annotate`） |
+| 同步的远程调用 | 列出 LLM 端点上的模型（`POST /api/llm/providers/models`）与测试 LLM 模型、区域提供方（`POST /api/llm/providers/test`、`POST /api/region/providers/test`）同步调用外部服务，可以用于尚未保存的配置；外部一侧的失败返回 200 与结构化的错误类别，不用 HTTP 错误码表达。客户端的超时不短于请求中 `timeout_seconds × 2 + 30` 秒。批量的远程调用一律走任务 |
+| 凭据只写 | 凭据（API key 等）经 `PUT /api/credentials/{name}` 写入，之后任何接口都不返回明文，只返回名称、引用方与更新时间；提供方只按名称引用凭据，由服务端取出明文注入请求，明文不经过浏览器的读取路径。日志与错误信息中不出现明文。前端只在输入框的状态中持有明文，不放进请求缓存、URL 与日志 |
+| 外部协议 | `region-provider.yaml` 是 Descrit 与外部服务之间的协议，不是前后端契约：服务端是用户运行的适配器，Descrit 是客户端。修改同样只在 main 上进行；不兼容的修改换新的协议标识（`descrit.region.v2`），不在原标识下改变含义，因为适配器与 Descrit 分别发布。Descrit 的契约测试用 mock 适配器覆盖它，CI 不连接真实的模型服务 |
 | 自动获取 | 运行库与模型只在用户确认后经 `POST /api/models/catalog/{item_id}/fetch` 下载（fetch 任务），服务端从不自动下载。清单随 Descrit 版本固定（版本、revision、SHA-256），只认内置的哈希，镜像与代理不影响校验；运行库安装到托管目录、加载前再次核对，模型安装为带 manifest 的模型目录。安装位置已被占用时不覆盖 |
 | 问题的生命周期 | 自动问题（`pending_proposals`、`unknown_terms`、`batch_defects`、`patch_stale`）在条件出现时由服务端打开，条件消失时自动解决（`resolved_by: system`）；手动问题（`batch_failed`）只能手动解决。忽略（dismissed）的问题在条件消失后保持 dismissed，条件再次出现时开一个新的问题。同一对象同一类型同时至多有一个 open 或 dismissed 且条件仍在的问题 |
 | 下载原图 | `GET /media/originals/{asset_id}?download=true` 另带 `Content-Disposition: attachment`，文件名由资源标题与扩展名生成（见接口说明）；供拖出导出与下载按钮使用 |
