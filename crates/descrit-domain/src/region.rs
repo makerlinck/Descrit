@@ -332,13 +332,15 @@ struct Candidate {
 }
 
 /// 处理 `locate` 的结果。`base_items` 为写入时基准的条目：确定性 id 与其中 label 不同的条目同名时，
-/// 在哈希输入后追加序号重新生成（同一结果内的 id 也不重复）。
+/// 在哈希输入后追加序号重新生成（同一结果内的 id 也不重复）。每个查询只取返回顺序中的前
+/// `max_boxes_per_query` 个框，多出的丢弃并计入 dropped_boxes。
 pub fn process_region_reply(
     plan: &QueryPlan,
     reply: &RegionReply,
     size: ReferenceSize,
     provider_version: &str,
     base_items: &[BaselineItem],
+    max_boxes_per_query: u32,
 ) -> RegionOutcome {
     let n = plan.queries.len();
     let mut dropped_results = reply.dropped_results;
@@ -377,7 +379,9 @@ pub fn process_region_reply(
             continue;
         };
         let mut kept: Vec<[f64; 4]> = Vec::new();
-        for b in &result.boxes {
+        let limit = max_boxes_per_query.max(1) as usize;
+        dropped_boxes += result.boxes.len().saturating_sub(limit) as u32;
+        for b in result.boxes.iter().take(limit) {
             let Some(nb) = clamp_box(b.bbox) else {
                 dropped_boxes += 1;
                 continue;
@@ -658,7 +662,7 @@ mod tests {
         ]);
         r.dropped_results = 1;
         r.invalid_boxes = 2;
-        let out = process_region_reply(&plan, &r, SIZE, "m@-", &[]);
+        let out = process_region_reply(&plan, &r, SIZE, "m@-", &[], 16);
         assert_eq!(out.dropped_results, 3);
         assert_eq!(out.dropped_boxes, 2 + 3);
         let statuses: Vec<(RegionQueryKind, RegionStatus, u32)> = out
@@ -696,7 +700,7 @@ mod tests {
         assert!(out.not_located.is_empty());
         assert!(!out.all_failed());
         // 结果全部出错
-        let none = process_region_reply(&plan, &reply(vec![]), SIZE, "m@-", &[]);
+        let none = process_region_reply(&plan, &reply(vec![]), SIZE, "m@-", &[], 16);
         assert!(none.all_failed());
         assert!(none.entries.is_empty());
     }
@@ -735,6 +739,7 @@ mod tests {
             SIZE,
             "m@-",
             &[],
+            16,
         );
         let items: Vec<(ItemLabel, &str, Option<&str>)> = out
             .entries
@@ -818,23 +823,68 @@ mod tests {
             result("q1", RegionStatus::Ok, boxes.clone()),
             result("q2", RegionStatus::Ok, boxes),
         ]);
-        let first = process_region_reply(&plan, &rr, SIZE, "m@-", &[]);
-        let again = process_region_reply(&plan, &rr, SIZE, "m@-", &[]);
+        let first = process_region_reply(&plan, &rr, SIZE, "m@-", &[], 16);
+        let again = process_region_reply(&plan, &rr, SIZE, "m@-", &[], 16);
         assert_eq!(first, again, "确定性");
         let cup_id = first.entries[0].item.id.clone();
         // 基准中同名、label 相同（接受后改过 bbox）：沿用 id
         let mut adjusted = first.entries[0].item.clone();
         adjusted.bbox = [0.0, 0.0, 10.0, 10.0];
-        let same = process_region_reply(&plan, &rr, SIZE, "m@-", &[adjusted]);
+        let same = process_region_reply(&plan, &rr, SIZE, "m@-", &[adjusted], 16);
         assert_eq!(same.entries[0].item.id, cup_id);
         // 基准中同名、label 不同：改用追加序号的 id
         let mut other = first.entries[0].item.clone();
         other.label = ItemLabel::Censor;
-        let moved = process_region_reply(&plan, &rr, SIZE, "m@-", &[other]);
+        let moved = process_region_reply(&plan, &rr, SIZE, "m@-", &[other], 16);
         assert_ne!(moved.entries[0].item.id, cup_id);
         assert_eq!(
             moved.entries[0].item.id,
             region_item_id("m@-", ItemLabel::Object, "cup", [0.1, 0.1, 0.5, 0.5], 1)
+        );
+    }
+
+    #[test]
+    fn boxes_beyond_the_per_query_limit_are_dropped_in_order() {
+        let plan = plan_region_queries(&[], &[], &names(&["cat", "dog"]), 32);
+        let four: Vec<RegionBox> = (0..4)
+            .map(|j| {
+                let x = f64::from(j) * 0.25;
+                bx([x, 0.0, x + 0.2, 0.5], None)
+            })
+            .collect();
+        let out = process_region_reply(
+            &plan,
+            &reply(vec![
+                result("q1", RegionStatus::Ok, four.clone()),
+                result("q2", RegionStatus::Ok, four[..1].to_vec()),
+            ]),
+            SIZE,
+            "m@-",
+            &[],
+            2,
+        );
+        assert_eq!(
+            out.queries.iter().map(|q| q.boxes).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(out.dropped_boxes, 2, "多出的框计入 dropped_boxes");
+        // 按返回的顺序取前两个
+        let xs: Vec<f64> = out.entries.iter().map(|e| e.item.bbox[0]).collect();
+        let first = process_region_reply(
+            &plan,
+            &reply(vec![result("q1", RegionStatus::Ok, four[..2].to_vec())]),
+            SIZE,
+            "m@-",
+            &[],
+            2,
+        );
+        assert_eq!(
+            xs[..2],
+            first
+                .entries
+                .iter()
+                .map(|e| e.item.bbox[0])
+                .collect::<Vec<_>>()[..]
         );
     }
 
@@ -858,7 +908,7 @@ mod tests {
                 r
             })
             .collect();
-        let out = process_region_reply(&plan, &reply(results), SIZE, "m@-", &[]);
+        let out = process_region_reply(&plan, &reply(results), SIZE, "m@-", &[], 16);
         assert_eq!(out.entries.len(), MAX_REGION_ITEMS);
         assert_eq!(out.dropped_boxes, 80 - 64);
         assert_eq!(out.queries[15].boxes, 4);

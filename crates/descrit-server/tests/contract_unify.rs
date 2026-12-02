@@ -82,7 +82,7 @@ async fn annotate(s: &TestServer, ids: &[String]) {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": ids},
-                   "runs": [{"provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");

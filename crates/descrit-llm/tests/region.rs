@@ -221,6 +221,9 @@ fn locate_results_are_parsed_leniently() {
             .all(|b| b.score.is_none() && b.text.is_none())
     );
     assert_eq!(r.results[0].points, vec![[0.1, 0.2]]);
+    // 超发的框原样交给调用方（按 max_boxes_per_query 截断在 domain 中）
+    let r = get(RegionScenario::TooManyBoxes);
+    assert_eq!(r.results[0].boxes.len(), 20);
     assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
 }
 

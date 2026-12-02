@@ -356,6 +356,7 @@ impl App {
                 expected_revision: revision,
                 content,
                 reject: vec![],
+                accept: vec![],
             },
         )?;
         Ok(())

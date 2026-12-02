@@ -202,8 +202,8 @@ fn complete(conn: &Connection, rows: Vec<JobRow>) -> QueryResult<Vec<JobView>> {
                         .transpose()
                         .map_err(data_err)?;
                 }
-                // 与 App::retry_job 一致：整体失败的任务、被取消的 compile / export 任务（继续处理剩余的项），或含有
-                // 可重试失败项的已结束任务
+                // 与 App::retry_job 一致：整体失败的任务、被取消后可以续跑的任务（compile、export 与 annotate，
+                // 继续处理剩余的项），或含有可重试失败项的已结束任务
                 view.retryable = match view.status {
                     JobStatus::Failed => true,
                     JobStatus::Cancelled if view.kind.resumable_after_cancel() => true,

@@ -871,3 +871,30 @@ fn fix_on_repair_is_valid_in_the_repair_round() {
     }
     assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
 }
+
+/// 修复的一轮中回复的文字为空（例如只有推理内容）：Anthropic 不发送内容为空的消息（API 拒绝它）。
+#[test]
+fn empty_messages_are_not_sent_to_anthropic() {
+    let mock = MockLlm::start().unwrap();
+    let (c, _) = clients();
+    let ep = endpoint(&mock, LlmProtocol::Anthropic, None);
+    let mut req = chat_request("m", JsonMode::None, None);
+    req.messages.push(ChatMessage {
+        role: Role::Assistant,
+        parts: vec![Part::Text("  \n".into())],
+    });
+    req.messages.push(ChatMessage {
+        role: Role::User,
+        parts: vec![Part::Text("Reply again with only the JSON object.".into())],
+    });
+    c.llm.chat(&ep, &req, &cancel()).unwrap();
+    assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
+    let body = mock.stats().calls_to(ANTHROPIC_MESSAGES)[0].json().unwrap();
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "user"]);
+}

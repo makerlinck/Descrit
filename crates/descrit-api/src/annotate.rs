@@ -6,12 +6,13 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use descrit_app::{
-    AnnotateRequest, AutofillPatch, ManifestSource, ModelRegistry, NlGatePatch, RunRequest,
-    SettingsPatch, TagCategory, catalog_items,
+    AnnotateRequest, AnnotatorRun, AutofillPatch, DescriptionRunRequest, ManifestSource,
+    ModelRegistry, NlGatePatch, RegionRunRequest, RunRequest, SettingsPatch, TagCategory,
+    catalog_items,
 };
 use descrit_domain::{
     AssetId, ExecutionProvider, JobId, ModelProblem, PROVIDER_WD14, ProposalKind, Rating,
-    RatingScores, RemoteProviderProblem, VocabularyId,
+    RatingScores, RegionQueryKind, RemoteProviderProblem, VocabularyId,
 };
 use descrit_query::{JobView, SettingsView};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -55,17 +56,60 @@ pub async fn annotators(State(s): State<ApiState>) -> ApiResult<Json<AnnotatorLi
     .await
 }
 
+/// 契约 `AnnotatorRun`（按 `type` 区分）。
 #[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunBody {
+    Tagger {
+        provider: String,
+        model_id: String,
+        #[serde(default)]
+        kinds: Option<Vec<ProposalKind>>,
+        #[serde(default)]
+        general_threshold: Option<f64>,
+        #[serde(default)]
+        character_threshold: Option<f64>,
+    },
+    Region {
+        provider: String,
+        #[serde(default)]
+        queries: Option<RegionQueriesBody>,
+        #[serde(default)]
+        max_boxes_per_query: Option<u32>,
+    },
+    Description {
+        provider: String,
+        #[serde(default)]
+        references: Option<ReferencesBody>,
+        #[serde(default)]
+        max_reference_terms: Option<u32>,
+    },
+}
+
+/// 契约 `RegionRun.queries`。
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct RunBody {
-    provider: String,
-    model_id: String,
+pub struct RegionQueriesBody {
     #[serde(default)]
-    kinds: Option<Vec<ProposalKind>>,
+    localizable_terms: Option<bool>,
     #[serde(default)]
-    general_threshold: Option<f64>,
+    custom: Option<Vec<String>>,
     #[serde(default)]
-    character_threshold: Option<f64>,
+    fixed: Option<Vec<RegionQueryKind>>,
+}
+
+/// 契约 `DescriptionRun.references`。
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ReferencesBody {
+    #[serde(default)]
+    character: Option<bool>,
+    #[serde(default)]
+    localizable: Option<bool>,
+    #[serde(default)]
+    other_general: Option<bool>,
+    #[serde(default)]
+    regions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -75,23 +119,60 @@ pub struct AnnotateBody {
     runs: Vec<RunBody>,
 }
 
+fn run_request(r: RunBody) -> AnnotatorRun {
+    match r {
+        RunBody::Tagger {
+            provider,
+            model_id,
+            kinds,
+            general_threshold,
+            character_threshold,
+        } => AnnotatorRun::Tagger(RunRequest {
+            provider,
+            model_id,
+            kinds,
+            general_threshold,
+            character_threshold,
+        }),
+        RunBody::Region {
+            provider,
+            queries,
+            max_boxes_per_query,
+        } => {
+            let q = queries.unwrap_or_default();
+            AnnotatorRun::Region(RegionRunRequest {
+                provider,
+                localizable_terms: q.localizable_terms,
+                custom: q.custom,
+                fixed: q.fixed,
+                max_boxes_per_query,
+            })
+        }
+        RunBody::Description {
+            provider,
+            references,
+            max_reference_terms,
+        } => {
+            let r = references.unwrap_or_default();
+            AnnotatorRun::Description(DescriptionRunRequest {
+                provider,
+                character: r.character,
+                localizable: r.localizable,
+                other_general: r.other_general,
+                regions: r.regions,
+                max_reference_terms,
+            })
+        }
+    }
+}
+
 pub async fn annotate(
     State(s): State<ApiState>,
     ApiJson(body): ApiJson<AnnotateBody>,
 ) -> ApiResult<(StatusCode, Json<JobView>)> {
     blocking(move || {
         let assets = body.selection.resolve(&s)?;
-        let runs = body
-            .runs
-            .into_iter()
-            .map(|r| RunRequest {
-                provider: r.provider,
-                model_id: r.model_id,
-                kinds: r.kinds,
-                general_threshold: r.general_threshold,
-                character_threshold: r.character_threshold,
-            })
-            .collect();
+        let runs = body.runs.into_iter().map(run_request).collect();
         let id = s.app.annotate(AnnotateRequest { assets, runs })?;
         Ok((StatusCode::ACCEPTED, crate::jobs::view(&s, id)?))
     })

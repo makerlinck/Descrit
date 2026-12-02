@@ -600,6 +600,7 @@ fn verify(h: &Harness, asset: &descrit_domain::AssetId, names: &[&str]) -> Vec<S
                 expected_revision: rev,
                 content: tags(names),
                 reject: vec![],
+                accept: vec![],
             },
         )
         .unwrap();
@@ -753,13 +754,16 @@ fn accepted_proposals_take_categories_from_the_provider_vocabulary() {
     h.app
         .annotate(crate::AnnotateRequest {
             assets: vec![a.clone()],
-            runs: vec![crate::RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: Some(vec![descrit_domain::ProposalKind::Tags]),
-                general_threshold: None,
-                character_threshold: None,
-            }],
+            runs: vec![
+                crate::RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: Some(vec![descrit_domain::ProposalKind::Tags]),
+                    general_threshold: None,
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();
@@ -814,13 +818,16 @@ fn provider_output_resolves_names_and_creates_only_auto_filled_terms() {
         .app
         .annotate(crate::AnnotateRequest {
             assets: assets.clone(),
-            runs: vec![crate::RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: None,
-                general_threshold: Some(0.05),
-                character_threshold: None,
-            }],
+            runs: vec![
+                crate::RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: None,
+                    general_threshold: Some(0.05),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();
@@ -858,13 +865,16 @@ fn provider_output_resolves_names_and_creates_only_auto_filled_terms() {
     h.app
         .annotate(crate::AnnotateRequest {
             assets: vec![c.clone()],
-            runs: vec![crate::RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: Some(vec![descrit_domain::ProposalKind::Tags]),
-                general_threshold: None,
-                character_threshold: Some(0.4),
-            }],
+            runs: vec![
+                crate::RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: Some(vec![descrit_domain::ProposalKind::Tags]),
+                    general_threshold: None,
+                    character_threshold: Some(0.4),
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();

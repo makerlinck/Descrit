@@ -218,6 +218,18 @@ impl ErrorCode {
         Self::CONTENT_ERRORS.contains(&self)
     }
 
+    /// 来自某个远程提供方的错误：任务与任务项的错误中带上出错的提供方（`JobError.provider`）。
+    pub const REMOTE_PROVIDER_ERRORS: [ErrorCode; 4] = [
+        Self::LlmUnavailable,
+        Self::RegionUnavailable,
+        Self::ProviderOutputInvalid,
+        Self::ProviderRefused,
+    ];
+
+    pub fn is_remote_provider_error(self) -> bool {
+        Self::REMOTE_PROVIDER_ERRORS.contains(&self)
+    }
+
     /// 契约中的名字（`snake_case`）。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -313,13 +325,40 @@ pub fn retryable_item_error_sql(kind_column: &str, error_column: &str) -> String
 pub struct JobError {
     pub code: ErrorCode,
     pub message: String,
+    /// 出错的远程提供方（`llm:<提供方>/<模型 key>`、`region:<名称>`）：只在来自远程提供方的错误
+    /// （[`ErrorCode::REMOTE_PROVIDER_ERRORS`]）中出现，其它错误不带这个字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 impl JobError {
+    /// 不来自远程提供方的错误。
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        debug_assert!(
+            !code.is_remote_provider_error(),
+            "{code:?} must name the provider (JobError::remote)"
+        );
         Self {
             code,
             message: message.into(),
+            provider: None,
+        }
+    }
+
+    /// 来自远程提供方的错误（`code` 为 [`ErrorCode::REMOTE_PROVIDER_ERRORS`] 之一），带上出错的提供方。
+    pub fn remote(
+        code: ErrorCode,
+        provider: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        debug_assert!(
+            code.is_remote_provider_error(),
+            "{code:?} is not a remote provider error"
+        );
+        Self {
+            code,
+            message: message.into(),
+            provider: Some(provider.into()),
         }
     }
 }
@@ -1270,5 +1309,28 @@ mod tests {
         assert!(s.is_expired(t(1001 + UPLOAD_IDLE_TIMEOUT_MS)));
         assert!(s.ensure_open(t(2000)).is_ok());
         assert!(s.ensure_open(t(1001 + UPLOAD_IDLE_TIMEOUT_MS)).is_err());
+    }
+
+    #[test]
+    fn only_remote_provider_errors_name_the_provider() {
+        let plain = JobError::new(ErrorCode::NotFound, "gone");
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"code": "not_found", "message": "gone"}),
+            "其它错误不带 provider"
+        );
+        let remote = JobError::remote(ErrorCode::ProviderRefused, "llm:local/qwen", "refused");
+        assert_eq!(
+            serde_json::to_value(&remote).unwrap(),
+            serde_json::json!({"code": "provider_refused", "message": "refused", "provider": "llm:local/qwen"})
+        );
+        // 之前存下的 JSON（没有 provider）照常读取
+        let old: JobError =
+            serde_json::from_str(r#"{"code": "internal", "message": "x"}"#).unwrap();
+        assert_eq!(old.provider, None);
+        for code in ErrorCode::REMOTE_PROVIDER_ERRORS {
+            assert!(code.is_remote_provider_error());
+        }
+        assert!(!ErrorCode::ModelUnavailable.is_remote_provider_error());
     }
 }

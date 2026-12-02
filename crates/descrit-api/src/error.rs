@@ -124,7 +124,8 @@ impl From<AppError> for ApiError {
             | AppError::RevisionConflict { .. }
             | AppError::TermExists { .. }
             | AppError::NearDuplicate { .. }
-            | AppError::ModelUnavailable { .. } => StatusCode::CONFLICT,
+            | AppError::ModelUnavailable { .. }
+            | AppError::RemoteUnavailable { .. } => StatusCode::CONFLICT,
             AppError::PathNotAllowed(_) => StatusCode::FORBIDDEN,
             AppError::Store(_) | AppError::Io(_) | AppError::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -137,6 +138,9 @@ impl From<AppError> for ApiError {
             AppError::TermExists { term_id, .. } => Some(json!({ "term_id": term_id })),
             AppError::NearDuplicate { term_ids, .. } => Some(json!({ "term_ids": term_ids })),
             AppError::ModelUnavailable { problem, .. } => Some(json!({ "problem": problem })),
+            AppError::RemoteUnavailable {
+                provider, problem, ..
+            } => Some(json!({ "provider": provider, "problem": problem.as_str() })),
             AppError::VocabularyConflict { vocabulary, .. } => {
                 Some(json!({ "reference_vocabulary_id": vocabulary }))
             }

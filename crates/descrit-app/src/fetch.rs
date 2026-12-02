@@ -204,10 +204,10 @@ impl App {
         ))
     }
 
-    /// 本任务的取消标记（取消任务或关闭服务时设置）。关闭服务开始之后登记的标记一开始就是设置的。
-    fn fetch_cancel(&self, job: JobId) -> Arc<AtomicBool> {
+    /// 本任务这一步的取消标记（取消任务或关闭服务时设置）。关闭服务开始之后登记的标记一开始就是设置的。
+    pub(crate) fn job_cancel(&self, job: JobId) -> Arc<AtomicBool> {
         let mut cancels = self
-            .fetch_cancels
+            .job_cancels
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // 持锁时读取 stopping（`interrupt_jobs` 也持锁设置它）：否则在读取与登记之间开始关闭时，登记的标记
@@ -217,17 +217,17 @@ impl App {
         flag
     }
 
-    fn forget_fetch_cancel(&self, job: JobId) {
-        self.fetch_cancels
+    pub(crate) fn forget_job_cancel(&self, job: JobId) {
+        self.job_cancels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&job);
     }
 
-    /// 中止正在进行的获取任务的下载（取消请求）。
-    pub(crate) fn abort_fetch(&self, job: JobId) {
+    /// 中止正在进行的一步（取消请求）：获取任务的下载、标注任务在途的远程请求。
+    pub(crate) fn abort_job(&self, job: JobId) {
         if let Some(flag) = self
-            .fetch_cancels
+            .job_cancels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&job)
@@ -236,11 +236,11 @@ impl App {
         }
     }
 
-    /// 关闭服务：中止所有正在进行的下载（不等下载完成）。任务保持 running，下次启动时续跑并从 `.part` 续传。
-    /// 之后开始的下载会立即中止。
+    /// 关闭服务：中止所有正在进行的下载与远程请求（不等它们完成）。任务保持 running，下次启动时续跑：下载从
+    /// `.part` 续传，标注任务中被中止的项保持 pending。之后开始的下载与远程请求会立即中止。
     pub fn interrupt_jobs(&self) {
         let cancels = self
-            .fetch_cancels
+            .job_cancels
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.stopping.store(true, Ordering::SeqCst);
@@ -293,7 +293,7 @@ impl App {
                 job.id
             )));
         };
-        let cancel = self.fetch_cancel(job.id);
+        let cancel = self.job_cancel(job.id);
         // 登记之后再看一次：取消请求可能在取出任务与登记之间到达
         let fresh = {
             let mut tx = self.ports.store.begin()?;
@@ -301,12 +301,12 @@ impl App {
                 .ok_or_else(|| AppError::NotFound(format!("job {}", job.id)))?
         };
         if fresh.cancel_requested || fresh.status != JobStatus::Running {
-            self.forget_fetch_cancel(job.id);
+            self.forget_job_cancel(job.id);
             return Ok(Step::Continue(StepReport::default()));
         }
         let registry = self.ports.models.registry();
         let Some(entry) = registry.catalog_entry(item_id).cloned() else {
-            self.forget_fetch_cancel(job.id);
+            self.forget_job_cancel(job.id);
             return self.finish_fetch_failed(
                 job.id,
                 JobError::new(
@@ -327,7 +327,7 @@ impl App {
             &mut observer,
             &cancel,
         );
-        self.forget_fetch_cancel(job.id);
+        self.forget_job_cancel(job.id);
         let flushed = observer.flush();
         if let Err(e) = flushed {
             tracing::warn!(job_id = %job.id, error = %e, "cannot record fetch progress");

@@ -73,6 +73,7 @@ fn verify(h: &Harness, asset: &descrit_domain::AssetId, names: &[&str]) {
                 expected_revision: rev,
                 content: tags(names),
                 reject: vec![],
+                accept: vec![],
             },
         )
         .unwrap();
@@ -495,13 +496,16 @@ fn resolution_with_deprecated_terms() {
     h.app
         .annotate(crate::AnnotateRequest {
             assets: vec![asset.clone()],
-            runs: vec![crate::RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: testing::TEST_MODEL.into(),
-                kinds: None,
-                general_threshold: Some(0.5),
-                character_threshold: None,
-            }],
+            runs: vec![
+                crate::RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: testing::TEST_MODEL.into(),
+                    kinds: None,
+                    general_threshold: Some(0.5),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();
@@ -564,13 +568,16 @@ fn representative_is_the_smallest_name_when_all_are_deprecated() {
     h.app
         .annotate(crate::AnnotateRequest {
             assets: vec![asset.clone()],
-            runs: vec![crate::RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: testing::TEST_MODEL.into(),
-                kinds: None,
-                general_threshold: Some(0.5),
-                character_threshold: None,
-            }],
+            runs: vec![
+                crate::RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: testing::TEST_MODEL.into(),
+                    kinds: None,
+                    general_threshold: Some(0.5),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();

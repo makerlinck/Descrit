@@ -80,7 +80,7 @@ pub(crate) fn chat_request(
         let mut texts = Vec::new();
         for p in &m.parts {
             match p {
-                Part::Text(text) if !text.is_empty() => {
+                Part::Text(text) if !text.trim().is_empty() => {
                     texts.push(json!({"type": "text", "text": text}));
                 }
                 Part::Text(_) => {}
@@ -98,6 +98,10 @@ pub(crate) fn chat_request(
             }
         }
         images.extend(texts);
+        // 内容为空的消息（例如空的 assistant 回复）不发送：API 拒绝它；相邻的同角色消息由 API 合并
+        if images.is_empty() {
+            continue;
+        }
         messages.push(json!({"role": role, "content": images}));
     }
     let mut body = json!({

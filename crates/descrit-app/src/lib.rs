@@ -1,6 +1,8 @@
 //! Descrit 应用层：用例与端口。所有写操作都经过这里。
 
+mod acquire;
 mod annotate;
+mod annotate_remote;
 mod assets;
 mod baseline;
 mod batches;
@@ -32,7 +34,7 @@ mod m2b_unify_tests;
 #[cfg(test)]
 mod m3_tests;
 #[cfg(test)]
-mod providers_tests;
+mod m4_tests;
 mod media;
 pub mod ml;
 mod models;
@@ -42,6 +44,8 @@ pub mod ports;
 mod profiles;
 mod proposals;
 mod providers;
+#[cfg(test)]
+mod providers_tests;
 mod references;
 pub mod remote;
 mod seed;
@@ -67,10 +71,12 @@ use descrit_domain::{
     MAX_EVENT_ASSET_IDS, ModelProblem, ProfileId, RunId, TargetId, TermId, VocabularyId,
 };
 
-pub use annotate::{AnnotateRequest, RunRequest};
+pub use annotate::{
+    AnnotateRequest, AnnotatorRun, DescriptionRunRequest, RegionRunRequest, RunRequest,
+};
 pub use baseline::{
-    BaselineCommitRequest, CommitResult, ProposalRejection, canonical_json, empty_document_json,
-    sha256_hex,
+    BaselineCommitRequest, CommitResult, ProposalAcceptance, ProposalRejection, canonical_json,
+    empty_document_json, sha256_hex,
 };
 pub use batches::{BatchCreate, STEP_MEMBERS};
 pub use collections::CollectionChange;
@@ -242,6 +248,15 @@ pub enum AppError {
         problem: ModelProblem,
         message: String,
     },
+    /// 提交标注时远程提供方（或 LLM 提供方下的模型）不存在，或它引用的凭据不存在：错误码为
+    /// `llm_unavailable` 或 `region_unavailable`（`details.provider`、`details.problem`）
+    #[error("{message}")]
+    RemoteUnavailable {
+        code: ErrorCode,
+        provider: String,
+        problem: RemoteRunProblem,
+        message: String,
+    },
     #[error("path not allowed: {0}")]
     PathNotAllowed(String),
     /// 编译配置或绑定不合法（`details.pointer`）
@@ -278,8 +293,27 @@ impl AppError {
             Self::TermExists { .. } => ErrorCode::TermExists,
             Self::NearDuplicate { .. } => ErrorCode::NearDuplicate,
             Self::ModelUnavailable { .. } => ErrorCode::ModelUnavailable,
+            Self::RemoteUnavailable { code, .. } => *code,
             Self::PathNotAllowed(_) => ErrorCode::PathNotAllowed,
             Self::Store(_) | Self::Io(_) | Self::Internal(_) => ErrorCode::Internal,
+        }
+    }
+}
+
+/// 提交标注时远程提供方不可用的原因（`details.problem`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteRunProblem {
+    /// 提供方或 LLM 提供方下的模型不存在
+    NotFound,
+    /// 引用的凭据不存在
+    CredentialMissing,
+}
+
+impl RemoteRunProblem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::CredentialMissing => "credential_missing",
         }
     }
 }
@@ -387,8 +421,10 @@ pub struct App {
     compile_runs: Mutex<std::collections::HashMap<JobId, Arc<compile::RunState>>>,
     /// 标注任务的流水线：推理当前项时解码与预处理下一项
     prefetch: Mutex<Option<annotate::Prefetch>>,
-    /// 正在执行的获取任务的取消标记（取消任务或关闭服务时设置，下载在下一块之前中止）
-    fetch_cancels: Mutex<std::collections::HashMap<JobId, Arc<AtomicBool>>>,
+    /// 含远程 run 的标注任务本次执行的快照（提供方的配置、凭据与 `/info`，熔断的计数）：任务每次开始执行时读取一次
+    remote_sessions: Mutex<std::collections::HashMap<JobId, Arc<annotate_remote::RemoteSession>>>,
+    /// 正在执行的一步的取消标记（获取任务的下载、标注任务的远程请求）：取消任务或关闭服务时设置
+    job_cancels: Mutex<std::collections::HashMap<JobId, Arc<AtomicBool>>>,
     /// 服务正在关闭：之后开始的下载立即中止
     stopping: AtomicBool,
     /// 获取任务在下载过程中推送进度的最小间隔（毫秒）
@@ -405,7 +441,8 @@ impl App {
             export_roots,
             compile_runs: Mutex::new(std::collections::HashMap::new()),
             prefetch: Mutex::new(None),
-            fetch_cancels: Mutex::new(std::collections::HashMap::new()),
+            remote_sessions: Mutex::new(std::collections::HashMap::new()),
+            job_cancels: Mutex::new(std::collections::HashMap::new()),
             stopping: AtomicBool::new(false),
             progress_interval_ms: AtomicU64::new(250),
             remote_writes: Mutex::new(()),

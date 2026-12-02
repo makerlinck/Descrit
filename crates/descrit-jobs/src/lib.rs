@@ -44,8 +44,10 @@ pub struct SchedulerConfig {
     pub cpu_slots: usize,
     /// gpu 类任务的并发上限
     pub gpu_slots: usize,
-    /// net 类任务（自动获取）的并发上限
+    /// net 类任务（自动获取、只有区域定位的标注）的并发上限
     pub net_slots: usize,
+    /// llm 类任务（含画面描述的标注）同时执行的任务数；每个提供方同时的请求数另由提供方的 concurrency 限制
+    pub llm_slots: usize,
     /// 同一任务两次进度事件的最小间隔
     pub progress_interval: Duration,
     /// 同一任务两次带 ID 列表的事件（assets / baseline / proposals.changed）的最小间隔
@@ -63,6 +65,7 @@ impl Default for SchedulerConfig {
             cpu_slots: cores.saturating_sub(1).max(1),
             gpu_slots: 1,
             net_slots: 2,
+            llm_slots: 2,
             progress_interval: Duration::from_millis(250),
             batch_interval: Duration::from_secs(1),
             upload_sweep_interval: Duration::from_secs(60),
@@ -77,8 +80,7 @@ impl SchedulerConfig {
             ResourceClass::Cpu => self.cpu_slots,
             ResourceClass::Gpu => self.gpu_slots,
             ResourceClass::Net => self.net_slots,
-            // 还没有 llm 类任务
-            ResourceClass::Llm => 0,
+            ResourceClass::Llm => self.llm_slots,
         }
     }
 }
@@ -111,7 +113,12 @@ impl SchedulerHandle {
     }
 }
 
-const CLASSES: [ResourceClass; 3] = [ResourceClass::Cpu, ResourceClass::Gpu, ResourceClass::Net];
+const CLASSES: [ResourceClass; 4] = [
+    ResourceClass::Cpu,
+    ResourceClass::Gpu,
+    ResourceClass::Net,
+    ResourceClass::Llm,
+];
 
 impl Scheduler {
     pub fn new(
@@ -334,7 +341,10 @@ struct Changes {
 }
 
 impl Changes {
-    fn record(&mut self, report: StepReport) {
+    fn record(&mut self, mut report: StepReport) {
+        for item in std::mem::take(&mut report.items) {
+            self.record(item);
+        }
         self.collections |= report.collections_changed;
         self.terms |= report.terms_changed;
         self.issues |= report.issues_changed;

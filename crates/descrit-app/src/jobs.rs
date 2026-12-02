@@ -11,6 +11,8 @@ use crate::{App, AppError, AppResult, Event};
 
 /// 执行一步后的结果。
 #[derive(Debug, Clone, PartialEq)]
+// 每步返回一次、不成批存放，变化的列表不必装箱
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     /// 处理了一项（或完成了扫描），任务继续
     Continue(StepReport),
@@ -43,6 +45,8 @@ pub struct StepReport {
     pub builds: Vec<(DatasetId, BuildId)>,
     /// 变化了的数据集（导出记录的计数）
     pub datasets: Vec<DatasetId>,
+    /// 一步处理了多项时各项的变化（含远程 run 的标注任务一步处理一批资源）
+    pub items: Vec<StepReport>,
 }
 
 impl App {
@@ -104,8 +108,12 @@ impl App {
         if matches!(job.params, JobParams::Fetch { .. }) {
             match effect {
                 CancelEffect::Immediate => self.discard_fetch(&job),
-                CancelEffect::Deferred => self.abort_fetch(id),
+                CancelEffect::Deferred => self.abort_job(id),
             }
+        }
+        // 标注任务：running 时中止在途的远程请求（这些项保持 pending，随后被跳过）
+        if matches!(job.params, JobParams::Annotate { .. }) && effect == CancelEffect::Deferred {
+            self.abort_job(id);
         }
         self.publish(Event::JobUpdated(id));
         for e in subject_events {
@@ -314,7 +322,7 @@ impl App {
         for e in events {
             self.publish(e);
         }
-        // 编译任务每次开始执行（首次与续跑）时重新读取词表
+        // 编译任务与含远程 run 的标注任务每次开始执行（首次与续跑）时重新读取词表、提供方的配置与凭据
         self.forget_run_state(job.id);
         Ok(Some((job.id, job.resource_class)))
     }
@@ -397,7 +405,17 @@ impl App {
                 }))
             }
             JobParams::TrashPurge => self.purge_item(id, &item),
-            JobParams::Annotate { runs, .. } => self.annotate_item(&job, runs, &item),
+            JobParams::Annotate {
+                runs,
+                region,
+                description,
+            } => {
+                if region.is_some() || description.is_some() {
+                    self.annotate_remote_step(&job, runs, region.as_ref(), description.as_ref())
+                } else {
+                    self.annotate_item(&job, runs, &item)
+                }
+            }
             JobParams::ReviewPromote { batch_id } | JobParams::ReviewRevoke { batch_id } => {
                 self.review_job_step(id, *batch_id)
             }
@@ -414,7 +432,10 @@ impl App {
 
     /// 任务结束：推送编译运行与导出记录的变化，清掉编译的运行上下文。
     fn finished_job(&self, job: &Job, events: Vec<Event>) {
-        if matches!(job.params, JobParams::Compile { .. }) {
+        if matches!(
+            job.params,
+            JobParams::Compile { .. } | JobParams::Annotate { .. }
+        ) {
             self.forget_run_state(job.id);
         }
         // 导出结束（完成、失败或取消）：删除本次导出留下的临时文件（完成时也可能有：失败或跳过的项写到一半的，N3）

@@ -2315,6 +2315,23 @@ impl ImageDecoder for MemDecoder {
             pixels: vec![0; (width * 20 * 4) as usize],
         })
     }
+
+    /// 尺寸按长边等比缩小（像素全为 0）。
+    fn decode_scaled(
+        &self,
+        src: &Path,
+        media: MediaType,
+        max_edge: u32,
+    ) -> Result<RgbaImage, MediaError> {
+        let full = self.decode(src, media)?;
+        let (width, height) =
+            descrit_domain::thumbnail_size(full.width, full.height, max_edge.max(1));
+        Ok(RgbaImage {
+            width,
+            height,
+            pixels: vec![0; (width * height * 4) as usize],
+        })
+    }
 }
 
 /// 假模型：固定分数表，按图像宽度（内存解码器中为内容字节数）可以覆盖输出。
@@ -2952,7 +2969,12 @@ impl Harness {
     pub fn run_all(&self) {
         while let Some(id) = self
             .app
-            .claim_next_job(&[ResourceClass::Cpu, ResourceClass::Gpu, ResourceClass::Net])
+            .claim_next_job(&[
+                ResourceClass::Cpu,
+                ResourceClass::Gpu,
+                ResourceClass::Net,
+                ResourceClass::Llm,
+            ])
             .unwrap()
         {
             // 与调度器一致：执行中出现错误时任务整体失败

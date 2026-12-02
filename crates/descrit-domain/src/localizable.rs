@@ -460,7 +460,17 @@ mod tests {
             ("highres", Meta, none, false),
             ("umbrella", Unknown, none, false),
             ("cowboy_shot", General, &[TermTrait::Framing][..], false),
+            // 中心词是物件名词，但带构图、方向或质量的特征：不可定位
+            ("hat", General, none, true),
+            ("hat", General, &[TermTrait::Framing][..], false),
             ("hat", General, &[TermTrait::Directional][..], false),
+            ("hat", General, &[TermTrait::Quality][..], false),
+            (
+                "hat",
+                General,
+                &[TermTrait::Verbatim, TermTrait::Quality][..],
+                false,
+            ),
             ("hat", General, &[TermTrait::Verbatim][..], true),
         ] {
             assert_eq!(default_localizable(name, cat, traits), want, "{name}");

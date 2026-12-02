@@ -30,6 +30,15 @@ pub trait ImageDecoder: Send + Sync {
     /// 解码并按 EXIF 方向校正为 RGBA8。与缩略图共用解码的内存上限与并发上限：
     /// 超过像素或内存上限为 `MediaErrorKind::TooLarge`，无法解码为 `Unreadable`。
     fn decode(&self, src: &Path, media: MediaType) -> Result<RgbaImage, MediaError>;
+
+    /// 同 `decode`，另外按长边不超过 `max_edge` 等比缩小（只缩小）。发给远程提供方的图像用它，WD14 的预处理仍用
+    /// `decode`（结果与单独运行时一致）。
+    fn decode_scaled(
+        &self,
+        src: &Path,
+        media: MediaType,
+        max_edge: u32,
+    ) -> Result<RgbaImage, MediaError>;
 }
 
 /// 标签表中参与提议与参考词库的类别（CSV 类别 0 与 4）；rating 行（9）映射为四项分数，不在这里。

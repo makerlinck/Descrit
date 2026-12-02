@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use descrit_domain::{
     ACTOR_HUMAN, AssetId, AssetStatus, BaselineContent, BaselineDocument, BatchId, BatchVerdict,
-    CommitKind, EntryResolution, Proposal, ProposalId, ReferenceSize, ReviewState, RevisionAction,
-    TermId, Timestamp, Transition, VocabularyId, content_names, normalize_content,
+    CommitKind, EntryResolution, Proposal, ProposalId, ProposalKind, ReferenceSize, ReviewState,
+    RevisionAction, TermId, Timestamp, Transition, VocabularyId, content_names, normalize_content,
     provider_version_model, transition,
 };
 use serde_json::Value;
@@ -317,6 +317,13 @@ pub struct ProposalRejection {
     pub keys: Vec<String>,
 }
 
+/// 显式接受的 nl 提议条目（契约 `ProposalAcceptance`）：接受提议的 NL 之后又编辑过，内容不再等于条目的 nl。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalAcceptance {
+    pub proposal_id: ProposalId,
+    pub keys: Vec<String>,
+}
+
 /// 人工提交（契约 `BaselineCommit`）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum BaselineCommitRequest {
@@ -324,11 +331,13 @@ pub enum BaselineCommitRequest {
         expected_revision: u64,
         content: BaselineContent,
         reject: Vec<ProposalRejection>,
+        accept: Vec<ProposalAcceptance>,
     },
     SaveDraft {
         expected_revision: u64,
         content: BaselineContent,
         reject: Vec<ProposalRejection>,
+        accept: Vec<ProposalAcceptance>,
     },
     Revert {
         expected_revision: u64,
@@ -425,6 +434,75 @@ fn apply_rejections(
     Ok(())
 }
 
+/// verify / save_draft 的 accept：提议属于该资源且 kind 为 nl，key 是其中的 `set:*` 条目，content.nl 不为 null，
+/// 同一条目不在 reject 中；通过后把其中的 open 条目记为 accepted。已不是 pending 的提议校验后忽略。
+fn apply_acceptances(
+    tx: &mut dyn Tx,
+    asset: &AssetId,
+    pending: &mut [Proposal],
+    accepts: &[ProposalAcceptance],
+    rejects: &[ProposalRejection],
+    content: &BaselineContent,
+) -> AppResult<()> {
+    for (i, a) in accepts.iter().enumerate() {
+        if content.nl.is_none() {
+            return Err(invalid_at(
+                format!("accept[{i}]"),
+                "accepting an nl proposal requires content.nl",
+            ));
+        }
+        for (j, key) in a.keys.iter().enumerate() {
+            if !key.starts_with("set:") {
+                return Err(invalid_at(
+                    format!("accept[{i}].keys[{j}]"),
+                    format!("only nl entries (set:*) can be accepted explicitly, got {key}"),
+                ));
+            }
+            if rejects
+                .iter()
+                .any(|r| r.proposal_id == a.proposal_id && r.keys.contains(key))
+            {
+                return Err(invalid_at(
+                    format!("accept[{i}].keys[{j}]"),
+                    format!("entry {key} is both accepted and rejected"),
+                ));
+            }
+        }
+        let not_nl = || {
+            invalid_at(
+                format!("accept[{i}].proposal_id"),
+                format!(
+                    "proposal {} is not an nl proposal of asset {asset}",
+                    a.proposal_id
+                ),
+            )
+        };
+        if let Some(p) = pending.iter_mut().find(|p| p.id == a.proposal_id) {
+            if p.kind != ProposalKind::Nl {
+                return Err(not_nl());
+            }
+            p.accept(&a.keys, &format!("accept[{i}].keys"))?;
+            continue;
+        }
+        let p = tx
+            .proposal(a.proposal_id)?
+            .filter(|p| &p.asset_id == asset && p.kind == ProposalKind::Nl)
+            .ok_or_else(not_nl)?;
+        if let Some((j, key)) = a
+            .keys
+            .iter()
+            .enumerate()
+            .find(|(_, k)| !p.entries.iter().any(|e| &e.key == *k))
+        {
+            return Err(invalid_at(
+                format!("accept[{i}].keys[{j}]"),
+                format!("proposal {} has no entry {key}", p.id),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl App {
     /// 人工提交基准（确认 / 存草稿 / 回退 / 清空），一个事务：读当前行 → 比较 expected_revision →
     /// 规范化与校验 → 新状态 → 是否为空操作 → 处理提议 → 写入 → 提交 → 推送事件。
@@ -446,13 +524,19 @@ impl App {
                 current: current.revision,
             });
         }
-        let (kind, content, rejects) = match req {
+        let (kind, content, rejects, accepts) = match req {
             BaselineCommitRequest::Verify {
-                content, reject, ..
-            } => (CommitKind::Verify, content, reject),
+                content,
+                reject,
+                accept,
+                ..
+            } => (CommitKind::Verify, content, reject, accept),
             BaselineCommitRequest::SaveDraft {
-                content, reject, ..
-            } => (CommitKind::SaveDraft, content, reject),
+                content,
+                reject,
+                accept,
+                ..
+            } => (CommitKind::SaveDraft, content, reject, accept),
             BaselineCommitRequest::Revert { to_revision, .. } => {
                 if to_revision == 0 || to_revision >= current.revision {
                     return Err(invalid_at(
@@ -471,11 +555,14 @@ impl App {
                 })?;
                 // 旧修订的内容按当前词表重新规范化（别名可能已经变了）
                 let content = load_content(tx.as_mut(), &rev.content_hash)?;
-                (CommitKind::Revert, content, Vec::new())
+                (CommitKind::Revert, content, Vec::new(), Vec::new())
             }
-            BaselineCommitRequest::Clear { .. } => {
-                (CommitKind::Clear, BaselineContent::default(), Vec::new())
-            }
+            BaselineCommitRequest::Clear { .. } => (
+                CommitKind::Clear,
+                BaselineContent::default(),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
         let resolver = Resolver::human(tx.as_mut())?;
         let prepared =
@@ -493,8 +580,20 @@ impl App {
                     &rejects,
                     &prepared.content,
                 )?;
-                for p in &mut pending {
-                    if p.accept_satisfied(&prepared.content) {
+                apply_acceptances(
+                    tx.as_mut(),
+                    asset,
+                    &mut pending,
+                    &accepts,
+                    &rejects,
+                    &prepared.content,
+                )?;
+                for (p, old) in pending.iter_mut().zip(&before) {
+                    let explicit =
+                        p.entries.iter().zip(&old.entries).any(|(e, was)| {
+                            e.resolution == EntryResolution::Accepted && was.is_open()
+                        });
+                    if p.accept_satisfied(&prepared.content) || explicit {
                         accepted.push(p.id);
                     }
                     p.settle(now);

@@ -27,6 +27,7 @@ fn verify(rev: u64, content: BaselineContent) -> BaselineCommitRequest {
         expected_revision: rev,
         content,
         reject: vec![],
+        accept: vec![],
     }
 }
 
@@ -35,6 +36,7 @@ fn save_draft(rev: u64, content: BaselineContent) -> BaselineCommitRequest {
         expected_revision: rev,
         content,
         reject: vec![],
+        accept: vec![],
     }
 }
 
@@ -80,7 +82,7 @@ fn annotate(h: &Harness, assets: &[AssetId], r: RunRequest) -> JobId {
     h.app
         .annotate(AnnotateRequest {
             assets: assets.to_vec(),
-            runs: vec![r],
+            runs: vec![r.into()],
         })
         .unwrap()
 }
@@ -499,6 +501,7 @@ fn review_accepts_and_rejects_entries() {
                 expected_revision: 1,
                 content,
                 reject: rejects,
+                accept: vec![],
             },
         )
     };
@@ -907,7 +910,7 @@ fn model_unavailable_at_submit_or_run_time() {
         .update(|m| m.runtime.problem = Some(ModelProblem::RuntimeMissing));
     match h.app.annotate(AnnotateRequest {
         assets: vec![a.clone()],
-        runs: vec![run(None, None)],
+        runs: vec![run(None, None).into()],
     }) {
         Err(AppError::ModelUnavailable { problem, .. }) => {
             assert_eq!(problem, ModelProblem::RuntimeMissing)
@@ -918,10 +921,13 @@ fn model_unavailable_at_submit_or_run_time() {
     assert!(matches!(
         h.app.annotate(AnnotateRequest {
             assets: vec![a.clone()],
-            runs: vec![RunRequest {
-                model_id: "missing".into(),
-                ..run(None, None)
-            }],
+            runs: vec![
+                RunRequest {
+                    model_id: "missing".into(),
+                    ..run(None, None)
+                }
+                .into()
+            ],
         }),
         Err(AppError::NotFound(_))
     ));
@@ -942,14 +948,14 @@ fn model_unavailable_at_submit_or_run_time() {
     ] {
         assert!(
             matches!(
-                h.app.annotate(AnnotateRequest { assets: vec![a.clone()], runs: vec![bad] }),
+                h.app.annotate(AnnotateRequest { assets: vec![a.clone()], runs: vec![bad.into()] }),
                 Err(AppError::InvalidAt { path: p, .. }) if p == path
             ),
             "{path}"
         );
     }
     assert!(matches!(
-        h.app.annotate(AnnotateRequest { assets: vec![a.clone()], runs: vec![run(None, None), run(None, None)] }),
+        h.app.annotate(AnnotateRequest { assets: vec![a.clone()], runs: vec![run(None, None).into(), run(None, None).into()] }),
         Err(AppError::InvalidAt { path, .. }) if path == "runs[1].provider"
     ));
     // 没有资源：任务立即 done
@@ -957,7 +963,7 @@ fn model_unavailable_at_submit_or_run_time() {
         .app
         .annotate(AnnotateRequest {
             assets: vec![],
-            runs: vec![run(None, None)],
+            runs: vec![run(None, None).into()],
         })
         .unwrap();
     assert_eq!(h.state().jobs[&empty].status, JobStatus::Done);

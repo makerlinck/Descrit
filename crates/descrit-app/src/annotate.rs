@@ -7,23 +7,27 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use descrit_domain::{
-    AnnotateCounts, AnnotateRun, AssetId, AssetStatus, CommitKind, EntryResolution, ErrorCode,
-    ItemOutcome, ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus, MAX_TAGS,
-    MediaType, PROVIDER_WD14, Proposal, ProposalEntry, ProposalId, ProposalKind, ProposalStatus,
-    RatingScores, ResourceClass, auto_fill_allowed, drop_rejected, rating_entry, round_confidence,
-    same_open_keys, tag_entries, valid_model_id,
+    AnnotateCounts, AnnotateRun, AssetId, AssetStatus, BaselineContent, CommitKind,
+    DescriptionRunSpec, EntryResolution, ErrorCode, GateInput, ItemOutcome, ItemResult, Job,
+    JobError, JobId, JobItem, JobParams, JobStatus, MAX_TAGS, MediaType, PROVIDER_WD14, Proposal,
+    ProposalEntry, ProposalId, ProposalKind, ProposalStatus, RatingScores, RegionQueryKind,
+    RegionRunSpec, ResourceClass, auto_fill_allowed, cascade_links, drop_rejected, evaluate_gate,
+    normalize_custom_queries, parse_llm_provider_id, parse_region_provider_id, rating_entry,
+    round_confidence, same_open_keys, split_disagreements, tag_entries, valid_model_id,
 };
 use serde_json::json;
 
+use crate::annotate_remote::{RemoteResults, items_payload, nl_payload, nl_signals};
 use crate::baseline::{BaselineCommitter, canonical_json, load_content, sha256_hex};
 use crate::issues::IssueChanges;
 use crate::vocabulary::Resolver;
 use crate::{
-    App, AppError, AppResult, Event, MediaErrorKind, ModelError, PreparedInput, Step, StepReport,
-    TagCategory, TagTable, TaggerOutput, TaggerSession, Tx, read_autofill,
+    App, AppError, AppResult, Event, MediaErrorKind, ModelError, ModelRegistry, PreparedInput,
+    RemoteRunProblem, Step, StepReport, TagCategory, TagTable, TaggerOutput, TaggerSession, Tx,
+    read_autofill, read_nl_gate,
 };
 
-/// 一个提供方的运行（契约 `Wd14Run`）；阈值与类型省略时取模型的默认值与 [tags, rating]。
+/// WD14 的运行（契约 `TaggerRun`）；阈值与类型省略时取模型的默认值与 [tags, rating]。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRequest {
     pub provider: String,
@@ -33,16 +37,65 @@ pub struct RunRequest {
     pub character_threshold: Option<f64>,
 }
 
+/// 区域运行（契约 `RegionRun`）；省略的字段取默认值：只查可定位词条，每个查询至多 4 个框。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionRunRequest {
+    pub provider: String,
+    pub localizable_terms: Option<bool>,
+    pub custom: Option<Vec<String>>,
+    pub fixed: Option<Vec<RegionQueryKind>>,
+    pub max_boxes_per_query: Option<u32>,
+}
+
+/// 画面描述运行（契约 `DescriptionRun`）；省略的参考类别为 true，参考词条至多 48 个。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DescriptionRunRequest {
+    pub provider: String,
+    pub character: Option<bool>,
+    pub localizable: Option<bool>,
+    pub other_general: Option<bool>,
+    pub regions: Option<bool>,
+    pub max_reference_terms: Option<u32>,
+}
+
+/// 一个运行（契约 `AnnotatorRun`）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnnotatorRun {
+    Tagger(RunRequest),
+    Region(RegionRunRequest),
+    Description(DescriptionRunRequest),
+}
+
+impl AnnotatorRun {
+    fn provider(&self) -> &str {
+        match self {
+            Self::Tagger(r) => &r.provider,
+            Self::Region(r) => &r.provider,
+            Self::Description(r) => &r.provider,
+        }
+    }
+}
+
+impl From<RunRequest> for AnnotatorRun {
+    fn from(r: RunRequest) -> Self {
+        Self::Tagger(r)
+    }
+}
+
 /// 对一组资源运行标注（资源由调用方从 Selection 展开）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnnotateRequest {
     pub assets: Vec<AssetId>,
-    pub runs: Vec<RunRequest>,
+    pub runs: Vec<AnnotatorRun>,
 }
 
 const MAX_RUNS: usize = 4;
+const DEFAULT_MAX_BOXES: u32 = 4;
+const MAX_BOXES: u32 = 16;
+const DEFAULT_REFERENCE_TERMS: u32 = 48;
+const MAX_REFERENCE_TERMS: u32 = 128;
 
-type Inputs = Vec<Result<PreparedInput, JobError>>;
+pub(crate) type Inputs = Vec<Result<PreparedInput, JobError>>;
 
 /// 流水线中预先解码与预处理的下一项。
 pub(crate) struct Prefetch {
@@ -66,15 +119,157 @@ fn threshold(value: Option<f64>, default: f64, path: String) -> AppResult<f64> {
     }
 }
 
-fn not_found_item(asset: &AssetId) -> ItemResult {
+/// 校验 WD14 的运行并补全默认值（模型是否存在、是否可用在之后检查）。
+fn tagger_run(
+    r: &RunRequest,
+    registry: &ModelRegistry,
+    at: &dyn Fn(&str) -> String,
+) -> AppResult<AnnotateRun> {
+    if r.provider != PROVIDER_WD14 {
+        return Err(invalid_at(
+            at("provider"),
+            format!("unknown provider {}", r.provider),
+        ));
+    }
+    if !valid_model_id(&r.model_id) {
+        return Err(invalid_at(at("model_id"), "invalid model id"));
+    }
+    let kinds = r
+        .kinds
+        .clone()
+        .unwrap_or_else(|| vec![ProposalKind::Tags, ProposalKind::Rating]);
+    let mut seen = HashSet::new();
+    if kinds.is_empty()
+        || !kinds
+            .iter()
+            .all(|k| matches!(k, ProposalKind::Tags | ProposalKind::Rating) && seen.insert(*k))
+    {
+        return Err(invalid_at(
+            at("kinds"),
+            "kinds must be unique values of [tags, rating]",
+        ));
+    }
+    let defaults = registry.get(&r.model_id).map(|m| m.thresholds);
+    let general = threshold(
+        r.general_threshold,
+        defaults.map_or(0.5, |d| d.general),
+        at("general_threshold"),
+    )?;
+    let character = threshold(
+        r.character_threshold,
+        defaults.map_or(0.5, |d| d.character),
+        at("character_threshold"),
+    )?;
+    Ok(AnnotateRun {
+        provider: r.provider.clone(),
+        model_id: r.model_id.clone(),
+        kinds,
+        general_threshold: general,
+        character_threshold: character,
+    })
+}
+
+/// 校验区域运行并补全默认值；自定义查询去掉首尾空白（规范化之后才写进任务参数与参数哈希）。
+fn region_run(r: &RegionRunRequest, at: &dyn Fn(&str) -> String) -> AppResult<RegionRunSpec> {
+    if parse_region_provider_id(&r.provider).is_none() {
+        return Err(invalid_at(at("provider"), "provider must be region:<name>"));
+    }
+    let fixed = r.fixed.clone().unwrap_or_default();
+    for (j, k) in fixed.iter().enumerate() {
+        let fixed_kind = matches!(
+            k,
+            RegionQueryKind::Watermark | RegionQueryKind::Text | RegionQueryKind::Border
+        );
+        if !fixed_kind || fixed[..j].contains(k) {
+            return Err(invalid_at(
+                format!("{}[{j}]", at("queries.fixed")),
+                "fixed queries must be unique values of [watermark, text, border]",
+            ));
+        }
+    }
+    let raw = r.custom.clone().unwrap_or_default();
+    for (j, q) in raw.iter().enumerate() {
+        if raw[..j].contains(q) {
+            return Err(invalid_at(
+                format!("{}[{j}]", at("queries.custom")),
+                "custom queries must be unique",
+            ));
+        }
+    }
+    let custom = normalize_custom_queries(&raw, &at("queries.custom"))?;
+    let localizable_terms = r.localizable_terms.unwrap_or(true);
+    if !localizable_terms && custom.is_empty() && fixed.is_empty() {
+        return Err(invalid_at(
+            at("queries"),
+            "at least one of localizable_terms, custom and fixed is required",
+        ));
+    }
+    let max_boxes = r.max_boxes_per_query.unwrap_or(DEFAULT_MAX_BOXES);
+    if !(1..=MAX_BOXES).contains(&max_boxes) {
+        return Err(invalid_at(
+            at("max_boxes_per_query"),
+            format!("max_boxes_per_query must be in 1..={MAX_BOXES}"),
+        ));
+    }
+    Ok(RegionRunSpec {
+        provider: r.provider.clone(),
+        localizable_terms,
+        custom,
+        fixed,
+        max_boxes_per_query: max_boxes,
+    })
+}
+
+/// 校验画面描述运行并补全默认值。
+fn description_run(
+    r: &DescriptionRunRequest,
+    at: &dyn Fn(&str) -> String,
+) -> AppResult<DescriptionRunSpec> {
+    if parse_llm_provider_id(&r.provider).is_none() {
+        return Err(invalid_at(
+            at("provider"),
+            "provider must be llm:<provider>/<model key>",
+        ));
+    }
+    let max_terms = r.max_reference_terms.unwrap_or(DEFAULT_REFERENCE_TERMS);
+    if max_terms > MAX_REFERENCE_TERMS {
+        return Err(invalid_at(
+            at("max_reference_terms"),
+            format!("max_reference_terms must be in 0..={MAX_REFERENCE_TERMS}"),
+        ));
+    }
+    Ok(DescriptionRunSpec {
+        provider: r.provider.clone(),
+        character: r.character.unwrap_or(true),
+        localizable: r.localizable.unwrap_or(true),
+        other_general: r.other_general.unwrap_or(true),
+        regions: r.regions.unwrap_or(true),
+        max_reference_terms: max_terms,
+    })
+}
+
+pub(crate) fn not_found_item(asset: &AssetId) -> ItemResult {
     ItemResult::Failed(JobError::new(
         ErrorCode::NotFound,
         format!("asset {asset} no longer exists or is in the trash"),
     ))
 }
 
+/// 解码失败（只取决于内容，不可重试）。
+pub(crate) fn media_job_error(e: crate::MediaError) -> JobError {
+    match e.kind {
+        MediaErrorKind::TooLarge => {
+            JobError::new(ErrorCode::MediaTooLarge, format!("image is too large: {e}"))
+        }
+        MediaErrorKind::Unreadable => JobError::new(
+            ErrorCode::UnsupportedMedia,
+            format!("cannot decode image: {e}"),
+        ),
+    }
+}
+
 /// 解码一次，再按每个会话预处理。解码失败（只取决于内容）对每个会话都是同一个错误。
-fn prepare_inputs(
+pub(crate) fn prepare_inputs(
     decoder: &dyn crate::ImageDecoder,
     path: &std::path::Path,
     media: MediaType,
@@ -83,15 +278,7 @@ fn prepare_inputs(
     let image = match decoder.decode(path, media) {
         Ok(img) => img,
         Err(e) => {
-            let error = match e.kind {
-                MediaErrorKind::TooLarge => {
-                    JobError::new(ErrorCode::MediaTooLarge, format!("image is too large: {e}"))
-                }
-                MediaErrorKind::Unreadable => JobError::new(
-                    ErrorCode::UnsupportedMedia,
-                    format!("cannot decode image: {e}"),
-                ),
-            };
+            let error = media_job_error(e);
             return sessions.iter().map(|_| Err(error.clone())).collect();
         }
     };
@@ -105,12 +292,20 @@ fn prepare_inputs(
 }
 
 /// 提供方给出的一个标签（已清理、已按阈值取舍、已按名称解析为资源库词条名或保持原名）。
-struct ProviderTag {
-    name: String,
+pub(crate) struct ProviderTag {
+    pub name: String,
     /// 提供方给出的原名（payload 中记录）
     raw: String,
-    category: TagCategory,
-    confidence: f64,
+    pub category: TagCategory,
+    pub confidence: f64,
+}
+
+/// 结果的来源：第几个 tagger run，或远程 run。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Tagger(usize),
+    Region,
+    Description,
 }
 
 /// 一个运行的推理结果整理为自动填充与提议所需的数据。
@@ -121,7 +316,7 @@ struct RunOutput {
     version: String,
 }
 
-fn collect_tags(
+pub(crate) fn collect_tags(
     tx: &mut dyn Tx,
     run: &AnnotateRun,
     table: &TagTable,
@@ -217,8 +412,8 @@ fn payload(out: &RunOutput, kind: ProposalKind) -> String {
 }
 
 impl App {
-    /// 提交标注任务：校验 runs 与模型可用性，展开为 active 资源的任务项（每个资源一项，标签为标题）。
-    /// 没有资源时任务立即 done（total 0）。
+    /// 提交标注任务：校验 runs、模型与远程提供方的可用性（不连接提供方），展开为 active 资源的任务项（每个资源一项，
+    /// 标签为标题）。没有资源时任务立即 done（total 0）。
     pub fn annotate(&self, req: AnnotateRequest) -> AppResult<JobId> {
         if req.runs.is_empty() || req.runs.len() > MAX_RUNS {
             return Err(AppError::Invalid(format!(
@@ -228,56 +423,34 @@ impl App {
         let registry = self.ports.models.registry();
         let mut providers = HashSet::new();
         let mut runs = Vec::with_capacity(req.runs.len());
+        let mut region = None;
+        let mut description = None;
         for (i, r) in req.runs.iter().enumerate() {
             let at = |field: &str| format!("runs[{i}].{field}");
-            if r.provider != PROVIDER_WD14 {
+            if !providers.insert(r.provider()) {
                 return Err(invalid_at(
                     at("provider"),
-                    format!("unknown provider {}", r.provider),
+                    format!("duplicate provider {}", r.provider()),
                 ));
             }
-            if !providers.insert(r.provider.as_str()) {
-                return Err(invalid_at(
-                    at("provider"),
-                    format!("duplicate provider {}", r.provider),
-                ));
+            match r {
+                AnnotatorRun::Tagger(r) => runs.push(tagger_run(r, &registry, &at)?),
+                AnnotatorRun::Region(r) => {
+                    if region.is_some() {
+                        return Err(invalid_at(format!("runs[{i}]"), "at most one region run"));
+                    }
+                    region = Some(region_run(r, &at)?);
+                }
+                AnnotatorRun::Description(r) => {
+                    if description.is_some() {
+                        return Err(invalid_at(
+                            format!("runs[{i}]"),
+                            "at most one description run",
+                        ));
+                    }
+                    description = Some(description_run(r, &at)?);
+                }
             }
-            if !valid_model_id(&r.model_id) {
-                return Err(invalid_at(at("model_id"), "invalid model id"));
-            }
-            let kinds = r
-                .kinds
-                .clone()
-                .unwrap_or_else(|| vec![ProposalKind::Tags, ProposalKind::Rating]);
-            let mut seen = HashSet::new();
-            if kinds.is_empty()
-                || !kinds.iter().all(|k| {
-                    matches!(k, ProposalKind::Tags | ProposalKind::Rating) && seen.insert(*k)
-                })
-            {
-                return Err(invalid_at(
-                    at("kinds"),
-                    "kinds must be unique values of [tags, rating]",
-                ));
-            }
-            let defaults = registry.get(&r.model_id).map(|m| m.thresholds);
-            let general = threshold(
-                r.general_threshold,
-                defaults.map_or(0.5, |d| d.general),
-                at("general_threshold"),
-            )?;
-            let character = threshold(
-                r.character_threshold,
-                defaults.map_or(0.5, |d| d.character),
-                at("character_threshold"),
-            )?;
-            runs.push(AnnotateRun {
-                provider: r.provider.clone(),
-                model_id: r.model_id.clone(),
-                kinds,
-                general_threshold: general,
-                character_threshold: character,
-            });
         }
         for run in &runs {
             if registry.get(&run.model_id).is_none() {
@@ -293,14 +466,25 @@ impl App {
                 });
             }
         }
-        let resource_class = if registry.runtime.active.is_some_and(|ep| ep.is_gpu()) {
+        self.check_remote_runs(region.as_ref(), description.as_ref())?;
+        // 资源类：有画面描述时为 llm，否则有区域时为 net，否则按推理运行库
+        let resource_class = if description.is_some() {
+            ResourceClass::Llm
+        } else if region.is_some() {
+            ResourceClass::Net
+        } else if registry.runtime.active.is_some_and(|ep| ep.is_gpu()) {
             ResourceClass::Gpu
         } else {
             ResourceClass::Cpu
         };
-        let subject = runs
+        // 各 run 的标签（tagger 为 model_id，远程 run 为提供方 id），按请求中的顺序
+        let subject = req
+            .runs
             .iter()
-            .map(|r| r.model_id.as_str())
+            .map(|r| match r {
+                AnnotatorRun::Tagger(r) => r.model_id.as_str(),
+                other => other.provider(),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let now = self.ports.clock.now();
@@ -310,8 +494,8 @@ impl App {
             JobId(self.ports.ids.ulid()),
             JobParams::Annotate {
                 runs,
-                region: None,
-                description: None,
+                region,
+                description,
             },
             Some(subject),
             now,
@@ -339,6 +523,71 @@ impl App {
         self.publish(Event::JobUpdated(job.id));
         self.ports.waker.wake();
         Ok(job.id)
+    }
+
+    /// 提交时检查远程提供方（不连接）：提供方或 LLM 提供方下的模型不存在、引用的凭据不存在时 409
+    /// （`llm_unavailable` / `region_unavailable`，details.provider 与 details.problem）。
+    fn check_remote_runs(
+        &self,
+        region: Option<&RegionRunSpec>,
+        description: Option<&DescriptionRunSpec>,
+    ) -> AppResult<()> {
+        let mut tx = self.ports.store.begin()?;
+        if let Some(r) = region {
+            let credential = match tx.region_provider(r.name())? {
+                None => None,
+                Some(p) => Some(p.credential),
+            };
+            self.check_remote(
+                ErrorCode::RegionUnavailable,
+                &r.provider,
+                credential,
+                "region provider",
+            )?;
+        }
+        if let Some(d) = description {
+            let (name, key) = d.names();
+            let credential = match tx.llm_provider(name)? {
+                Some(p) if p.model(key).is_some() => Some(p.credential),
+                _ => None,
+            };
+            self.check_remote(
+                ErrorCode::LlmUnavailable,
+                &d.provider,
+                credential,
+                "LLM model",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_remote(
+        &self,
+        code: ErrorCode,
+        provider: &str,
+        credential: Option<Option<String>>,
+        what: &str,
+    ) -> AppResult<()> {
+        let Some(credential) = credential else {
+            return Err(AppError::RemoteUnavailable {
+                code,
+                provider: provider.to_string(),
+                problem: RemoteRunProblem::NotFound,
+                message: format!("{what} {provider} does not exist"),
+            });
+        };
+        if self.problem_of(credential.as_deref())?.is_some() {
+            return Err(AppError::RemoteUnavailable {
+                code,
+                provider: provider.to_string(),
+                problem: RemoteRunProblem::CredentialMissing,
+                message: format!(
+                    "the credential {} of {what} {provider} does not exist",
+                    credential.unwrap_or_default()
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// 开始处理资源之前：读取各 run 所用模型的标签表（无法读取时任务整体失败，model_unavailable）；标签表
@@ -439,7 +688,7 @@ impl App {
     }
 
     /// 记录一项的结果（不写基准）。
-    fn finish_annotate_item(
+    pub(crate) fn finish_annotate_item(
         &self,
         job_id: JobId,
         item: &JobItem,
@@ -508,7 +757,15 @@ impl App {
                 Err(e) => return Err(e.into()),
             }
         }
-        match self.write_annotation(job.id, runs, &sessions, &outputs, item, &asset) {
+        match self.write_annotation(
+            job.id,
+            runs,
+            &sessions,
+            &outputs,
+            item,
+            &asset,
+            &RemoteResults::default(),
+        ) {
             // 只取决于内容的校验失败（写事务已回滚）：这一项不可重试地失败，任务继续；不能让整个任务失败
             // （重试同样会失败）
             Err(e @ (AppError::Invalid(_) | AppError::InvalidAt { .. })) => {
@@ -521,7 +778,12 @@ impl App {
 
     /// 一个写事务：重读基准与设置，对每个 run 的每个类型判断自动填充或待审提议；同一资源的所有自动填充类型
     /// 合并为一个 auto_fill 修订。任务项结果在同一事务内提交，续跑与重试都不会产生重复的修订或提议。
-    fn write_annotation(
+    ///
+    /// 远程 run：区域的 items 与画面描述的 nl 同样按自动填充来源判断（nl 另需门槛通过、基准的 nl 为 null）；
+    /// 自动填充整体替换 tags 或 items 后，NL 的链接随之级联。画面描述的分歧中，词条在写入后的 tags 中的成为
+    /// 同一提供方名下的 tags 提议（只有 remove 条目，永远是待审），其余记在 NL 提议的信号中。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_annotation(
         &self,
         job_id: JobId,
         runs: &[AnnotateRun],
@@ -529,6 +791,7 @@ impl App {
         outputs: &[TaggerOutput],
         item: &JobItem,
         asset: &AssetId,
+        remote: &RemoteResults<'_>,
     ) -> AppResult<Step> {
         let now = self.ports.clock.now();
         let mut tx = self.ports.store.begin()?;
@@ -563,19 +826,162 @@ impl App {
                 version: session.version().to_string(),
             });
         }
+        // 画面描述的门槛：按写入时的设置计算
+        let gate = match remote.description {
+            Some((_, d)) => {
+                let gate_settings = read_nl_gate(tx.as_mut())?;
+                Some(evaluate_gate(
+                    &gate_settings,
+                    &GateInput {
+                        nl: &d.nl,
+                        verdict: d.verdict,
+                        links_total: d.links_total,
+                        dropped: d.dropped,
+                        salient_terms: &d.salient_terms,
+                        links: &d.links,
+                    },
+                ))
+            }
+            None => None,
+        };
+        let base_nl_empty = content.nl.is_none();
 
         let allowed = auto_fill_allowed(current.review_state, current.protected);
-        let mut autofill = Vec::new();
-        let mut proposals = Vec::new();
+        let mut autofill: Vec<(Source, ProposalKind)> = Vec::new();
+        let mut proposals: Vec<(Source, ProposalKind)> = Vec::new();
+        let mut route = |src: Source, kind: ProposalKind, provider: &str, extra: bool| {
+            if allowed && extra && settings.source(kind) == Some(provider) {
+                autofill.push((src, kind));
+            } else {
+                proposals.push((src, kind));
+            }
+        };
         for (ri, run) in runs.iter().enumerate() {
             for kind in &run.kinds {
-                if allowed && settings.source(*kind) == Some(run.provider.as_str()) {
-                    autofill.push((ri, *kind));
-                } else {
-                    proposals.push((ri, *kind));
-                }
+                route(Source::Tagger(ri), *kind, &run.provider, true);
             }
         }
+        if let Some((r, _)) = remote.region {
+            route(Source::Region, ProposalKind::Items, &r.spec.provider, true);
+        }
+        if let Some((d, _)) = remote.description {
+            // 只填入空白的 NL，且要通过门槛
+            let gate_passed = gate.as_ref().is_some_and(|g| g.passed);
+            route(
+                Source::Description,
+                ProposalKind::Nl,
+                &d.spec.provider,
+                base_nl_empty && gate_passed,
+            );
+            // 分歧：永远是待审（LLM 不能作为 tags 的主来源）
+            proposals.push((Source::Description, ProposalKind::Tags));
+        }
+
+        let provider_of = |src: Source| -> &str {
+            match src {
+                Source::Tagger(ri) => &runs[ri].provider,
+                Source::Region => &remote.region.expect("region result").0.spec.provider,
+                Source::Description => {
+                    &remote
+                        .description
+                        .expect("description result")
+                        .0
+                        .spec
+                        .provider
+                }
+            }
+        };
+        let version_of = |src: Source| -> String {
+            match src {
+                Source::Tagger(ri) => results[ri].version.clone(),
+                Source::Region => remote
+                    .region
+                    .expect("region result")
+                    .1
+                    .provider_version
+                    .clone(),
+                Source::Description => remote
+                    .description
+                    .expect("description result")
+                    .0
+                    .ctx
+                    .provider_version
+                    .clone(),
+            }
+        };
+        let hash_of = |src: Source, kind: ProposalKind| -> String {
+            match src {
+                Source::Tagger(ri) => params_hash(&runs[ri], kind),
+                Source::Region => remote.region.expect("region result").0.params_hash.clone(),
+                Source::Description => remote
+                    .description
+                    .expect("description result")
+                    .0
+                    .params_hash
+                    .clone(),
+            }
+        };
+        // 相对于 `base` 的条目（已满足的不列出）
+        let entries_of = |src: Source, kind: ProposalKind, base: &BaselineContent| match src {
+            Source::Tagger(ri) => {
+                let out = &results[ri];
+                match kind {
+                    ProposalKind::Tags => tag_entries(
+                        &base.tags,
+                        &out.tags
+                            .iter()
+                            .map(|t| (t.name.clone(), t.confidence))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => rating_entry(base.rating, &out.rating).into_iter().collect(),
+                }
+            }
+            Source::Region => remote
+                .region
+                .expect("region result")
+                .1
+                .outcome
+                .entries
+                .iter()
+                .filter(|e| !base.items.iter().any(|b| b.id == e.item.id))
+                .cloned()
+                .map(|e| e.into_proposal_entry())
+                .collect(),
+            Source::Description => {
+                let d = remote.description.expect("description result").1;
+                match kind {
+                    ProposalKind::Nl if base.nl.as_deref() != Some(d.nl.as_str()) => {
+                        vec![ProposalEntry::nl(&d.nl, d.links.clone())]
+                    }
+                    ProposalKind::Tags => split_disagreements(&base.tags, &d.disagreements).0,
+                    _ => Vec::new(),
+                }
+            }
+        };
+        // payload：NL 的信号按写入后的 tags 计算分歧的归属
+        let payload_of = |src: Source, kind: ProposalKind, written: &BaselineContent| -> String {
+            match src {
+                Source::Tagger(ri) => payload(&results[ri], kind),
+                Source::Region => {
+                    let (r, done) = remote.region.expect("region result");
+                    items_payload(r, done)
+                }
+                Source::Description => {
+                    let (d, done) = remote.description.expect("description result");
+                    match kind {
+                        ProposalKind::Nl => {
+                            let gate = gate.as_ref().expect("gate of a description");
+                            nl_payload(
+                                d,
+                                done,
+                                &nl_signals(done, gate, &written.tags, base_nl_empty),
+                            )
+                        }
+                        _ => canonical_json(&json!({})),
+                    }
+                }
+            }
+        };
 
         let mut counts = AnnotateCounts::default();
         let mut proposals_changed = false;
@@ -585,8 +991,8 @@ impl App {
         let mut base_revision = current.revision;
 
         // 自动填充：同一提供方、同一类型的待审提议一律被替代
-        for (ri, kind) in &autofill {
-            if let Some(mut latest) = tx.latest_proposal(asset, &runs[*ri].provider, *kind)?
+        for (src, kind) in &autofill {
+            if let Some(mut latest) = tx.latest_proposal(asset, provider_of(*src), *kind)?
                 && latest.status == ProposalStatus::Pending
             {
                 latest.supersede(now);
@@ -597,37 +1003,72 @@ impl App {
         if !autofill.is_empty() {
             let mut next = content.clone();
             let mut changed_kinds = Vec::new();
-            for (ri, kind) in &autofill {
-                let out = &results[*ri];
-                match kind {
-                    ProposalKind::Tags => {
-                        let tags: Vec<String> = out.tags.iter().map(|t| t.name.clone()).collect();
-                        if next.tags != tags {
-                            next.tags = tags;
-                            changed_kinds.push((*ri, *kind));
-                        }
+            for (src, kind) in &autofill {
+                let changed = match (src, kind) {
+                    (Source::Tagger(ri), ProposalKind::Tags) => {
+                        let tags: Vec<String> =
+                            results[*ri].tags.iter().map(|t| t.name.clone()).collect();
+                        let changed = next.tags != tags;
+                        next.tags = tags;
+                        changed
                     }
-                    ProposalKind::Rating => {
-                        let top = Some(out.rating.top().0);
-                        if next.rating != top {
-                            next.rating = top;
-                            changed_kinds.push((*ri, *kind));
-                        }
+                    (Source::Tagger(ri), _) => {
+                        let top = Some(results[*ri].rating.top().0);
+                        let changed = next.rating != top;
+                        next.rating = top;
+                        changed
                     }
-                    ProposalKind::Nl | ProposalKind::Items => {}
+                    (Source::Region, _) => {
+                        let items: Vec<_> = remote
+                            .region
+                            .expect("region result")
+                            .1
+                            .outcome
+                            .entries
+                            .iter()
+                            .map(|e| e.item.clone())
+                            .collect();
+                        let changed = next.items != items;
+                        next.items = items;
+                        changed
+                    }
+                    (Source::Description, _) => {
+                        let d = remote.description.expect("description result").1;
+                        let changed = next.nl.as_deref() != Some(d.nl.as_str());
+                        if changed {
+                            next.nl = Some(d.nl.clone());
+                            next.nl_links = d.links.clone();
+                        }
+                        changed
+                    }
+                };
+                if changed {
+                    changed_kinds.push((*src, *kind));
                 }
             }
-            // tags 替换后，条目中不再属于 tags 的关联词条一并去掉
+            // tags 替换后，条目中不再属于 tags 的关联词条一并去掉；链接按写入后的 tags 与 items 级联
             let tag_set: HashSet<String> = next.tags.iter().cloned().collect();
             for it in &mut next.items {
                 it.terms.retain(|t| tag_set.contains(t));
             }
-            // 自动填充的新词条按写入 tags 的提供方（模型）的参考词库取分类
-            let resolver = &resolvers[changed_kinds
+            next.nl_links = cascade_links(&next.nl_links, &next.tags, &next.items);
+            // 自动填充的新词条按写入 tags 的提供方（模型）的参考词库取分类；没有 tagger 的改动时不会新建词条
+            let tagger_changed = changed_kinds
                 .iter()
-                .find(|(_, k)| *k == ProposalKind::Tags)
-                .or(changed_kinds.first())
-                .map_or(0, |(ri, _)| *ri)];
+                .find(|(s, k)| matches!(s, Source::Tagger(_)) && *k == ProposalKind::Tags)
+                .or_else(|| {
+                    changed_kinds
+                        .iter()
+                        .find(|(s, _)| matches!(s, Source::Tagger(_)))
+                });
+            let fallback;
+            let resolver = match tagger_changed {
+                Some((Source::Tagger(ri), _)) => &resolvers[*ri],
+                _ => {
+                    fallback = Resolver::human(tx.as_mut())?;
+                    &fallback
+                }
+            };
             let prepared = if changed_kinds.is_empty() {
                 None
             } else {
@@ -642,31 +1083,19 @@ impl App {
             match prepared {
                 Some(prepared) if prepared.changed => {
                     let mut applied = Vec::with_capacity(changed_kinds.len());
-                    for (ri, kind) in &changed_kinds {
-                        let out = &results[*ri];
-                        let mut entries = match kind {
-                            ProposalKind::Tags => tag_entries(
-                                &content.tags,
-                                &out.tags
-                                    .iter()
-                                    .map(|t| (t.name.clone(), t.confidence))
-                                    .collect::<Vec<_>>(),
-                            ),
-                            _ => rating_entry(content.rating, &out.rating)
-                                .into_iter()
-                                .collect(),
-                        };
+                    for (src, kind) in &changed_kinds {
+                        let mut entries = entries_of(*src, *kind, &content);
                         for e in &mut entries {
                             e.resolution = EntryResolution::Applied;
                         }
                         let proposal = Proposal {
                             id: ProposalId(self.ports.ids.ulid()),
                             asset_id: asset.clone(),
-                            provider: runs[*ri].provider.clone(),
-                            provider_version: out.version.clone(),
-                            params_hash: params_hash(&runs[*ri], *kind),
+                            provider: provider_of(*src).to_string(),
+                            provider_version: version_of(*src),
+                            params_hash: hash_of(*src, *kind),
                             kind: *kind,
-                            payload_json: payload(out, *kind),
+                            payload_json: payload_of(*src, *kind, &prepared.content),
                             entries,
                             base_revision: current.revision,
                             status: ProposalStatus::Applied,
@@ -676,12 +1105,12 @@ impl App {
                         tx.insert_proposal(&proposal)?;
                         applied.push(proposal.id);
                     }
-                    let actor = &runs[changed_kinds[0].0].provider;
+                    let actor = provider_of(changed_kinds[0].0).to_string();
                     let written = BaselineCommitter::write(
                         tx.as_mut(),
                         &current,
                         &prepared,
-                        actor,
+                        &actor,
                         applied,
                         now,
                         resolver,
@@ -702,24 +1131,15 @@ impl App {
         }
 
         // 待审提议：相对于（自动填充之后的）基准计算条目
-        for (ri, kind) in &proposals {
-            let run = &runs[*ri];
-            let out = &results[*ri];
-            let mut entries: Vec<ProposalEntry> = match kind {
-                ProposalKind::Tags => tag_entries(
-                    &base.tags,
-                    &out.tags
-                        .iter()
-                        .map(|t| (t.name.clone(), t.confidence))
-                        .collect::<Vec<_>>(),
-                ),
-                _ => rating_entry(base.rating, &out.rating).into_iter().collect(),
-            };
-            let hash = params_hash(run, *kind);
-            let latest = tx.latest_proposal(asset, &run.provider, *kind)?;
+        for (src, kind) in &proposals {
+            let mut entries = entries_of(*src, *kind, &base);
+            let provider = provider_of(*src);
+            let version = version_of(*src);
+            let hash = hash_of(*src, *kind);
+            let latest = tx.latest_proposal(asset, provider, *kind)?;
             let same_run = latest
                 .as_ref()
-                .is_some_and(|l| l.provider_version == out.version && l.params_hash == hash);
+                .is_some_and(|l| l.provider_version == version && l.params_hash == hash);
             if same_run && let Some(l) = &latest {
                 entries = drop_rejected(entries, &l.entries);
             }
@@ -738,17 +1158,20 @@ impl App {
                 proposals_changed = true;
             }
             if entries.is_empty() {
-                counts.unchanged += 1;
+                // 没有分歧时不计数：分歧只在产生 tags 提议时计 1
+                if !(*src == Source::Description && *kind == ProposalKind::Tags) {
+                    counts.unchanged += 1;
+                }
                 continue;
             }
             tx.insert_proposal(&Proposal {
                 id: ProposalId(self.ports.ids.ulid()),
                 asset_id: asset.clone(),
-                provider: run.provider.clone(),
-                provider_version: out.version.clone(),
+                provider: provider.to_string(),
+                provider_version: version,
                 params_hash: hash,
                 kind: *kind,
-                payload_json: payload(out, *kind),
+                payload_json: payload_of(*src, *kind, &base),
                 entries,
                 base_revision,
                 status: ProposalStatus::Pending,

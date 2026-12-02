@@ -25,6 +25,7 @@ fn verify(h: &Harness, asset: &AssetId, tags: &[&str]) {
         expected_revision: rev,
         content: content(tags),
         reject: vec![],
+        accept: vec![],
     });
 }
 
@@ -33,6 +34,7 @@ fn save_draft(h: &Harness, asset: &AssetId, tags: &[&str]) {
         expected_revision: rev,
         content: content(tags),
         reject: vec![],
+        accept: vec![],
     });
 }
 
@@ -48,13 +50,16 @@ fn annotate(h: &Harness, asset: &AssetId, threshold: f64) {
     h.app
         .annotate(AnnotateRequest {
             assets: vec![asset.clone()],
-            runs: vec![RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: Some(vec![ProposalKind::Tags]),
-                general_threshold: Some(threshold),
-                character_threshold: None,
-            }],
+            runs: vec![
+                RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: Some(vec![ProposalKind::Tags]),
+                    general_threshold: Some(threshold),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();
@@ -431,13 +436,16 @@ fn auto_fill_opens_unknown_terms() {
     h.app
         .annotate(AnnotateRequest {
             assets: vec![a.clone()],
-            runs: vec![RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: Some(vec![ProposalKind::Tags]),
-                general_threshold: Some(0.5),
-                character_threshold: None,
-            }],
+            runs: vec![
+                RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: Some(vec![ProposalKind::Tags]),
+                    general_threshold: Some(0.5),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();

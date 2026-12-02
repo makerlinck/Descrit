@@ -4,18 +4,19 @@ use std::collections::{HashMap, HashSet};
 
 use descrit_domain::{
     AssetId, AutofillSettings, BaselineDocument, EntryOp, EntryValue, EquivalenceGroupId,
-    NlGateSettings, NlVerdict, ProposalEntry, ProposalId, ProposalKind, ProposalStatus, Rating,
-    RatingScores, ReferenceCategory, ReferenceSize, ReviewState, RevisionAction, TermCategory,
-    TermId, Timestamp, VocabularyId, near_key, traits_from_column,
+    ItemsSignals, NlGateSettings, NlSignals, NlVerdict, ProposalEntry, ProposalId, ProposalKind,
+    ProposalStatus, Rating, RatingScores, ReferenceCategory, ReferenceSize, ReviewState,
+    RevisionAction, TermCategory, TermId, Timestamp, VocabularyId, near_key, traits_from_column,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaselineView, EntityRef, ProposalList, ProposalView, Queries, QueryError, QueryResult,
-    RatingEntryView, RevisionDetail, RevisionPage, RevisionSummary, SettingsView, TagEntryView,
-    TermBrief, TermMatch, TermPage, TermResolutionItem, TermView, cursor, data_err, references,
+    BaselineView, EntityRef, ItemEntryView, NlEntryView, ProposalList, ProposalView, Queries,
+    QueryError, QueryResult, RatingEntryView, RevisionDetail, RevisionPage, RevisionSummary,
+    SettingsView, TagEntryView, TermBrief, TermMatch, TermPage, TermResolutionItem, TermView,
+    cursor, data_err, references,
 };
 
 pub const TERM_PAGE_DEFAULT: u32 = 20;
@@ -334,6 +335,12 @@ struct RatingPayload {
     scores: RatingScores,
 }
 
+/// nl 与 items 提议的 payload 中的信号（payload 中另有调用的记录，这里不读）。
+#[derive(Deserialize)]
+struct SignalsPayload<T> {
+    signals: T,
+}
+
 /// proposals 表的一行（`PROPOSAL_VIEW_COLUMNS`），条目已解析。
 struct ProposalRow {
     proposal_id: ProposalId,
@@ -541,7 +548,70 @@ fn proposal_view(row: ProposalRow, categories: &TagCategories) -> QueryResult<Pr
                 created_at,
             })
         }
-        _ => Err(data_err(format!("proposal kind {kind} has no view"))),
+        Some(ProposalKind::Nl) => {
+            let signals = serde_json::from_str::<SignalsPayload<NlSignals>>(&payload)
+                .map_err(data_err)?
+                .signals;
+            let entries = entries
+                .into_iter()
+                .map(|e| {
+                    let EntryValue::Nl { nl, nl_links } = e.value else {
+                        return Err(data_err("nl proposal entry is not an nl"));
+                    };
+                    Ok(NlEntryView {
+                        key: e.key,
+                        op: e.op,
+                        nl,
+                        nl_links,
+                        resolution: e.resolution,
+                    })
+                })
+                .collect::<QueryResult<Vec<_>>>()?;
+            Ok(ProposalView::Nl {
+                proposal_id,
+                asset_id,
+                provider,
+                provider_version,
+                status,
+                base_revision,
+                entries,
+                signals,
+                created_at,
+            })
+        }
+        Some(ProposalKind::Items) => {
+            let signals = serde_json::from_str::<SignalsPayload<ItemsSignals>>(&payload)
+                .map_err(data_err)?
+                .signals;
+            let entries = entries
+                .into_iter()
+                .map(|e| {
+                    let EntryValue::Item { item, query, score } = e.value else {
+                        return Err(data_err("items proposal entry is not an item"));
+                    };
+                    Ok(ItemEntryView {
+                        key: e.key,
+                        op: e.op,
+                        item,
+                        query,
+                        score,
+                        resolution: e.resolution,
+                    })
+                })
+                .collect::<QueryResult<Vec<_>>>()?;
+            Ok(ProposalView::Items {
+                proposal_id,
+                asset_id,
+                provider,
+                provider_version,
+                status,
+                base_revision,
+                entries,
+                signals,
+                created_at,
+            })
+        }
+        None => Err(data_err(format!("unknown proposal kind {kind}"))),
     }
 }
 
@@ -1002,9 +1072,8 @@ impl Queries {
             }
             let mut params = vec![Value::from(asset.as_str().to_string())];
             params.extend(statuses.iter().map(|s| Value::from(s.as_str().to_string())));
-            // nl / items 提议（M4 起）还没有视图，跳过
             let sql = format!(
-                "SELECT {PROPOSAL_VIEW_COLUMNS} FROM proposals WHERE asset_id = ? AND status IN ({}) AND kind IN ('tags', 'rating')
+                "SELECT {PROPOSAL_VIEW_COLUMNS} FROM proposals WHERE asset_id = ? AND status IN ({})
                  ORDER BY created_at DESC, proposal_id DESC LIMIT {PROPOSAL_LIST_MAX}",
                 vec!["?"; statuses.len()].join(", ")
             );

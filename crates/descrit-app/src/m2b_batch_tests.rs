@@ -39,13 +39,16 @@ pub(crate) fn annotate(h: &Harness, ids: &[AssetId], threshold: f64) {
     h.app
         .annotate(AnnotateRequest {
             assets: ids.to_vec(),
-            runs: vec![RunRequest {
-                provider: descrit_domain::PROVIDER_WD14.into(),
-                model_id: TEST_MODEL.into(),
-                kinds: None,
-                general_threshold: Some(threshold),
-                character_threshold: None,
-            }],
+            runs: vec![
+                RunRequest {
+                    provider: descrit_domain::PROVIDER_WD14.into(),
+                    model_id: TEST_MODEL.into(),
+                    kinds: None,
+                    general_threshold: Some(threshold),
+                    character_threshold: None,
+                }
+                .into(),
+            ],
         })
         .unwrap();
     h.run_all();
@@ -131,6 +134,7 @@ pub(crate) fn verify(h: &Harness, a: &AssetId, content: &BaselineContent) -> Com
         expected_revision: rev,
         content: content.clone(),
         reject: vec![],
+        accept: vec![],
     })
 }
 
@@ -144,6 +148,7 @@ pub(crate) fn save_draft(h: &Harness, a: &AssetId, content: &BaselineContent) ->
         expected_revision: rev,
         content: content.clone(),
         reject: vec![],
+        accept: vec![],
     })
 }
 

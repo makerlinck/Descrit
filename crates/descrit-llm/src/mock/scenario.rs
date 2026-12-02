@@ -186,10 +186,12 @@ pub enum RegionScenario {
     Empty,
     /// 第一个查询有 3 个无效的框、2 个 score 越界的有效框，以及无效的点
     MalformedBoxes,
+    /// 第一个查询返回 20 个互不重叠的框（超过请求的 max_boxes_per_query 的上限 16）
+    TooManyBoxes,
 }
 
 impl RegionScenario {
-    pub const ALL: [RegionScenario; 10] = [
+    pub const ALL: [RegionScenario; 11] = [
         Self::Default,
         Self::OutOfRange,
         Self::Inverted,
@@ -200,6 +202,7 @@ impl RegionScenario {
         Self::PointsOnly,
         Self::Empty,
         Self::MalformedBoxes,
+        Self::TooManyBoxes,
     ];
 
     /// 选择这个场景的颜色（与 LLM 场景的颜色都不同）。
@@ -679,6 +682,17 @@ pub(crate) fn region_results(scenario: RegionScenario, queries: &[Query]) -> Vec
                     {"box": [0.1, 0.2, 0.6, 0.7], "score": -0.1, "text": 5},
                 ]);
                 r["points"] = json!([[0.5], [0.1, 0.2], "x"]);
+            }
+        }
+        S::TooManyBoxes => {
+            if let Some(r) = results.get_mut(0) {
+                let boxes: Vec<Value> = (0..20)
+                    .map(|j| {
+                        let (x, y) = (0.2 * f64::from(j % 5), 0.25 * f64::from(j / 5));
+                        json!({"box": [x, y, x + 0.18, y + 0.22], "score": 0.9})
+                    })
+                    .collect();
+                r["boxes"] = json!(boxes);
             }
         }
     }

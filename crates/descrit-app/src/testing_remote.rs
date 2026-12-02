@@ -20,8 +20,9 @@ pub struct LlmCall {
     pub request: ChatRequest,
 }
 
-type ChatHandler =
-    Box<dyn FnMut(&LlmEndpoint, &ChatRequest) -> Result<ChatReply, RemoteError> + Send>;
+type ChatHandler = Arc<
+    dyn Fn(&LlmEndpoint, &ChatRequest, &Cancel) -> Result<ChatReply, RemoteError> + Send + Sync,
+>;
 type ListHandler = Box<dyn FnMut(&LlmEndpoint) -> Result<Vec<ModelListing>, RemoteError> + Send>;
 
 /// 脚本化的 LLM 客户端：先按顺序用完排队的回复（[`FakeLlm::push_chat`]），之后用处理函数（默认为不可用）。
@@ -45,7 +46,7 @@ impl Default for FakeLlm {
     fn default() -> Self {
         Self {
             queued: Mutex::new(VecDeque::new()),
-            chat: Mutex::new(Box::new(|_: &LlmEndpoint, _: &ChatRequest| {
+            chat: Mutex::new(Arc::new(|_: &LlmEndpoint, _: &ChatRequest, _: &Cancel| {
                 Err(unavailable())
             })),
             list: Mutex::new(Box::new(|_: &LlmEndpoint| Err(unavailable()))),
@@ -73,11 +74,36 @@ impl FakeLlm {
         self.queued.lock().unwrap().push_back(reply);
     }
 
+    /// 处理函数之间互斥执行。
     pub fn on_chat(
         &self,
-        f: impl FnMut(&LlmEndpoint, &ChatRequest) -> Result<ChatReply, RemoteError> + Send + 'static,
+        mut f: impl FnMut(&LlmEndpoint, &ChatRequest) -> Result<ChatReply, RemoteError> + Send + 'static,
     ) {
-        *self.chat.lock().unwrap() = Box::new(f);
+        self.on_chat_cancellable(move |ep, req, _| f(ep, req));
+    }
+
+    /// 同 `on_chat`，处理函数另外拿到取消标记（模拟在途请求被中止）。处理函数之间互斥执行。
+    pub fn on_chat_cancellable(
+        &self,
+        f: impl FnMut(&LlmEndpoint, &ChatRequest, &Cancel) -> Result<ChatReply, RemoteError>
+        + Send
+        + 'static,
+    ) {
+        let f = Mutex::new(f);
+        *self.chat.lock().unwrap() = Arc::new(move |ep, req, cancel| {
+            (*f.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(ep, req, cancel)
+        });
+    }
+
+    /// 处理函数可以同时执行（模拟多个在途请求）。
+    pub fn on_chat_concurrent(
+        &self,
+        f: impl Fn(&LlmEndpoint, &ChatRequest, &Cancel) -> Result<ChatReply, RemoteError>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.chat.lock().unwrap() = Arc::new(f);
     }
 
     pub fn on_list(
@@ -102,7 +128,7 @@ impl LlmClient for FakeLlm {
         &self,
         ep: &LlmEndpoint,
         req: &ChatRequest,
-        _cancel: &Cancel,
+        cancel: &Cancel,
     ) -> Result<ChatReply, RemoteError> {
         self.calls.lock().unwrap().push(LlmCall {
             endpoint: ep.clone(),
@@ -111,8 +137,8 @@ impl LlmClient for FakeLlm {
         if let Some(r) = self.queued.lock().unwrap().pop_front() {
             return r;
         }
-        let mut handler = self.chat.lock().unwrap();
-        (*handler)(ep, req)
+        let handler = self.chat.lock().unwrap().clone();
+        handler(ep, req, cancel)
     }
 
     fn list_models(

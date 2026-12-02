@@ -819,7 +819,7 @@ async fn name_resolution_and_model_vocabularies_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [&assets[0]]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"]}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"]}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED);
@@ -945,6 +945,7 @@ async fn library_names(s: &TestServer) -> BTreeSet<String> {
 
 async fn annotate(s: &TestServer, ids: &[String], run: Value) -> Value {
     let mut run = run;
+    run["type"] = json!("tagger");
     run["provider"] = json!("builtin:wd14");
     run["model_id"] = json!(TEST_MODEL);
     let (st, job) = s

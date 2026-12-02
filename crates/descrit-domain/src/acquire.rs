@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    GateResult, LinkDrops, MAX_REASON_CHARS, ProposalEntry, RegionQueryKind, RegionStatus,
+    GateResult, JsonMode, LinkDrops, MAX_REASON_CHARS, ProposalEntry, RegionQueryKind, RegionStatus,
 };
 
 /// LLM 提供方下一个模型的标注提供方 id：`llm:<提供方>/<模型 key>`。
@@ -57,9 +57,12 @@ impl RegionRunSpec {
         parse_region_provider_id(&self.provider).unwrap_or(&self.provider)
     }
 
-    /// 参数的哈希（同一提供方、同样参数的重跑才沿用上次拒绝的条目）。
-    pub fn params_hash(&self) -> String {
-        params_hash(&serde_json::to_value(self).expect("serializable"))
+    /// 参数的哈希：查询的配置，以及实际使用的图像长边上限（提供方的设置与 `/info` 报告的较小者）。
+    /// 同一提供方、同样参数的重跑才沿用上次拒绝的条目。
+    pub fn params_hash(&self, max_image_edge: u32) -> String {
+        let mut v = serde_json::to_value(self).expect("serializable");
+        v["max_image_edge"] = max_image_edge.into();
+        params_hash(&v)
     }
 }
 
@@ -82,19 +85,28 @@ impl DescriptionRunSpec {
         parse_llm_provider_id(&self.provider).unwrap_or((&self.provider, ""))
     }
 
-    /// 参数的哈希（含提示词版本：提示词或解析规则变化后不沿用上次拒绝的条目）。
-    pub fn params_hash(&self) -> String {
+    /// 参数的哈希：参考的配置、提示词版本，以及模型的结构化输出方式、图像长边上限与最大输出 token。
+    /// 提示词、解析规则或模型的这些参数变化后不沿用上次拒绝的条目。
+    pub fn params_hash(
+        &self,
+        json_mode: JsonMode,
+        max_image_edge: u32,
+        max_output_tokens: u32,
+    ) -> String {
         let mut v = serde_json::to_value(self).expect("serializable");
         v["prompt_version"] = crate::prompt::desc::PROMPT_VERSION.into();
+        v["json_mode"] = serde_json::to_value(json_mode).expect("serializable");
+        v["max_image_edge"] = max_image_edge.into();
+        v["max_output_tokens"] = max_output_tokens.into();
         params_hash(&v)
     }
 }
 
-/// sha256(规范化 JSON) 的前 16 位十六进制。
+/// 规范化 JSON 的 SHA-256（十六进制）。
 fn params_hash(v: &serde_json::Value) -> String {
     // serde_json 的 Map 按键排序（未启用 preserve_order），输出是规范的
     let digest = Sha256::digest(v.to_string().as_bytes());
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 契约 `NlDisagreement`。
@@ -207,15 +219,20 @@ mod tests {
             fixed: vec![RegionQueryKind::Watermark],
             max_boxes_per_query: 4,
         };
-        assert_eq!(r.params_hash().len(), 16);
-        assert_eq!(r.params_hash(), r.clone().params_hash());
+        assert_eq!(r.params_hash(1280).len(), 64);
+        assert_eq!(r.params_hash(1280), r.clone().params_hash(1280));
         assert_ne!(
-            r.params_hash(),
+            r.params_hash(1280),
             RegionRunSpec {
                 max_boxes_per_query: 5,
                 ..r.clone()
             }
-            .params_hash()
+            .params_hash(1280)
+        );
+        assert_ne!(
+            r.params_hash(1280),
+            r.params_hash(1024),
+            "实际使用的长边上限"
         );
         let d = DescriptionRunSpec {
             provider: "llm:local/qwen".into(),
@@ -226,14 +243,23 @@ mod tests {
             max_reference_terms: 48,
         };
         assert_eq!(d.names(), ("local", "qwen"));
-        assert_ne!(
-            d.params_hash(),
+        let base = d.params_hash(JsonMode::JsonSchema, 1568, 4096);
+        assert_eq!(
+            base,
+            d.clone().params_hash(JsonMode::JsonSchema, 1568, 4096)
+        );
+        for other in [
             DescriptionRunSpec {
                 regions: false,
                 ..d.clone()
             }
-            .params_hash()
-        );
+            .params_hash(JsonMode::JsonSchema, 1568, 4096),
+            d.params_hash(JsonMode::JsonObject, 1568, 4096),
+            d.params_hash(JsonMode::JsonSchema, 1024, 4096),
+            d.params_hash(JsonMode::JsonSchema, 1568, 2048),
+        ] {
+            assert_ne!(base, other);
+        }
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"provider": "region:la", "localizable_terms": true, "custom": [],

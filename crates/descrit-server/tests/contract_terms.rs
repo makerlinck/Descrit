@@ -683,7 +683,7 @@ async fn provider_output_replaces_deprecated_terms_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [&assets[0]]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.5}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.5}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
@@ -780,7 +780,7 @@ async fn equivalence_representative_when_all_are_deprecated_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [&assets[1]]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.5}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.5}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");

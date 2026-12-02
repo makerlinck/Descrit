@@ -15,7 +15,7 @@
 //!   `^[A-Za-z0-9_-]{1,64}$`），其它位置没有 schema；
 //! - Anthropic：`anthropic-version` 为 [`crate::ANTHROPIC_VERSION`]，不带 `Authorization`；`model`、正整数的
 //!   `max_tokens`；没有 temperature、top_p、top_k、`response_format`、`output_format`；消息的角色只有
-//!   user 与 assistant，最后一条是 user；文字块不为空；图像块只在 user 消息中、排在文字块之前，为
+//!   user 与 assistant，最后一条是 user；消息与文字块不为空（不只是空白）；图像块只在 user 消息中、排在文字块之前，为
 //!   `{type: image, source: {type: base64, media_type: image/jpeg, data}}`；`output_config` 只有
 //!   `format: {type: json_schema, schema}`。
 //!
@@ -599,10 +599,10 @@ fn validate_anthropic(body: &[u8]) -> Result<ChatInput, String> {
                             let text = b
                                 .get("text")
                                 .and_then(Value::as_str)
-                                .filter(|t| !t.is_empty())
+                                .filter(|t| !t.trim().is_empty())
                                 .ok_or_else(|| {
                                     format!(
-                                        "messages[{i}].content[{j}]: text blocks must be non-empty"
+                                        "messages[{i}].content[{j}]: text blocks must contain non-whitespace text"
                                     )
                                 })?;
                             input.texts.push(text.to_string());

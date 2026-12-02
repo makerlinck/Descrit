@@ -493,7 +493,7 @@ async fn proposals_and_rejects() {
         .post(
             "/api/annotate",
             "/api/annotate",
-            json!({"selection": {"kind": "ids", "ids": [a]}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
+            json!({"selection": {"kind": "ids", "ids": [a]}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
@@ -675,7 +675,7 @@ async fn annotate_models_and_settings_without_runtime() {
         (StatusCode::CONFLICT, Some("model_unavailable"))
     );
     assert_eq!(e["error"]["details"]["problem"], "runtime_missing");
-    let run = json!({"selection": {"kind": "ids", "ids": [&ids[0]]}, "runs": [{"provider": "builtin:wd14", "model_id": "wd-test"}]});
+    let run = json!({"selection": {"kind": "ids", "ids": [&ids[0]]}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": "wd-test"}]});
     let (st, e) = s.post("/api/annotate", "/api/annotate", run).await;
     assert_eq!(
         (st, e["error"]["code"].as_str()),
@@ -845,14 +845,16 @@ async fn annotate_and_test_with_fake_models() {
     for bad in [
         base(json!([])),
         base(
-            json!([{"provider": "builtin:wd14", "model_id": TEST_MODEL}, {"provider": "builtin:wd14", "model_id": TEST_MODEL}]),
+            json!([{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}, {"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]),
         ),
         base(
-            json!([{"provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 1.5}]),
+            json!([{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 1.5}]),
         ),
-        base(json!([{"provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["nl"]}])),
-        base(json!([{"provider": "plugin:x", "model_id": TEST_MODEL}])),
-        json!({"selection": {"kind": "ids", "ids": []}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
+        base(
+            json!([{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["nl"]}]),
+        ),
+        base(json!([{"type": "tagger", "provider": "plugin:x", "model_id": TEST_MODEL}])),
+        json!({"selection": {"kind": "ids", "ids": []}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
         json!({"runs": []}),
     ] {
         let (st, e) = s.post("/api/annotate", "/api/annotate", bad.clone()).await;
@@ -862,7 +864,7 @@ async fn annotate_and_test_with_fake_models() {
         .post(
             "/api/annotate",
             "/api/annotate",
-            base(json!([{"provider": "builtin:wd14", "model_id": "nope"}])),
+            base(json!([{"type": "tagger", "provider": "builtin:wd14", "model_id": "nope"}])),
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
@@ -872,7 +874,7 @@ async fn annotate_and_test_with_fake_models() {
         .post(
             "/api/annotate",
             "/api/annotate",
-            json!({"selection": {"kind": "filter", "filter": {}}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
+            json!({"selection": {"kind": "filter", "filter": {}}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED);
@@ -927,7 +929,7 @@ async fn annotate_and_test_with_fake_models() {
         .post(
             "/api/annotate",
             "/api/annotate",
-            json!({"selection": {"kind": "filter", "filter": {"status": "trashed"}}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
+            json!({"selection": {"kind": "filter", "filter": {"status": "trashed"}}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
         )
         .await;
     assert_eq!(

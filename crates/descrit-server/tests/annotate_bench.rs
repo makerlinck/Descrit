@@ -220,7 +220,7 @@ async fn annotate_throughput_real_model() {
         .iter()
         .map(|a| a["asset_id"].as_str().unwrap().to_string())
         .collect();
-    let run = json!([{"provider": "builtin:wd14", "model_id": MODEL}]);
+    let run = json!([{"type": "tagger", "provider": "builtin:wd14", "model_id": MODEL}]);
     let (_, j) = s
         .post(
             "/api/annotate",

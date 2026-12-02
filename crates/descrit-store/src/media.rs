@@ -226,9 +226,14 @@ impl Thumbnailer for ImageThumbnailer {
     }
 }
 
-/// 标注用的解码：与缩略图共用像素上限、解码内存上限与并发上限，按 EXIF 方向校正后转为 RGBA8。
-impl ImageDecoder for ImageThumbnailer {
-    fn decode(&self, src: &Path, media: MediaType) -> Result<descrit_app::RgbaImage, MediaError> {
+impl ImageThumbnailer {
+    /// 在解码的并发上限内解码、按 EXIF 方向校正，再交给 `then`（在持有许可时执行，缩小在其中完成）。
+    fn decode_with<T>(
+        &self,
+        src: &Path,
+        media: MediaType,
+        then: impl FnOnce(DynamicImage) -> T,
+    ) -> Result<T, MediaError> {
         let format = image_format(media);
         let (width, height) = reader(src, Some(format))?
             .into_dimensions()
@@ -244,11 +249,39 @@ impl ImageDecoder for ImageThumbnailer {
         if let Some(o) = Orientation::from_exif(exif_orientation(src) as u8) {
             img.apply_orientation(o);
         }
-        let rgba = img.into_rgba8();
-        Ok(descrit_app::RgbaImage {
-            width: rgba.width(),
-            height: rgba.height(),
-            pixels: rgba.into_raw(),
+        Ok(then(img))
+    }
+}
+
+fn to_rgba(img: DynamicImage) -> descrit_app::RgbaImage {
+    let rgba = img.into_rgba8();
+    descrit_app::RgbaImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
+    }
+}
+
+/// 标注用的解码：与缩略图共用像素上限、解码内存上限与并发上限，按 EXIF 方向校正后转为 RGBA8。
+impl ImageDecoder for ImageThumbnailer {
+    fn decode(&self, src: &Path, media: MediaType) -> Result<descrit_app::RgbaImage, MediaError> {
+        self.decode_with(src, media, to_rgba)
+    }
+
+    /// 缩小在解码的并发上限内完成，只保留缩小后的图像（同时持有的原尺寸图像不超过并发上限）。
+    fn decode_scaled(
+        &self,
+        src: &Path,
+        media: MediaType,
+        max_edge: u32,
+    ) -> Result<descrit_app::RgbaImage, MediaError> {
+        self.decode_with(src, media, |img| {
+            let (w, h) = thumbnail_size(img.width(), img.height(), max_edge.max(1));
+            if (w, h) == (img.width(), img.height()) {
+                to_rgba(img)
+            } else {
+                to_rgba(img.thumbnail_exact(w, h))
+            }
         })
     }
 }
@@ -420,6 +453,24 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn decode_scaled_only_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = ImageThumbnailer::new(dir.path().join("thumbs")).unwrap();
+        let rotated = dir.path().join("rotated.jpg");
+        fs::write(&rotated, jpeg(64, 32, Some(6))).unwrap();
+        let img = thumbs.decode_scaled(&rotated, MediaType::Jpeg, 16).unwrap();
+        assert_eq!((img.width, img.height), (8, 16), "按方向校正之后缩小");
+        assert_eq!(img.pixels.len(), 8 * 16 * 4);
+        let img = thumbs
+            .decode_scaled(&rotated, MediaType::Jpeg, 1000)
+            .unwrap();
+        assert_eq!((img.width, img.height), (32, 64), "不放大");
+        let big = dir.path().join("big.png");
+        fs::write(&big, png_header(20_000, 20_000)).unwrap();
+        assert!(thumbs.decode_scaled(&big, MediaType::Png, 512).is_err());
     }
 
     #[test]

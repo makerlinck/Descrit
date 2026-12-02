@@ -1,13 +1,14 @@
 //! 读侧返回的视图数据，形状与契约一致，可以直接序列化为响应体。
 
 use descrit_domain::{
-    AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent, BatchId,
-    BatchOutcome, BatchStatus, BatchVerdict, CollectionId, CollectionKind, EntityId, EntityKind,
-    EntryOp, EntryResolution, EquivalenceGroupId, IssueId, IssueStatus, ItemStatus, JobError,
-    JobId, JobKind, JobResult, JobStatus, MediaType, NlGateSettings, NlVerdict, Promotion,
-    ProposalId, ProposalStatus, Rating, RatingScores, ReferenceCategory, ReferenceFormat,
-    ReferenceSize, ReferenceTermId, ResourceClass, ReviewState, RevisionAction, SourceId,
-    TermCategory, TermId, TermTrait, Timestamp, VocabularyId,
+    AssetFilter, AssetId, AssetOrigin, AssetStatus, AutofillSettings, BaselineContent,
+    BaselineItem, BatchId, BatchOutcome, BatchStatus, BatchVerdict, CollectionId, CollectionKind,
+    EntityId, EntityKind, EntryOp, EntryResolution, EquivalenceGroupId, IssueId, IssueStatus,
+    ItemQuery, ItemStatus, ItemsSignals, JobError, JobId, JobKind, JobResult, JobStatus, MediaType,
+    NlGateSettings, NlLink, NlSignals, NlVerdict, Promotion, ProposalId, ProposalStatus, Rating,
+    RatingScores, ReferenceCategory, ReferenceFormat, ReferenceSize, ReferenceTermId,
+    ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId, TermTrait,
+    Timestamp, VocabularyId,
 };
 use serde::Serialize;
 
@@ -589,7 +590,30 @@ pub struct RatingEntryView {
     pub resolution: EntryResolution,
 }
 
-/// 契约 `Proposal`（`TagsProposal` / `RatingProposal`）。
+/// 契约 `NlProposalEntry`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NlEntryView {
+    pub key: String,
+    pub op: EntryOp,
+    pub nl: String,
+    /// 区间相对于本条目的 nl
+    pub nl_links: Vec<NlLink>,
+    pub resolution: EntryResolution,
+}
+
+/// 契约 `ItemProposalEntry`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ItemEntryView {
+    pub key: String,
+    pub op: EntryOp,
+    pub item: BaselineItem,
+    pub query: ItemQuery,
+    /// 提供方没有校准过的置信度时为 None
+    pub score: Option<f64>,
+    pub resolution: EntryResolution,
+}
+
+/// 契约 `Proposal`（`TagsProposal` / `RatingProposal` / `NlProposal` / `ItemsProposal`）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProposalView {
@@ -612,6 +636,28 @@ pub enum ProposalView {
         base_revision: u64,
         entries: Vec<RatingEntryView>,
         scores: RatingScores,
+        created_at: Timestamp,
+    },
+    Nl {
+        proposal_id: ProposalId,
+        asset_id: AssetId,
+        provider: String,
+        provider_version: String,
+        status: ProposalStatus,
+        base_revision: u64,
+        entries: Vec<NlEntryView>,
+        signals: NlSignals,
+        created_at: Timestamp,
+    },
+    Items {
+        proposal_id: ProposalId,
+        asset_id: AssetId,
+        provider: String,
+        provider_version: String,
+        status: ProposalStatus,
+        base_revision: u64,
+        entries: Vec<ItemEntryView>,
+        signals: ItemsSignals,
         created_at: Timestamp,
     },
 }

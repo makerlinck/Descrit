@@ -489,10 +489,63 @@ mod tests {
             user_text(&[], &[]),
             "References:\n{\"regions\":[],\"terms\":[]}"
         );
-        assert_eq!(
-            repair_instruction(DescriptionProblem::NotEnglish),
-            "Your reply could not be used: the description must be in English. Reply again with only the JSON object."
-        );
+        // 修复轮的全部追问（逐字固定）：改动任何一条都要换 PROMPT_VERSION，再更新这里
+        let expected_repair = |p: DescriptionProblem| match p {
+            DescriptionProblem::Truncated => "your reply was cut off; keep it under 120 words",
+            DescriptionProblem::NotJson => "reply with only the JSON object",
+            DescriptionProblem::NlMissing => "nl is missing",
+            DescriptionProblem::TooLong => "nl is too long; keep it under 120 words",
+            DescriptionProblem::NotEnglish => "the description must be in English",
+        };
+        for p in [
+            DescriptionProblem::Truncated,
+            DescriptionProblem::NotJson,
+            DescriptionProblem::NlMissing,
+            DescriptionProblem::TooLong,
+            DescriptionProblem::NotEnglish,
+        ] {
+            assert_eq!(
+                repair_instruction(p),
+                format!(
+                    "Your reply could not be used: {}. Reply again with only the JSON object.",
+                    expected_repair(p)
+                ),
+                "{p:?}"
+            );
+        }
+        // 输出的 schema（逐字固定）：改动要换 PROMPT_VERSION，再更新这里
+        let expected_schema: Value = serde_json::from_str(
+            r#"{
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["nl", "links", "disagreements"],
+                "properties": {
+                    "nl": {"type": "string"},
+                    "links": {"type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["text", "terms", "region"],
+                        "properties": {
+                            "text": {"type": "string"},
+                            "terms": {"type": "array", "items": {"type": "string"}},
+                            "region": {"type": ["string", "null"]}
+                        }
+                    }},
+                    "disagreements": {"type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["term", "reason"],
+                        "properties": {
+                            "term": {"type": "string"},
+                            "reason": {"type": "string"}
+                        }
+                    }}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(output_schema(), expected_schema);
+        assert_eq!(SCHEMA_NAME, "image_description");
         // schema：每个对象都有 additionalProperties: false，没有长度与数值约束
         let schema = output_schema().to_string();
         assert_eq!(schema.matches("\"additionalProperties\":false").count(), 3);
@@ -535,7 +588,7 @@ mod tests {
         parse_description(raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"))
     }
 
-    /// C0 解析表。
+    /// 回复解析的对照表：各种包裹方式、宽容的字段与无效的回复。
     #[test]
     fn parse_table() {
         let body = r#"{"nl": " A cat. ", "links": [{"text": "cat", "terms": ["cat"], "region": null}], "disagreements": []}"#;

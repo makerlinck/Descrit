@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{RawQuery, State};
-use descrit_app::{BaselineCommitRequest, ProposalRejection, nl_language};
+use descrit_app::{BaselineCommitRequest, ProposalAcceptance, ProposalRejection, nl_language};
 use descrit_domain::{
     AssetId, BaselineContent, BatchVerdict, MAX_NL_CHARS, NlVerdict, ProposalId, ProposalStatus,
 };
@@ -14,7 +14,7 @@ use crate::extract::{ApiJson, PathParam, PathParams2, asset_id, list_params, rev
 use crate::terms::{at_most, unique};
 use crate::{ApiState, blocking};
 
-/// `reject` 的上限（契约 `maxItems`）。
+/// `reject` 与 `accept` 的上限（契约 `maxItems`）。
 const MAX_REJECTS: usize = 100;
 
 /// 当前基准，补全 NL 语言判定。
@@ -51,12 +51,16 @@ pub enum CommitBody {
         content: BaselineContent,
         #[serde(default)]
         reject: Vec<RejectBody>,
+        #[serde(default)]
+        accept: Vec<RejectBody>,
     },
     SaveDraft {
         expected_revision: u64,
         content: BaselineContent,
         #[serde(default)]
         reject: Vec<RejectBody>,
+        #[serde(default)]
+        accept: Vec<RejectBody>,
     },
     Revert {
         expected_revision: u64,
@@ -67,25 +71,36 @@ pub enum CommitBody {
     },
 }
 
-fn rejections(reject: Vec<RejectBody>) -> ApiResult<Vec<ProposalRejection>> {
-    at_most(&reject, MAX_REJECTS, "reject")?;
-    reject
-        .into_iter()
+/// `reject` 或 `accept` 的一组（提议, keys）：至多 100 组，每组至少一个 key 且不重复。
+fn entry_refs(list: Vec<RejectBody>, field: &str) -> ApiResult<Vec<(ProposalId, Vec<String>)>> {
+    at_most(&list, MAX_REJECTS, field)?;
+    list.into_iter()
         .enumerate()
         .map(|(i, r)| {
             if r.keys.is_empty() {
                 return Err(ApiError::invalid_at(
-                    format!("reject[{i}].keys"),
+                    format!("{field}[{i}].keys"),
                     "at least one key",
                 ));
             }
-            unique(&r.keys, &format!("reject[{i}].keys"))?;
-            Ok(ProposalRejection {
-                proposal_id: r.proposal_id,
-                keys: r.keys,
-            })
+            unique(&r.keys, &format!("{field}[{i}].keys"))?;
+            Ok((r.proposal_id, r.keys))
         })
         .collect()
+}
+
+fn rejections(reject: Vec<RejectBody>) -> ApiResult<Vec<ProposalRejection>> {
+    Ok(entry_refs(reject, "reject")?
+        .into_iter()
+        .map(|(proposal_id, keys)| ProposalRejection { proposal_id, keys })
+        .collect())
+}
+
+fn acceptances(accept: Vec<RejectBody>) -> ApiResult<Vec<ProposalAcceptance>> {
+    Ok(entry_refs(accept, "accept")?
+        .into_iter()
+        .map(|(proposal_id, keys)| ProposalAcceptance { proposal_id, keys })
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -107,19 +122,23 @@ pub async fn commit(
             expected_revision,
             content,
             reject,
+            accept,
         } => BaselineCommitRequest::Verify {
             expected_revision,
             content,
             reject: rejections(reject)?,
+            accept: acceptances(accept)?,
         },
         CommitBody::SaveDraft {
             expected_revision,
             content,
             reject,
+            accept,
         } => BaselineCommitRequest::SaveDraft {
             expected_revision,
             content,
             reject: rejections(reject)?,
+            accept: acceptances(accept)?,
         },
         CommitBody::Revert {
             expected_revision,

@@ -64,7 +64,7 @@ async fn drafts(s: &TestServer, dir: &str, n: u8, seed: u8) -> Vec<String> {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": ids},
-                   "runs": [{"provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
@@ -1116,7 +1116,7 @@ async fn pending_proposals_follow_promotion_and_revoke_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": &d},
-                   "runs": [{"provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
@@ -1403,7 +1403,7 @@ async fn purge_and_reimport(s: &TestServer, dir: &str, asset: &String) {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [asset]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": descrit_app::testing::TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");

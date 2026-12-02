@@ -434,9 +434,10 @@ impl App {
         Ok(state)
     }
 
-    /// 任务开始执行（或结束）时清掉上一次执行的运行上下文。
+    /// 任务开始执行（或结束）时清掉上一次执行的运行上下文（编译任务的词条事实、标注任务的远程提供方快照）。
     pub(crate) fn forget_run_state(&self, job: JobId) {
         self.compile_runs.lock().expect("compile runs").remove(&job);
+        self.forget_remote_session(job);
     }
 
     /// 编译任务的任务项：每个快照条目一项（key 为 asset_id，label 为资源标题，已清除的为空串）。

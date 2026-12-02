@@ -152,7 +152,7 @@ async fn library_filters_counts_and_purge() {
         .post(
             "/api/annotate",
             "/api/annotate",
-            json!({"selection": {"kind": "ids", "ids": [e]}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
+            json!({"selection": {"kind": "ids", "ids": [e]}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED);
@@ -406,7 +406,7 @@ async fn superseding_pending_proposals_on_sqlite() {
     let s = &server;
     let ids = seed(s, 5).await;
     let (a, b, c, d, e) = (&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]);
-    let run = json!({"provider": "builtin:wd14", "model_id": TEST_MODEL});
+    let run = json!({"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL});
     let (st, _) = s
         .json(
             Method::PATCH,
@@ -439,7 +439,7 @@ async fn superseding_pending_proposals_on_sqlite() {
     let job = annotate(
         s,
         &[a],
-        json!({"provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.8}),
+        json!({"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "general_threshold": 0.8}),
     )
     .await;
     assert_eq!(
@@ -634,7 +634,7 @@ async fn many_tags_and_invalid_content_on_sqlite() {
     let s = &server;
     let ids = seed(s, 3).await;
     let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
-    let run = json!({"provider": "builtin:wd14", "model_id": "wd-many"});
+    let run = json!({"type": "tagger", "provider": "builtin:wd14", "model_id": "wd-many"});
     // 置信度最高的 500 个：两个 character（0.9、0.86）与 gen_000..gen_497（0.95 降到 0.5516）
     let mut expected = vec!["char_a".to_string(), "char_b".to_string()];
     expected.extend((0..498).map(|i| format!("gen_{i:03}")));
@@ -720,7 +720,7 @@ async fn many_tags_and_invalid_content_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [c, a]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": "wd-many", "general_threshold": 0.9}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": "wd-many", "general_threshold": 0.9}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
@@ -898,7 +898,7 @@ async fn events_for_each_change() {
     // 标注任务：会话加载 settings.changed、按批的 proposals / assets / library，结束时 collections.changed
     // （模型标签表不再导入资源库词表；verified 的资源只进入提议，不新建词条，所以没有 terms.changed）
     let (_, job) = s
-        .post("/api/annotate", "/api/annotate", json!({"selection": {"kind": "ids", "ids": [a]}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}))
+        .post("/api/annotate", "/api/annotate", json!({"selection": {"kind": "ids", "ids": [a]}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}))
         .await;
     let seen = ev
         .collect_until(|e| e.iter().any(|x| x["type"] == "collections.changed"))
@@ -981,7 +981,7 @@ async fn annotate_events_are_batched_at_most_once_per_second() {
     let mut ev = s.events(Some(&cookie)).await.unwrap();
     while ev.next(Duration::from_millis(1500)).await.is_some() {}
     let (_, job) = s
-        .post("/api/annotate", "/api/annotate", json!({"selection": {"kind": "filter", "filter": {}}, "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL}]}))
+        .post("/api/annotate", "/api/annotate", json!({"selection": {"kind": "filter", "filter": {}}, "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}]}))
         .await;
     let mut times: Vec<(Instant, Value)> = Vec::new();
     loop {
@@ -1097,7 +1097,7 @@ async fn each_job_reports_its_final_state_exactly_once() {
         let job = annotate(
             s,
             &refs,
-            json!({"provider": "builtin:wd14", "model_id": TEST_MODEL}),
+            json!({"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL}),
         )
         .await;
         jobs.push(job["job_id"].as_str().unwrap().to_string());

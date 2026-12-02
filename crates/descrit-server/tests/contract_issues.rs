@@ -80,7 +80,7 @@ async fn annotate(s: &TestServer, asset: &str, threshold: f64) {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [asset]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"],
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"],
                              "general_threshold": threshold}]}),
         )
         .await;
@@ -822,7 +822,7 @@ async fn unknown_terms_triggers_on_sqlite() {
             "/api/annotate",
             "/api/annotate",
             json!({"selection": {"kind": "ids", "ids": [empty]},
-                   "runs": [{"provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"]}]}),
+                   "runs": [{"type": "tagger", "provider": "builtin:wd14", "model_id": TEST_MODEL, "kinds": ["tags"]}]}),
         )
         .await;
     assert_eq!(st, StatusCode::ACCEPTED);
