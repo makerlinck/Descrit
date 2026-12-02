@@ -27,11 +27,12 @@
 | 应用 | `descrit-app` | 用例（提交基准、合入提议、抽检、派生、构建与编译、导入……）和**端口**（trait） | domain |
 | 读侧 | `descrit-query` | 只读查询：资源库筛选、全文检索、计数与统计、各种列表；直接查 SQLite，返回视图数据 | domain（只用其中的类型） |
 | 适配器 | `descrit-store` | SQLite 仓储（实现存储端口）、schema 初始化、CAS、缩略图 | app、domain |
-| | `descrit-ml` | ort 推理：WD14、嵌入（实现标注端口、嵌入端口） | app、domain |
-| | `descrit-llm` | LLM HTTP 客户端（实现文本端口、视觉端口） | app、domain |
+| | `descrit-ml` | ort 推理：WD14、嵌入（实现标注端口、嵌入端口）；运行库与模型的自动获取 | app、domain、net |
+| | `descrit-llm` | LLM HTTP 客户端（实现文本端口、视觉端口） | app、domain、net |
 | | `descrit-plugins` | QuickJS 宿主：把插件包装成导入、标注、规则、导出端口 | app、domain |
 | | `descrit-jobs` | 持久任务队列与调度器（实现任务端口，执行时调用用例） | app、domain |
 | | `descrit-export` | 导出端口 `ExportSink` 的两种实现：写服务器目录（先写临时名再重命名）与 zip 流（M3） | app、domain |
+| 基础库 | `descrit-net` | 出站 HTTP 客户端：rustls、代理、出站防护（§7）、续传下载、日志中的 URL 脱敏。不实现端口 | 不依赖任何内部 crate |
 | 传输 | `descrit-api` | axum：HTTP / WebSocket 路由、鉴权、请求与响应结构 | app、query |
 | 组合根 | `descrit-runtime` | 读取配置，创建适配器，装配用例；被两个宿主共用 | 以上全部 |
 | 宿主 | `descrit-server` | 二进制：runtime + api，监听配置的地址 | runtime、api |
@@ -50,7 +51,7 @@ descrit-server / descrit-desktop
 
 ### 2.2 规则
 
-1. **依赖只能向内**：由 Cargo 的依赖图在编译期强制执行；上表「可以依赖」一列由 `crates/descrit-server/tests/architecture.rs` 检查（新增 crate 时先在其中登记）。适配器之间互不依赖，只有组合根知道具体用的是哪个适配器；
+1. **依赖只能向内**：由 Cargo 的依赖图在编译期强制执行；上表「可以依赖」一列由 `crates/descrit-server/tests/architecture.rs` 检查（新增 crate 时先在其中登记）。适配器之间互不依赖，只有组合根知道具体用的是哪个适配器。基础库（`descrit-net`）不依赖任何内部 crate、不实现端口，适配器之间要共用的基础设施放在这里；
 2. **写走用例，读走查询**：所有写操作都经过 `descrit-app` 的用例；界面上的读操作（网格、筛选、统计、全文检索）由 `descrit-query` 直接查 SQLite，只读，不构造领域对象。复杂筛选不硬塞进仓储接口；
 3. **端口按能力切分，让不变量在类型层面成立**：
    - 标注提供方（包括插件）只拿得到 `ProposalSink`，没有写基准的能力（I1、I6）；
