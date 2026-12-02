@@ -1236,7 +1236,7 @@ paths:
         - models 按 key 与已有的模型对应：带 key 且已存在的，参数整体替换；不带 key 的为新增，key 由服务端推导（见 LlmModelInput.key）；
           带 key 而不存在的为新增并使用该 key；原有而这次没有列出的模型被移除。被移除的模型是自动填充主来源（Settings.autofill.nl）时：
           409 `conflict`（details.used_by，同 LlmModel.used_by），不做任何修改。移除模型不影响它已经产生的提议；
-        - 修改 concurrency 从下一个请求起生效，进行中的任务不中止。
+        - 修改 concurrency 从下一次执行标注任务起生效（新提交的任务，或重试、重启后续跑的任务）；正在执行的任务沿用开始执行时的配置，不中止。
         成功后推送 llm_providers.changed；凭据的引用有变化时另推送 credentials.changed（CredentialInfo.used_by 随之变化）。
       requestBody:
         required: true
@@ -1322,7 +1322,7 @@ paths:
         name 不存在时新建（201），存在时整体替换（200，created_at 不变）。名称创建后不能修改：它是标注提供方 id（`region:<name>`）的一部分。
         - name 不符合 ProviderName（含保留的 `models`、`test`）：400；
         - base_url 不合法（见 EndpointBaseUrl）：400（details.path 为 `base_url`）；credential 指向不存在的凭据：400（details.path 为 `credential`）；
-        - 保存时不连接提供方；修改 concurrency 从下一个请求起生效。
+        - 保存时不连接提供方；修改 concurrency 从下一次执行标注任务起生效（同 putLlmProvider）。
         成功后推送 region_providers.changed；凭据的引用有变化时另推送 credentials.changed。
       requestBody:
         required: true
