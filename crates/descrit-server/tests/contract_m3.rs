@@ -716,6 +716,15 @@ async fn datasets_targets_and_preview_every_status() {
     assert_counts_consistent(&server.data_dir);
 }
 
+/// 创建编译运行与导出的响应在唤醒调度器之后才读回记录，此时调度器可能已经开始执行，甚至已经结束：
+/// 只要求是刚创建的记录可能处于的状态（不会是 cancelled）。需要确定是 queued 时把 CPU 槽位设为 0。
+fn just_created(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("queued" | "running" | "done" | "failed")
+    )
+}
+
 /// 构建、补编译、产物、对比与修补：每个接口的全部状态码；compile 任务的 Job 与结果；被运行引用的 profile 不能删除
 /// （details.run_id）。
 #[tokio::test]
@@ -879,10 +888,8 @@ async fn builds_outputs_compare_and_patches_every_status() {
     let runs = format!("/api/builds/{b1id}/runs");
     let (st, r) = s.post(RUNS, &runs, json!({"target_id": bad})).await;
     assert_eq!(st, StatusCode::CREATED, "{r}");
-    assert_eq!(
-        (r["target_name"].as_str(), r["status"].as_str()),
-        (Some("bad"), Some("queued"))
-    );
+    assert_eq!(r["target_name"].as_str(), Some("bad"));
+    assert!(just_created(&r["status"]), "{r}");
     let bad_run = r["run_id"].as_str().unwrap().to_string();
     s.wait_job(r["job_id"].as_str().unwrap()).await;
     let (st, e) = s.post(RUNS, &runs, json!({"target_id": bad})).await;
@@ -1405,13 +1412,10 @@ async fn exports_every_status() {
         .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{rec}");
     assert_eq!(
-        (
-            rec["status"].as_str(),
-            rec["target"]["name"].as_str(),
-            rec["build"]["seq"].as_u64()
-        ),
-        (Some("queued"), Some("tags"), Some(1))
+        (rec["target"]["name"].as_str(), rec["build"]["seq"].as_u64()),
+        (Some("tags"), Some(1))
     );
+    assert!(just_created(&rec["status"]), "{rec}");
     let job = s.wait_job(rec["job_id"].as_str().unwrap()).await;
     assert_eq!(job["kind"], "export");
     assert_eq!(

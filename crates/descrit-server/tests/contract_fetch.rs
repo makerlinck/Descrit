@@ -234,7 +234,11 @@ async fn failed_fetch_and_retry() {
     });
     let (st, job) = s.post("/api/jobs/{job_id}/retry", &retry, json!({})).await;
     assert_eq!(st, StatusCode::OK, "{job}");
-    assert_eq!(job["status"], "queued");
+    // 响应在唤醒调度器之后才读回任务，调度器可能已经开始执行，甚至已经结束
+    assert!(
+        matches!(job["status"].as_str(), Some("queued" | "running" | "done")),
+        "{job}"
+    );
     let done = s.wait_job(&failed).await;
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["error"], Value::Null);
