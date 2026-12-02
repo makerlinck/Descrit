@@ -1,4 +1,4 @@
-// 深度滚动列表的刷新回退（F6，plan §4.4）：不能安全接上、且已加载超过 3 页时，用 limit=500 依次重拉到
+// 深度滚动列表的刷新回退：不能安全接上、且已加载超过 3 页时，用 limit=500 依次重拉到
 // 视口之后一页（最多 10 个请求），并按视口中第一个可见资源恢复滚动位置。
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";

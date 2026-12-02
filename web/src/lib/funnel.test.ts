@@ -1,4 +1,4 @@
-// 漏斗级别 → AssetFilter（F2「漏斗跳转生成的筛选」）。
+// 漏斗级别 → AssetFilter。
 import { describe, expect, it } from "vitest";
 import type { ProfileAdmission } from "../api/types";
 import { libraryPathFor } from "./filterQuery";

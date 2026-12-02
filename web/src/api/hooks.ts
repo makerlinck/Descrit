@@ -182,7 +182,7 @@ export function resetRefreshState() {
   viewports.clear();
 }
 
-// ---------- 深度滚动列表的刷新回退（plan §4.4） ----------
+// ---------- 深度滚动列表的刷新回退 ----------
 
 /** 深度重拉每次请求的条数与请求数上限（最多 5 000 项） */
 export const DEEP_PAGE_LIMIT = 500;

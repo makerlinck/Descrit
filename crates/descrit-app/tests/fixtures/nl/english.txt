@@ -1,4 +1,4 @@
-# B9：英文描述，必须全部判为 english。每行一条，# 开头为注释。
+# 英文描述，必须全部判为 english。每行一条，# 开头为注释。
 A girl with long silver hair in a red dress stands in the rain on a city street at night.
 A young man in a black leather jacket leans against a motorcycle parked by the road.
 Two cats are sleeping on a sunny windowsill next to a potted plant.

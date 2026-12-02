@@ -1,4 +1,4 @@
-//! 开发用：`dev-seed --datasets`（plans/M3-datasets.md §3.4.13）。在 `--review` 的数据上用两份预设建 profile，建一个以
+//! 开发用：`dev-seed --datasets`。在 `--review` 的数据上用两份预设建 profile，建一个以
 //! 全部 active 资源为成员的数据集（「booru tags · 通用」目标）与一个 1 000 个成员的数据集（「角色 LoRA · booru」
 //! 目标，绑定一个 seed 实体，不绑定触发词）。不建构建：构建在测量时经接口发起，走真实的任务路径。
 

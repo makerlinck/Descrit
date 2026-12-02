@@ -1,4 +1,4 @@
-// 本地草稿（plan §4.4）：接受、拒绝、全部接受 / 拒绝、已被满足的条目按基准显示、撤销、是否有修改、
+// 本地草稿：接受、拒绝、全部接受 / 拒绝、已被满足的条目按基准显示、撤销、是否有修改、
 // 提交请求体（含 reject）、与服务端同步（静默载入或冲突）。
 import { describe, expect, it } from "vitest";
 import type { Baseline, BaselineContent, Proposal } from "../api/types";

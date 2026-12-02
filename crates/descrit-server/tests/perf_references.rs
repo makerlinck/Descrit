@@ -1,4 +1,4 @@
-//! 参考词库的性能（M2b B12 ⑦）：导入 15 万行的 CSV，3 个已启用的参考词库（各 15 万个名称）上的参考词条建议。
+//! 参考词库的性能：导入 15 万行的 CSV，3 个已启用的参考词库（各 15 万个名称）上的参考词条建议。
 //!
 //! 默认不运行：
 //! `cargo test --release -p descrit-server --test perf_references -- --ignored --nocapture`

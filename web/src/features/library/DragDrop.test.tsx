@@ -1,4 +1,4 @@
-// 缩略图拖放（docs/07 S1，F2）：拖到手动集合加入、拖到回收站移入；智能集合与回收站视图不可放置；
+// 缩略图拖放（docs/07 S1）：拖到手动集合加入、拖到回收站移入；智能集合与回收站视图不可放置；
 // 放置后的请求体（MSW 记录）；拖动不在选择中的卡片不改变选择；空白处按住拖动仍是框选。
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

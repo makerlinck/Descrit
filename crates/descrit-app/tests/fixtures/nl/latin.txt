@@ -1,4 +1,4 @@
-# B9：拉丁文字的非英文描述，至少 90% 判为 not_english，其余为 undetermined，不得判为 english。
+# 拉丁文字的非英文描述，至少 90% 判为 not_english，其余为 undetermined，不得判为 english。
 # 每行：语言代码、一个空格、文本。
 fr Une jeune fille aux longs cheveux argentés, vêtue d'une robe rouge, se tient sous la pluie dans une rue de la ville la nuit.
 fr Un vieux phare sur une falaise rocheuse, avec des vagues qui se brisent sous un ciel orageux.

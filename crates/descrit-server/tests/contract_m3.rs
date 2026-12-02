@@ -1,4 +1,4 @@
-//! M3 契约测试（B2）：profile、数据集与目标、预览、构建与运行、产物、对比、修补、导出的每个接口，契约声明的全部
+//! M3 契约测试：profile、数据集与目标、预览、构建与运行、产物、对比、修补、导出的每个接口，契约声明的全部
 //! 状态码都被请求到（401 由 contract.rs 的 `every_protected_operation_requires_auth` 覆盖），响应体按契约 schema
 //! 校验；`details` 中供界面使用的字段（pointer、current_revision、target_id、run_id、problems）都有断言；compile 与
 //! export 任务的 Job 与结果；三种新事件（datasets / builds / profiles.changed）经 `Events` 客户端按 `Event` 校验。
@@ -1821,8 +1821,8 @@ async fn m3_events_match_the_contract() {
     server.stop().await;
 }
 
-/// 同一目录的并发导出（§8.1 第 25 条）：与 queued 的导出路径相同、是它的上级或下级时 409（details.export_id），不留下
-/// 目录；根目录之外的路径一律 403、不返回其它信息；根目录之内不是目录 409（评审第 1、2 条）。
+/// 同一目录的并发导出：与 queued 的导出路径相同、是它的上级或下级时 409（details.export_id），不留下
+/// 目录；根目录之外的路径一律 403、不返回其它信息；根目录之内不是目录 409。
 #[tokio::test]
 async fn concurrent_exports_and_path_errors() {
     let mut server = TestServer::start().await;
@@ -1893,7 +1893,7 @@ async fn concurrent_exports_and_path_errors() {
     assert_eq!((st, code(&e)), (StatusCode::CONFLICT, "conflict"));
     let (st, e) = create(at("a-file/below")).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "根目录之内无法使用的路径：{e}");
-    // 新建之后、执行之前导出目录被换成指向根目录之外的符号链接：任务开始时再检查，失败，不写到外面（评审第 11 条）
+    // 新建之后、执行之前导出目录被换成指向根目录之外的符号链接：任务开始时再检查，失败，不写到外面
     let elsewhere = s.outside.join("swap-target");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let swapped = std::fs::remove_dir(root.join("same/inner")).is_ok()

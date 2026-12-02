@@ -1,4 +1,4 @@
-// 「运行标注」对话框（F2）：请求体（当前 Selection、模型、类型、阈值），记住上次的模型；任务结束后
+// 「运行标注」对话框：请求体（当前 Selection、模型、类型、阈值），记住上次的模型；任务结束后
 // 任务队列显示「标注 · <subject>」与结果摘要。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

@@ -1,4 +1,4 @@
-//! 问题队列（M2b 计划 §3.4.2；契约 `listIssues`、`dismissIssues`、`resolveIssues`、`reopenIssues`）。
+//! 问题队列（契约 `listIssues`、`dismissIssues`、`resolveIssues`、`reopenIssues`）。
 //!
 //! **条件的维护集中在这里**：每个可能改变自动问题条件的用例，在自己的事务末尾把改动过的对象交给 [`sync`]，
 //! 由它重新判断条件，按 `descrit_domain::condition_step` 打开或关闭 current 问题。条件只看存储中的当前数据，

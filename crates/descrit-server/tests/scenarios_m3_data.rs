@@ -1,5 +1,5 @@
-//! M3 场景（真实 SQLite，经 HTTP）：数据集成员与回收站（B5）、删除与 blob 回收（B5）、导出到服务器目录（B9）、
-//! 事件（B10，plans/M3-datasets.md §3.4.11 每一行）。每个场景结束时核对计数与不变量（`assert_counts_consistent`）。
+//! M3 场景（真实 SQLite，经 HTTP）：数据集成员与回收站、删除与 blob 回收、导出到服务器目录、
+//! 事件。每个场景结束时核对计数与不变量（`assert_counts_consistent`）。
 
 mod common;
 mod m3;
@@ -51,7 +51,7 @@ async fn empty_trash(s: &TestServer) {
     s.wait_job(job["job_id"].as_str().unwrap()).await;
 }
 
-/// 成员（B5）：从集合、当前筛选、当前选择新建；之后修改或删除来源集合不影响成员；加入、移除；回收站中的成员留在
+/// 成员：从集合、当前筛选、当前选择新建；之后修改或删除来源集合不影响成员；加入、移除；回收站中的成员留在
 /// 列表中、不进入构建、恢复后回来；`AssetFilter.dataset_id` 与漏斗跳转用的 has_* 条件。
 #[tokio::test]
 async fn members_come_from_a_selection_and_stay_independent() {
@@ -219,7 +219,7 @@ async fn members_come_from_a_selection_and_stay_independent() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 快照与回收站（B5、§3.4.9）：快照冻结修订后再编辑基准不影响该构建；构建之后才移入回收站的资源照常编译；清空
+/// 快照与回收站：快照冻结修订后再编辑基准不影响该构建；构建之后才移入回收站的资源照常编译；清空
 /// 回收站后条目标为已清除、成员行删除、产物可读（purged、标题为空）、对比列出 removed；同一文件再导入不接到旧条目上。
 /// 删除构建、目标与数据集后 blob 回收正确（被其它对象引用的保留，`assert_counts_consistent` 核对没有孤立的 blob，
 /// 外键保证没有缺失的）。
@@ -405,7 +405,7 @@ fn files_under(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// 导出到服务器目录（B9）：folder（子目录、扩展名、caption 的内容与编码）与 jsonl（metadata.jsonl 在最后写出、
+/// 导出到服务器目录：folder（子目录、扩展名、caption 的内容与编码）与 jsonl（metadata.jsonl 在最后写出、
 /// 不含图片）；修补的产物导出修补文本；清除过的资源跳过；导出根目录之外与符号链接逃逸 403、非空目录 409、运行
 /// 未完成 409；导出记录随任务变化。
 #[tokio::test]
@@ -608,7 +608,7 @@ async fn drain(ev: &mut Events) -> Vec<Value> {
     out
 }
 
-/// 事件（B10，§3.4.11 每一行）。
+/// 事件。
 #[tokio::test]
 async fn events_for_every_m3_change() {
     let mut server = TestServer::start_with(Options {
@@ -875,7 +875,7 @@ async fn events_for_every_m3_change() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 漏斗（B8）：每个计数与 `AssetFilter`（dataset_id、review_states、ratings、has_*）的结果一致，也与编译的跳过与
+/// 漏斗：每个计数与 `AssetFilter`（dataset_id、review_states、ratings、has_*）的结果一致，也与编译的跳过与
 /// 警告计数一致；回收站中的成员不计入。
 #[tokio::test]
 async fn funnel_matches_asset_filters_and_compilation() {
@@ -1043,7 +1043,7 @@ async fn funnel_matches_asset_filters_and_compilation() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 修补（§8.1 第 21、22 条，评审第 1 条，真实 SQLite）：同一运行上重写修补不留下孤立的文本（`assert_counts_consistent`
+/// 修补（真实 SQLite）：同一运行上重写修补不留下孤立的文本（`assert_counts_consistent`
 /// 核对没有不被引用的 blob）；丢弃时最近一次运行的产物回到编译结果，更早的运行保持历史；清除资源时修补记录删除、
 /// patch_stale 问题由系统解决、产物中的修补文本保留，同一文件再导入不继承修补。
 #[tokio::test]

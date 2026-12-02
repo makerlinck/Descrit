@@ -1,4 +1,4 @@
-//! 标注吞吐（B12 ④）：真实的 `wd-vit-tagger-v3` 与 CPU 版 ONNX Runtime，200 张 1–2 MP 的 JPEG。
+//! 标注吞吐：真实的 `wd-vit-tagger-v3` 与 CPU 版 ONNX Runtime，200 张 1–2 MP 的 JPEG。
 //!
 //! 需要真实模型，默认跳过；设置 `DESCRIT_TEST_MODEL_DIR`（含 `wd-vit-tagger-v3/` 的模型目录）与
 //! `ORT_DYLIB_PATH`（ONNX Runtime 动态库）后运行：

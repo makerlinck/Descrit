@@ -1,4 +1,4 @@
-// 查看模式的右侧面板（M1 基础上增加基准摘要与修订历史，plan §4.3）。
+// 查看模式的右侧面板（M1 基础上增加基准摘要与修订历史）。
 // 修订历史：修订号、action、actor、状态、时间；可以预览某个修订的内容，「回退到此修订」需要确认。
 import { History, RotateCcw, Trash2 } from "lucide-react";
 import { type Ref, useImperativeHandle, useRef, useState } from "react";

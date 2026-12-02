@@ -1,4 +1,4 @@
-// 新建数据集（plan §4.3，§8 第 5 条）：名称、说明、成员。成员取自一个已有集合、当前筛选或当前选择
+// 新建数据集：名称、说明、成员。成员取自一个已有集合、当前筛选或当前选择
 // （复制一次资源 ID，之后与来源无关）；数据集页新建时可以选集合或不带成员。
 // 从集合新建时传 `{kind: filter, filter: {collection_id}}`（契约 createDataset）。
 import { useEffect, useId, useMemo, useState } from "react";

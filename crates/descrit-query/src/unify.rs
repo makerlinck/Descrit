@@ -1,4 +1,4 @@
-//! 「统一资源库中的词条记录」的预览（契约 `previewUnify`；M2b 计划 §3.4.4 第 1 步）：只读。
+//! 「统一资源库中的词条记录」的预览（契约 `previewUnify`）：只读。
 
 use descrit_domain::{EquivalenceGroupId, ReviewState, TermId};
 use rusqlite::Connection;

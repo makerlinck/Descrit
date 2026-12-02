@@ -1,4 +1,4 @@
-//! M2a 用例测试（端口的内存实现、假模型）：词表（B3）、基准提交（B4）、提议（B5）、标注任务（B6）。
+//! M2a 用例测试（端口的内存实现、假模型）：词表、基准提交、提议、标注任务。
 
 use descrit_domain::{
     AssetId, BaselineContent, BaselineDocument, BaselineItem, ErrorCode, ItemLabel, ItemStatus,
@@ -110,7 +110,7 @@ fn create(h: &Harness, name: &str) -> TermId {
         .unwrap()
 }
 
-// ---------- B3 词表 ----------
+// ---------- 词表 ----------
 
 #[test]
 fn terms_are_verbatim_and_near_duplicates_need_confirmation() {
@@ -228,7 +228,7 @@ fn patch_aliases_traits_and_implications() {
     assert!(!h.state().aliases.contains_key("longhair"));
 }
 
-// ---------- B4 基准提交 ----------
+// ---------- 基准提交 ----------
 
 #[test]
 fn state_table_revisions_and_blobs() {
@@ -452,7 +452,7 @@ fn purge_removes_baseline_data_and_unreferenced_blobs() {
     assert_eq!(s.blobs.len(), blobs_before - 1, "a 的修订文档");
 }
 
-// ---------- B5 提议 ----------
+// ---------- 提议 ----------
 
 /// verified 的基准只产生待审提议；提交时被内容满足的条目接受、reject 的条目拒绝，状态由条目推出。
 #[test]
@@ -659,7 +659,7 @@ fn review_accepts_and_rejects_entries() {
     );
 }
 
-// ---------- B6 标注任务 ----------
+// ---------- 标注任务 ----------
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Prepared {

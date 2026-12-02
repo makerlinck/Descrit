@@ -1,4 +1,4 @@
-//! 参考词库（M2b 计划 §3.4.4）：导入（CSV / JSON / 每行一个名称）、改名 / 启用 / 分类映射、删除、排序、
+//! 参考词库：导入（CSV / JSON / 每行一个名称）、改名 / 启用 / 分类映射、删除、排序、
 //! 模型标签表的登记与按名称更新，以及 unknown 词条的补全。
 //!
 //! 参考词库从不批量并入资源库词表。唯一会改动资源库词表的参考词库操作是 unknown 的补全：分类为 unknown 的
@@ -815,7 +815,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(line_of(err), 2);
-        // 次数至多 i64::MAX（按 64 位有符号整数存储）：恰好上限可以，多一为 400（评审修复 4）
+        // 次数至多 i64::MAX（按 64 位有符号整数存储）：恰好上限可以，多一为 400
         let max = format!("a,0,{REFERENCE_COUNT_MAX}\n");
         let out = parse_reference_file(ReferenceFormat::Csv, CsvOptions::default(), max.as_bytes())
             .unwrap();

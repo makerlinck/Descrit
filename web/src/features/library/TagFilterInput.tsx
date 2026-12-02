@@ -1,4 +1,4 @@
-// 筛选栏的词条 chip 输入（docs/07 S1，plan §4.3）：自动补全，带分类色；`-` 前缀表示排除，
+// 筛选栏的词条 chip 输入（docs/07 S1）：自动补全，带分类色；`-` 前缀表示排除，
 // 排除的 chip 用删除线样式。Enter 加入，输入为空时 Backspace 移除最后一个，`/` 聚焦。
 import { useQuery } from "@tanstack/react-query";
 import { Tag, X } from "lucide-react";

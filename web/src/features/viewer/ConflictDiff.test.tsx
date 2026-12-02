@@ -1,4 +1,4 @@
-// 冲突横幅显示差异（M2a 遗留，F2）：差异计算是纯函数；横幅列出词条增减、分级变化、NL 是否不同、条目数量。
+// 冲突横幅显示差异（M2a 遗留）：差异计算是纯函数；横幅列出词条增减、分级变化、NL 是否不同、条目数量。
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";

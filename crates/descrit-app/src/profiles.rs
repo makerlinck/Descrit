@@ -1,4 +1,4 @@
-//! 编译配置（profile）与不可变版本（契约 `/api/profiles*`；plans/M3-datasets.md §3.4.1）。
+//! 编译配置（profile）与不可变版本（契约 `/api/profiles*`）。
 
 use descrit_domain::{PROFILE_NAME_MAX_CHARS, ProfileId, validate_name};
 use serde_json::Value;

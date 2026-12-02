@@ -1,4 +1,4 @@
-// profile 编辑器的组件测试（F2）：规则的增删改、排序、开关与参数位置；本地校验；保存为新版本（整体提交）；
+// profile 编辑器的组件测试：规则的增删改、排序、开关与参数位置；本地校验；保存为新版本（整体提交）；
 // 保存冲突（载入最新、基于最新保存）；服务端 400 details.pointer 的定位；预览用未保存的配置；
 // profiles.changed：没有本地修改时换成新版本；版本历史只读查看。
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: 参数引用 ${name} 是配置中的字面量

@@ -1,5 +1,5 @@
 // 任务队列浮层的组件测试：四组分组（done 且有失败项归入「失败」）、24 小时窗口、
-// 清除已处理、重试失败项、取消（F2 任务分组，plan §4.3）。
+// 清除已处理、重试失败项、取消（任务分组）。
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";

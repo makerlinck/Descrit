@@ -707,7 +707,7 @@ CREATE TABLE outputs (
 ) WITHOUT ROWID;
 CREATE INDEX outputs_status ON outputs(run, status, seq);
 CREATE INDEX outputs_patch ON outputs(run, patch, seq);
--- 启动检查按运行核对统计：沿它流式分组（plans/M3-datasets.md §3.4.12）
+-- 启动检查按运行核对统计：沿它流式分组
 CREATE INDEX outputs_tally ON outputs(run, status, skip_reason, patch, cache_hit, warnings);
 CREATE INDEX outputs_patch_blob ON outputs(patch_hash) WHERE patch_hash IS NOT NULL;  -- blob 回收
 
@@ -881,7 +881,7 @@ fn check_baselines(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// 每个快照的 member_count 与条目数一致、purged_count 与已清除的条目数一致（M3 计划 §3.4.12）。
+/// 每个快照的 member_count 与条目数一致、purged_count 与已清除的条目数一致。
 ///
 /// 条目的 seq 从 0 起（CHECK）且在快照内唯一（主键），所以每个快照的条目数 ≤ MAX(seq) + 1；每个快照的
 /// MAX(seq) + 1 都等于 member_count、且全部条目数等于 member_count 之和时，每个快照的条目数都等于 member_count。
@@ -987,7 +987,7 @@ fn check_runs(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// 修补与产物（M3 计划 §3.4.12）：
+/// 修补与产物：
 /// - 每个 patch = applied 的产物有修补文本：patch = applied 与 patch_hash 非空、status = patched 互相等价由 CHECK
 ///   保证，这里沿部分索引 `outputs_patch_blob` 只读修补过的产物，核对 blob 存在。丢弃修补不改动已经应用了它的产物
 ///   （历史），所以核对的是修补的文本，不要求修补记录仍存在；
@@ -1028,7 +1028,7 @@ fn check_patched_outputs(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// 抽检批次（M2b 计划 §3.4.8）：
+/// 抽检批次：
 /// - 每个批次的计数列与成员行一致（excluded 另看脱离与资源状态，still_sampled 为 `baselines.review_batch_id`
 ///   指向它的基准数）——读取批次只读这些列；
 /// - 同一资源至多是一个 open 批次的成员（资源所在的 open 批次由没有脱离的成员行与批次状态得出，加入时由触发器
@@ -1152,7 +1152,7 @@ fn check_asset_rows(conn: &Connection) -> Result<(), OpenError> {
     )))
 }
 
-/// 问题的计数（M2b 计划 §3.4.8）：
+/// 问题的计数：
 /// - `issue_counts` 与 `issues` 按（类型，状态）的分组计数一致（`/api/issues/stats` 只读前者）；
 /// - `baselines.open_issues` 之和等于 open 的 pending_proposals 问题数，`library_counts` 中「有 open 问题」
 ///   一维的总数等于 `open_issues > 0` 的基准行数（`issue_count`、`has_issues`、`with_issues` 由它们得到）。
@@ -1454,7 +1454,7 @@ mod tests {
         INSERT INTO issues (issue_id, kind, subject, status, current, created_at, updated_at)
           VALUES ('I1', 'pending_proposals', 'A', 'open', 1, 't', 't');";
 
-    /// §3.4.8：issue_counts 与问题的分组计数不一致时拒绝启动。
+    /// issue_counts 与问题的分组计数不一致时拒绝启动。
     #[test]
     fn rejects_issue_counts_that_do_not_match() {
         refuses_after(
@@ -1469,7 +1469,7 @@ mod tests {
         );
     }
 
-    /// §3.4.8：baselines.open_issues 之和与 open 的 pending_proposals 问题数不一致时拒绝启动；统计表中「有 open
+    /// baselines.open_issues 之和与 open 的 pending_proposals 问题数不一致时拒绝启动；统计表中「有 open
     /// 问题」一维的总数同样核对。
     #[test]
     fn rejects_open_issue_counters_that_do_not_match() {
@@ -1544,7 +1544,7 @@ mod tests {
                  ('P', 'C', 1, 'h', 0, 0, 0, NULL, 'promoted');
         UPDATE baselines SET review_state = 'sampled', review_batch_id = 'P' WHERE asset_id = 'C';";
 
-    /// §3.4.8：批次的计数列与成员行不一致时拒绝启动（每一列各破坏一次，含 excluded 与 still_sampled）。
+    /// 批次的计数列与成员行不一致时拒绝启动（每一列各破坏一次，含 excluded 与 still_sampled）。
     #[test]
     fn rejects_batch_counters_that_do_not_match_members() {
         for column in [
@@ -1575,7 +1575,7 @@ mod tests {
         );
     }
 
-    /// §3.4.8：同一资源是两个 open 批次的成员时拒绝启动（绕过加入时的触发器）。
+    /// 同一资源是两个 open 批次的成员时拒绝启动（绕过加入时的触发器）。
     #[test]
     fn rejects_assets_in_two_open_batches() {
         refuses_after(
@@ -1604,7 +1604,7 @@ mod tests {
         );
     }
 
-    /// 资源被删除（清除）时它的成员行脱离（`assets_batch_members_delete`，评审修复 1）：同一个 asset_id 再插入后，
+    /// 资源被删除（清除）时它的成员行脱离（`assets_batch_members_delete`）：同一个 asset_id 再插入后，
     /// 脱离的行不占 open 批次的名额、不改变、仍计入 excluded，启动检查按同样的定义核对；绕过触发器删除资源（成员行
     /// 没有脱离）时拒绝启动。
     #[test]
@@ -1730,7 +1730,7 @@ mod tests {
         }
     }
 
-    /// §3.4.8：成员少于 2 个的等价组拒绝启动。
+    /// 成员少于 2 个的等价组拒绝启动。
     #[test]
     fn rejects_equivalence_groups_with_fewer_than_two_members() {
         let setup = "
@@ -1750,7 +1750,7 @@ mod tests {
         );
     }
 
-    /// 启动检查的耗时（§3.4.8：10 万资源、10 万问题、1 万个等价组时 < 100 ms）。忽略的测试，用 release 运行：
+    /// 启动检查的耗时（10 万资源、10 万问题、1 万个等价组时 < 100 ms）。忽略的测试，用 release 运行：
     /// `cargo test --release -p descrit-store startup_checks_at_scale -- --ignored --nocapture`。
     #[test]
     #[ignore]
@@ -1822,7 +1822,7 @@ mod tests {
         );
     }
 
-    /// 在已有的数据库上测量启动检查（M3 计划 §3.4.12：`dev-seed --count 100000 --baselines --review --datasets`
+    /// 在已有的数据库上测量启动检查（`dev-seed --count 100000 --baselines --review --datasets`
     /// 写入、再有两次 10 万成员构建的库，例如 `perf_m3` 用 `DESCRIT_PERF_M3_KEEP` 保留的数据；要求 < 150 ms）。忽略的测试，用 release 运行：
     /// `DESCRIT_STARTUP_CHECK_DB=<data_dir>/descrit.sqlite cargo test --release -p descrit-store
     /// startup_checks_on_existing_db -- --ignored --nocapture`。只读（检查只读这些表）；没有设置时跳过。
@@ -1927,7 +1927,7 @@ mod tests {
           VALUES (1, 0, 'f1', 'patched', NULL, 2, 'applied', 'p', 1), (1, 1, 'f2', 'skipped', 'rating', 0, 'none', NULL, 0);
         INSERT INTO patches VALUES ('T', 'A', 'R', 1, 'f1', 'p', NULL, 0, 't');"#;
 
-    /// M3 §3.4.12：快照的 member_count / purged_count 与条目不一致时拒绝启动。
+    /// 快照的 member_count / purged_count 与条目不一致时拒绝启动。
     #[test]
     fn rejects_snapshot_counts_that_do_not_match() {
         refuses_after(
@@ -1947,7 +1947,7 @@ mod tests {
         );
     }
 
-    /// M3 §3.4.12：运行的统计与产物的分组计数不一致时拒绝启动（每个计数各破坏一次）。
+    /// 运行的统计与产物的分组计数不一致时拒绝启动（每个计数各破坏一次）。
     #[test]
     fn rejects_run_stats_that_do_not_match_outputs() {
         for (from, to) in [
@@ -1974,7 +1974,7 @@ mod tests {
         );
     }
 
-    /// M3 §3.4.12：修补过的产物的修补文本不存在时拒绝启动（丢弃修补本身不改动已经应用了它的产物）。
+    /// 修补过的产物的修补文本不存在时拒绝启动（丢弃修补本身不改动已经应用了它的产物）。
     #[test]
     fn rejects_patched_outputs_without_patch_text() {
         refuses_after(
@@ -1993,7 +1993,7 @@ mod tests {
         drop(open_writer(&path).unwrap());
     }
 
-    /// M3 §3.4.12：patch = stale 的产物没有对应的修补时拒绝启动（丢弃修补时这些产物改为 none）。
+    /// patch = stale 的产物没有对应的修补时拒绝启动（丢弃修补时这些产物改为 none）。
     #[test]
     fn rejects_stale_outputs_without_patch() {
         let stale = format!(

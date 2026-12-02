@@ -1,4 +1,4 @@
-//! M2b 用例测试（端口的内存实现、假模型）：参考词库、模型标签表的登记、名称解析（WP-A1）。
+//! M2b 用例测试（端口的内存实现、假模型）：参考词库、模型标签表的登记、名称解析。
 
 use std::collections::BTreeMap;
 
@@ -215,7 +215,7 @@ fn model_tag_table_updates_by_name() {
     assert_eq!(updated.term_count, 7);
     assert_eq!(s.terms.len(), terms_before, "资源库词表不变");
     assert!(h.events().contains(&Event::ReferenceVocabulariesChanged));
-    // 消失的名称带走了等价成员、组随之解散：资源库词条的 Term.equivalence 变化（评审修复 6）
+    // 消失的名称带走了等价成员、组随之解散：资源库词条的 Term.equivalence 变化
     assert!(
         h.events().contains(&Event::TermsChanged),
         "{:?}",
@@ -276,7 +276,7 @@ fn new_models_are_registered_last_with_unique_names() {
     );
 }
 
-/// 评审修复 4：模型标签表中超过 i64::MAX 的次数按没有次数处理（端口拒绝这样的次数）；一个模型的标签表登记失败时
+/// 模型标签表中超过 i64::MAX 的次数按没有次数处理（端口拒绝这样的次数）；一个模型的标签表登记失败时
 /// 只跳过它（它的事务回滚），其余模型照常登记，`register_model_references` 不返回错误；之后可以再登记。
 #[test]
 fn model_tag_tables_register_independently() {
@@ -579,7 +579,7 @@ fn model_registration_completes_unknown_terms() {
     assert_eq!(category(&h, "alice"), TermCategory::Character);
 }
 
-// ---------- 名称解析（§3.4.5） ----------
+// ---------- 名称解析 ----------
 
 fn tags(names: &[&str]) -> descrit_domain::BaselineContent {
     descrit_domain::BaselineContent {
@@ -774,7 +774,7 @@ fn accepted_proposals_take_categories_from_the_provider_vocabulary() {
     );
 }
 
-/// 提供方输出（B7）：按名称解析（词条名、别名、该模型参考词库中等价的参考词条），其它参考词库的等价关系
+/// 提供方输出：按名称解析（词条名、别名、该模型参考词库中等价的参考词条），其它参考词库的等价关系
 /// 不参与；资源库只新增被自动填充写进基准的不同名称，分类取自模型的参考词库；只进入提议的名称不建词条；
 /// 重新扫描、标签表更新后资源库词条数不变。
 #[test]

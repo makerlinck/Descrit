@@ -1,4 +1,4 @@
-//! M2b 契约测试（WP-A1）：参考词库与参考词条的每个接口，契约声明的全部状态码都被请求到，响应体按契约
+//! M2b 契约测试：参考词库与参考词条的每个接口，契约声明的全部状态码都被请求到，响应体按契约
 //! schema 校验（401 由 contract.rs 的 `every_protected_operation_requires_auth` 覆盖）；以及在真实 SQLite
 //! 上的名称解析、模型标签表的登记与按名称更新、unknown 的补全与相关事件。等价接口在后续工作包中实现，
 //! 这里需要等价关系时在服务停止期间直接写库。
@@ -271,7 +271,7 @@ async fn reference_vocabularies_every_status() {
     let options = json!({"name": "bad", "format": "csv"});
     let cases: Vec<(Form, Option<u64>)> = vec![
         (import_form(b"a,0,x\n".to_vec(), "a.csv", &options), Some(1)),
-        // 次数超过 i64::MAX（评审修复 4：此前为 500）
+        // 次数超过 i64::MAX（此前为 500）
         (
             import_form(
                 b"a,0,1\nb,0,9223372036854775808\n".to_vec(),
@@ -644,7 +644,7 @@ async fn reference_terms_suggest_and_browse() {
     let (_, p) = terms(&s, &format!("vocabulary_id={a}&category=character")).await;
     assert_eq!(names(&p), ["short_hair"]);
 
-    // q 中的控制字符按空格处理（评审修复 5：NUL 曾使三元组索引的 MATCH 表达式无法解析，500）
+    // q 中的控制字符按空格处理（NUL 曾使三元组索引的 MATCH 表达式无法解析，500）
     let (st, spaced) = terms(&s, "q=long%20hair").await;
     assert_eq!(st, StatusCode::OK);
     assert!(!names(&spaced).is_empty());
@@ -728,7 +728,7 @@ fn write_group(dir: &Path, group: &str, library: &[&str], references: &[(&str, &
     }
 }
 
-/// 名称解析在真实 SQLite 上（§3.4.5）：解析接口的 equivalent_of 与 references、提交时按等价解析、
+/// 名称解析在真实 SQLite 上：解析接口的 equivalent_of 与 references、提交时按等价解析、
 /// 新词条的分类、Term.equivalence、建议的 library_term 通过等价、提议条目的 in_library 与分类、
 /// 模型标签表变化后按名称更新（重启后登记），资源库词条数不变。
 #[tokio::test]
@@ -960,7 +960,7 @@ async fn annotate(s: &TestServer, ids: &[String], run: Value) -> Value {
     job
 }
 
-/// B7 在真实 SQLite 上（FakeModels）：登记模型（7 个名称）后资源库没有词条；对 3 张图标注（自动填充 tags）后，资源库
+/// 提供方输出的解析在真实 SQLite 上（FakeModels）：登记模型（7 个名称）后资源库没有词条；对 3 张图标注（自动填充 tags）后，资源库
 /// 的词条恰好是写进基准的不同名称，分类与特征取自模型的参考词库；verified 的资源只产生提议，提议中的名称不建词条；
 /// 接受提议时新建的词条分类取自该模型的参考词库（即使它已停用），不在任何参考词库中的名称为 unknown。
 #[tokio::test]
@@ -1079,7 +1079,7 @@ async fn model_tags_do_not_flood_the_library_on_sqlite() {
     assert_counts_consistent(&s.data_dir);
 }
 
-/// 评审修复 4：模型标签表中超过 i64::MAX 的次数按没有次数处理（此前在 SQLite 上登记失败，服务无法启动）；恰好
+/// 模型标签表中超过 i64::MAX 的次数按没有次数处理（此前在 SQLite 上登记失败，服务无法启动）；恰好
 /// i64::MAX 的照常保存；其余模型照常登记。
 #[tokio::test]
 async fn model_tag_table_counts_beyond_i64_on_sqlite() {
@@ -1137,7 +1137,7 @@ async fn model_tag_table_counts_beyond_i64_on_sqlite() {
     assert_counts_consistent(&s.data_dir);
 }
 
-/// 评审修复 6：模型标签表更新时消失的名称带走等价成员（组只剩一个成员时解散），资源库词条的 `Term.equivalence`
+/// 模型标签表更新时消失的名称带走等价成员（组只剩一个成员时解散），资源库词条的 `Term.equivalence`
 /// 随之变化，推送 `terms.changed`；只改次数的更新不推送。
 #[tokio::test]
 async fn model_tag_table_update_that_removes_equivalence_members_pushes_terms_changed() {

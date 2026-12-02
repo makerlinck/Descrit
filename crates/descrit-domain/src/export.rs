@@ -1,4 +1,4 @@
-//! 导出布局（plans/M3-datasets.md §3.4.10；契约 `FolderExportParams`、`JsonlExportParams`）：一个产物写出哪些
+//! 导出布局（契约 `FolderExportParams`、`JsonlExportParams`）：一个产物写出哪些
 //! 文件、文件名与 caption 文件的内容。写到哪里（服务器目录或 zip 流）由导出端口 `ExportSink` 决定。
 //!
 //! caption 文件的形式随产物格式：文本格式（M3 的 `tags`，以后的 `nl`、`mixed`）写文本文件，扩展名为
@@ -254,7 +254,7 @@ mod tests {
         );
     }
 
-    /// 导出根目录的词法检查（评审第 2、11 条）：Unix 与 Windows 风格的输入，`\\?\` 前缀、大小写、`..` 逃逸。
+    /// 导出根目录的词法检查：Unix 与 Windows 风格的输入，`\\?\` 前缀、大小写、`..` 逃逸。
     #[test]
     fn lexical_path_checks() {
         assert!(path_within("/data/exports", "/data/exports", false));

@@ -1,4 +1,4 @@
-// 目标（plan §4.3）：目标卡片（名称、profile 与版本或「跟随最新」、参数绑定、导出器、problems）；
+// 目标：目标卡片（名称、profile 与版本或「跟随最新」、参数绑定、导出器、problems）；
 // 「预览」「编辑 profile」「编辑」「删除」；「新建目标」。
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";

@@ -1,4 +1,4 @@
-//! M2b 用例测试（端口的内存实现）：词条的弃用、替代与镜像，等价关系的记录与移除，按等价类的蕴含（WP-A2）。
+//! M2b 用例测试（端口的内存实现）：词条的弃用、替代与镜像，等价关系的记录与移除，按等价类的蕴含。
 
 use descrit_domain::{
     BaselineContent, EquivalenceGroupId, ProposalStatus, TermCategory, TermId, VocabularyId,

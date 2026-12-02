@@ -1,5 +1,5 @@
 // 品牌标志：编译矩阵符号 + 字标「Descrıt」（design/brand/README.md）。
-// 基线列为品牌强调色 #3B7CFF；输出列用 text/primary，随主题变化（design/ui-v1/NOTES.md）。
+// 基线列为品牌强调色 #3B7CFF；输出列用 text/primary，随主题变化（design/ui-v1）。
 import { t } from "../i18n/zh";
 import s from "./Logo.module.css";
 

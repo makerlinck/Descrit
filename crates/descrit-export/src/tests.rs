@@ -382,7 +382,7 @@ print("ok")
     );
 }
 
-/// 导出的吞吐（B11 ⑦ 的服务端部分，不经网络）：同一批文件分别写成目录（临时文件后改名）、写成 zip 文件、写成 zip 流
+/// 导出的吞吐（服务端部分，不经网络）：同一批文件分别写成目录（临时文件后改名）、写成 zip 文件、写成 zip 流
 /// 丢弃，与 `cp -r` 比较。忽略的测试，用 release 运行：
 /// `DESCRIT_EXPORT_BENCH_DIR=<磁盘上的空目录> cargo test --release -p descrit-export export_throughput -- --ignored --nocapture`
 /// （默认 1 万个 100 KiB 的文件，`DESCRIT_EXPORT_BENCH_FILES` / `DESCRIT_EXPORT_BENCH_KB` 可改；需要约 3 倍的磁盘空间，结束时删除）。
@@ -448,7 +448,7 @@ fn export_throughput() {
         .unwrap();
     assert!(st.success());
     let cp_time = t.elapsed();
-    // 落盘的复制：目录导出在每一步写完时落盘（评审第 9 条），只与同样落盘的复制可比
+    // 落盘的复制：目录导出在每一步写完时落盘，只与同样落盘的复制可比
     let t = Instant::now();
     let st = std::process::Command::new("cp")
         .arg("-r")

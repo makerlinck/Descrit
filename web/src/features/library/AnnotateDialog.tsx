@@ -1,4 +1,4 @@
-// 「运行标注」对话框（plan §4.3）：选择模型（GET /api/models 中可用的 WD14 模型，记住上次的选择）、
+// 「运行标注」对话框：选择模型（GET /api/models 中可用的 WD14 模型，记住上次的选择）、
 // 类型（tags、rating）、阈值 general / character（预填模型的默认值），用当前的 Selection 提交 POST /api/annotate。
 import { useEffect, useId, useMemo, useState } from "react";
 import { useAnnotate, useModels } from "../../api/annotation";

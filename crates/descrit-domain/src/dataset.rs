@@ -1,4 +1,4 @@
-//! 数据集、目标、构建、运行与导出的值对象（plans/M3-datasets.md §3.4.3、§3.4.10；契约 `Dataset*`、`Target*`、
+//! 数据集、目标、构建、运行与导出的值对象（契约 `Dataset*`、`Target*`、
 //! `Build*`、`CompileRun*`、`Output*`、`Export*`）。
 
 use serde::{Deserialize, Serialize};

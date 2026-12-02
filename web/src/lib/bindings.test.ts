@@ -1,4 +1,4 @@
-// 参数声明 + 绑定 → 表单字段与缺失项（F2「绑定表单（缺参数、实体参数）」）。
+// 参数声明 + 绑定 → 表单字段与缺失项。
 import { describe, expect, it } from "vitest";
 import type { ParamDecl } from "../api/types";
 import { bindingForm, cleanBindings, setBinding } from "./bindings";

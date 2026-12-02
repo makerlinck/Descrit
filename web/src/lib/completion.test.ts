@@ -1,4 +1,4 @@
-// 补全的合并与词条名的显示（plan §4.4、F2）。
+// 补全的合并与词条名的显示。
 import { describe, expect, it } from "vitest";
 import type { ReferenceTermMatch, TermMatch } from "../api/types";
 import { mergeSuggestions } from "./completion";

@@ -25,7 +25,7 @@ import { formatCount } from "../../lib/format";
 import { TermPicker } from "./TermPicker";
 import v from "./Vocab.module.css";
 
-/** 实体 kind 对应的身份词条分类（plan §3.4.3） */
+/** 实体 kind 对应的身份词条分类 */
 export const ENTITY_CATEGORY: Record<EntityKind, TermCategory> = {
   character: "character",
   copyright: "copyright",

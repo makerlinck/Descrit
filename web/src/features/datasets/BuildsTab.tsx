@@ -1,4 +1,4 @@
-// 构建（plan §4.3）：历史（#seq、标签、时间、各目标运行的状态与统计）；「新建构建」：标签、备注、目标多选、
+// 构建：历史（#seq、标签、时间、各目标运行的状态与统计）；「新建构建」：标签、备注、目标多选、
 // 强制重编译。有 problems 的目标不能选（构建会被 409 拒绝）。已归档的数据集不能新建构建。
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router";

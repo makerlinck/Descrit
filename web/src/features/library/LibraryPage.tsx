@@ -1,5 +1,5 @@
 // 资源库（S1）：侧栏 · 筛选栏 + 虚拟网格 + 批量操作条 · 检查器；单图视图叠加在上面，
-// 关闭后网格的滚动位置与选择保持不变（plan §4.3）。
+// 关闭后网格的滚动位置与选择保持不变。
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
@@ -52,7 +52,7 @@ import { Sidebar } from "./Sidebar";
 import type { TagFilterHandle } from "./TagFilterInput";
 import { useLibraryView } from "./useLibraryView";
 
-// 单图视图（含标注模式）按需加载（plan §4.4「代码分割」）；资源库显示后空闲时预先加载，
+// 单图视图（含标注模式）按需加载；资源库显示后空闲时预先加载，
 // 第一次打开时不必等待下载
 const loadViewer = () => import("../viewer/Viewer");
 // 发起抽检的对话框按需加载（与抽检页共用）
@@ -117,7 +117,7 @@ export function LibraryPage() {
   const { items, total, hasNextPage, isFetchingNextPage } = pages;
   const ids = useMemo(() => items.map((a) => a.asset_id), [items]);
 
-  // 刷新不能接上时按视口深度重拉，并按第一个可见资源恢复滚动位置（plan §4.4）
+  // 刷新不能接上时按视口深度重拉，并按第一个可见资源恢复滚动位置
   const idsRef = useRef(ids);
   idsRef.current = ids;
   // biome-ignore lint/correctness/useExhaustiveDependencies: 按查询内容登记

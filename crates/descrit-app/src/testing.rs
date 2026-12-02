@@ -2792,7 +2792,7 @@ pub fn reference_port_conformance(store: &dyn Store) {
     );
     assert_eq!(tx.reference_vocabulary(a.id).unwrap().unwrap(), a);
 
-    // 次数按 64 位有符号整数存储：超出时存储错误、不写入任何行（评审修复 4）
+    // 次数按 64 位有符号整数存储：超出时存储错误、不写入任何行
     assert!(
         tx.insert_reference_terms(
             a.id,

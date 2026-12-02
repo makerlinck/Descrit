@@ -1,5 +1,5 @@
-//! 契约测试（B2）：每个接口至少一个成功响应和一个错误响应，响应体都按 contracts/openapi.yaml 校验。
-//! 另含鉴权与 Host 校验（B6）。
+//! 契约测试：每个接口至少一个成功响应和一个错误响应，响应体都按 contracts/openapi.yaml 校验。
+//! 另含鉴权与 Host 校验。
 
 mod common;
 
@@ -37,7 +37,7 @@ async fn system_endpoints_and_auth() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 
-    // B6：非法 Host 在所有路由上返回 403
+    // 非法 Host 在所有路由上返回 403
     for path in ["/api/health", "/api/meta", "/media/thumbs/x", "/"] {
         let res = s
             .client
@@ -62,7 +62,7 @@ async fn system_endpoints_and_auth() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
-    // B6：未登录访问受保护接口返回 401
+    // 未登录访问受保护接口返回 401
     let (st, body) = s.send("/api/meta", s.client.get(s.url("/api/meta"))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"]["code"], "unauthorized");
@@ -74,7 +74,7 @@ async fn system_endpoints_and_auth() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // B6：带 token 的 URL 登录：用 token 换取会话 cookie，之后用 cookie 访问
+    // 带 token 的 URL 登录：用 token 换取会话 cookie，之后用 cookie 访问
     let (st, _) = s
         .send(
             "/api/session",
@@ -1072,7 +1072,7 @@ async fn media() {
     server.stop().await;
 }
 
-/// B10：`GET /media/originals/{id}?download=true` 另带 `Content-Disposition`（标题生成的文件名、ASCII 回退名与
+/// `GET /media/originals/{id}?download=true` 另带 `Content-Disposition`（标题生成的文件名、ASCII 回退名与
 /// RFC 5987 编码）；ETag、缓存头、Range、304 与 416 与不带参数时相同；不带或不是 true 时没有这个头。
 #[tokio::test]
 async fn original_download_headers() {
@@ -1481,7 +1481,7 @@ async fn cross_origin_writes_are_rejected() {
     server.stop().await;
 }
 
-/// B6：契约中每个需要鉴权的接口，未登录时都返回 401（在解析请求体与路径参数之前）。
+/// 契约中每个需要鉴权的接口，未登录时都返回 401（在解析请求体与路径参数之前）。
 #[tokio::test]
 async fn every_protected_operation_requires_auth() {
     let mut server = TestServer::start().await;

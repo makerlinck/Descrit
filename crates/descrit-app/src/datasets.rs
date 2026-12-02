@@ -1,4 +1,4 @@
-//! 数据集、成员、目标与构建（契约 `/api/datasets*`、`/api/targets*`、`/api/builds*`；plans/M3-datasets.md §3.4.3）。
+//! 数据集、成员、目标与构建（契约 `/api/datasets*`、`/api/targets*`、`/api/builds*`）。
 //!
 //! - 成员是数据集自己保存的资源 ID 列表：新建时取选择结果中的 active 资源，之后加入或移除，与集合无关；
 //! - 新建构建在一个事务内冻结快照（active 成员的当前修订），为每个目标写一个 queued 的运行与一个 compile 任务；
@@ -424,7 +424,7 @@ impl App {
             Some(format!("{} · {}", dataset.name, target.name)),
             now,
         );
-        // shuffle 而没有固定种子时取 target_id：同一目标各次构建顺序相同，缓存与修补不因重新构建而失效（§8.1 第 23 条）
+        // shuffle 而没有固定种子时取 target_id：同一目标各次构建顺序相同，缓存与修补不因重新构建而失效
         let seed = resolved_seed(&config, || target.id.to_string());
         tx.insert_run(&RunRecord {
             id: run_id,

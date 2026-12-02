@@ -1,4 +1,4 @@
-//! 编译管线的确定性部分（docs/03 §1 的 ①②③⑦⑧，⑤ 中只有 C1；plans/M3-datasets.md §3.4.4）。
+//! 编译管线的确定性部分（docs/03 §1 的 ①②③⑦⑧，⑤ 中只有 C1）。
 //!
 //! 每一步都是纯函数：输入是基准内容、本资源的词条事实（[`Facts`]）与运行级上下文（[`RunContext`]），输出是
 //! 状态、文本与追踪（[`Compiled`]）。指纹、缓存与修补在 app 中。
@@ -374,7 +374,7 @@ pub fn compile<F: Facts + ?Sized>(
     };
     let unknown: Vec<TermFacts> = content.tags.iter().map(|t| TermFacts::unknown(t)).collect();
     let fact = |i: usize| -> &TermFacts { facts.term(&content.tags[i]).unwrap_or(&unknown[i]) };
-    // verbatim 只在有字符转换时读（没有时不影响输出，也不进入指纹：§8.1 第 19 条）
+    // verbatim 只在有字符转换时读（没有时不影响输出，也不进入指纹）
     if config.render.transforms_chars() {
         for i in 0..content.tags.len() {
             if fact(i).output_verbatim {

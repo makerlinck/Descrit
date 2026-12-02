@@ -1,5 +1,5 @@
-// 编译配置库（S4，plan §4.3，数据集页的二级入口）：profile 列表（名称、当前版本、参数、被多少目标引用）；
-// 「新建」：名称 + 起点（空白或某个预设）。预设只是新建时的模板（§8 第 3 条），不出现在列表中。
+// 编译配置库（S4，数据集页的二级入口）：profile 列表（名称、当前版本、参数、被多少目标引用）；
+// 「新建」：名称 + 起点（空白或某个预设）。预设只是新建时的模板，不出现在列表中。
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";

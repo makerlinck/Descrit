@@ -1,4 +1,4 @@
-//! 参考词库（M2b 计划 §3.4.4、§3.4.5）：来源分类到 Descrit 分类的映射（booru 预设）、verbatim 名单、
+//! 参考词库：来源分类到 Descrit 分类的映射（booru 预设）、verbatim 名单、
 //! 新词条的分类与 unknown 的补全规则、导入的上限。
 //!
 //! 资源库词表（`terms`）只含用户建立的与基准中用到的词条；标签集（模型标签表、图站导出、自定义列表）是参考
@@ -200,9 +200,9 @@ impl CategoryMap {
     }
 }
 
-/// 新词条的分类（§3.4.5）：按顺序给出各候选参考词库中同名词条映射后的分类（人工提交时先是接受的提议所属
+/// 新词条的分类：按顺序给出各候选参考词库中同名词条映射后的分类（人工提交时先是接受的提议所属
 /// 提供方的参考词库、再是已启用的参考词库按优先顺序；自动填充时只有该模型的参考词库），取第一个具体分类；
-/// exclude 与 unknown 跳过，都没有时为 unknown。unknown 的补全用同一条规则（§3.4.4）。
+/// exclude 与 unknown 跳过，都没有时为 unknown。unknown 的补全用同一条规则。
 pub fn new_term_category(candidates: impl IntoIterator<Item = ReferenceCategory>) -> TermCategory {
     candidates
         .into_iter()

@@ -329,7 +329,7 @@ export function ref(name: string): string {
   return ["$", "{", name, "}"].join("");
 }
 
-/** 内置预设（plan §3.4.2） */
+/** 内置预设 */
 export function presets(): ProfilePreset[] {
   const admission = { review_states: ["sampled", "verified"], ratings: null, require: ["tags"] };
   const render = {

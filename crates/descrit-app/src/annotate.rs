@@ -1,4 +1,4 @@
-//! 标注任务（annotate，M2a 计划 §3.5.5、M2b 计划 §3.4.5）：提交、逐项推理并在一个事务里写入自动填充或
+//! 标注任务（annotate）：提交、逐项推理并在一个事务里写入自动填充或
 //! 待审提议。推理当前项时，另一个线程解码与预处理下一项（流水线）。模型标签表不导入资源库词表：它登记为
 //! 参考词库（`references`），提供方输出按名称解析。
 
@@ -157,7 +157,7 @@ fn collect_tags(
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(tags.len());
     for mut t in tags {
-        // 名称解析（提供方输出，§3.4.5）：资源库词条名、别名、该模型参考词库中等价的参考词条、弃用的替代；
+        // 名称解析（提供方输出）：资源库词条名、别名、该模型参考词库中等价的参考词条、弃用的替代；
         // 都不是时保持提供方原名（只有被自动填充时才新建词条）
         if let Some((term, _)) = resolver.existing(tx, &t.name)? {
             t.name = term.name;

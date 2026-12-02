@@ -5,7 +5,7 @@
 //!     cargo test -p descrit-ml --test real_model -- --nocapture
 //! ```
 //!
-//! `wd-vit-tagger-v3/` 中放 `model.onnx`（sha256 35f23693…）与 `selected_tags.csv`（plan §3.6），不需要 manifest。
+//! `wd-vit-tagger-v3/` 中放 `model.onnx`（sha256 35f23693…）与 `selected_tags.csv`，不需要 manifest。
 //! 计时在 release 构建下才有意义（`cargo test --release …`）。
 //!
 //! 同一进程只能加载一个 ONNX Runtime，模型会话也很占内存，所以各测试串行执行（`SERIAL`）。

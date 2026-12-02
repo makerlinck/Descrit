@@ -1,4 +1,4 @@
-// 新建 / 编辑目标（plan §4.3）：名称；profile（可以「从预设新建」）；版本（跟随最新或固定）；
+// 新建 / 编辑目标：名称；profile（可以「从预设新建」）；版本（跟随最新或固定）；
 // 按参数声明生成的绑定表单；导出器与默认参数。400 details.pointer 指向绑定时标出对应字段。
 import { useEffect, useId, useMemo, useState } from "react";
 import {

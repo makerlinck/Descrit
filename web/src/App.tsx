@@ -7,7 +7,7 @@ import { LibraryPage } from "./features/library/LibraryPage";
 import { setCurrentRouter } from "./lib/currentLocation";
 import { AppShell } from "./shell/AppShell";
 
-// 任务中心按需加载（plan §4.4「代码分割」）
+// 任务中心按需加载
 const JobsPage = lazy(() =>
   import("./features/jobs/JobsPage").then((m) => ({ default: m.JobsPage })),
 );
@@ -23,7 +23,7 @@ const IssuesPage = lazy(() =>
 const VocabPage = lazy(() =>
   import("./features/vocab/VocabPage").then((m) => ({ default: m.VocabPage })),
 );
-// M3：数据集与编译配置各页按需加载（plan §4.4「代码分割」）
+// M3：数据集与编译配置各页按需加载
 const DatasetsPage = lazy(() =>
   import("./features/datasets/DatasetsPage").then((m) => ({ default: m.DatasetsPage })),
 );
@@ -81,7 +81,7 @@ export const routes: RouteObject[] = [
           </Suspense>
         ),
       },
-      // M2b：抽检、问题、词表各自按需加载（plan §4.4「代码分割」）
+      // M2b：抽检、问题、词表各自按需加载
       {
         path: "review",
         element: (

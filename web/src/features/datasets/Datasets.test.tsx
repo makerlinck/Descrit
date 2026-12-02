@@ -1,4 +1,4 @@
-// 数据集的组件测试（F2）：新建数据集的三种成员来源（请求序列）、加入与移除成员、漏斗跳转生成的筛选、
+// 数据集的组件测试：新建数据集的三种成员来源（请求序列）、加入与移除成员、漏斗跳转生成的筛选、
 // 目标对话框的绑定表单（缺参数、实体参数）与从预设新建 profile。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

@@ -1,4 +1,4 @@
-// 成员（plan §4.3）：复用资源库网格（AssetFilter.dataset_id），可以移除选中的成员；加入从资源库的批量操作
+// 成员：复用资源库网格（AssetFilter.dataset_id），可以移除选中的成员；加入从资源库的批量操作
 // 「加入数据集…」进行。回收站中的成员单独一栏（status=trashed，契约 removeDatasetMembers）。
 // 双击打开单图视图：资源库按数据集成员筛选（胶片条为数据集成员，docs/07 S2）。
 import { useEffect, useMemo, useRef, useState } from "react";

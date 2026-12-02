@@ -235,7 +235,7 @@ impl App {
         let mut events = Vec::new();
         for mut job in running.iter().cloned() {
             job.requeue();
-            // 编译运行与导出记录的状态随任务回到 queued（评审第 8 条）
+            // 编译运行与导出记录的状态随任务回到 queued
             events.extend(sync_job_subject(tx.as_mut(), &job, now)?);
             tx.update_job(&job)?;
         }
@@ -283,7 +283,7 @@ impl App {
         };
         let now = self.ports.clock.now();
         job.start(now)?;
-        // 编译运行与导出记录的状态随任务变为 running（评审第 8 条：导出记录的状态改变推送 datasets.changed）
+        // 编译运行与导出记录的状态随任务变为 running（导出记录的状态改变推送 datasets.changed）
         let events = sync_job_subject(tx.as_mut(), &job, now)?;
         tx.update_job(&job)?;
         tx.commit()?;
@@ -498,7 +498,7 @@ impl App {
             // 随之变化（契约 datasets.changed）
             datasets = tx.datasets_of(std::slice::from_ref(&asset_id))?;
             datasets.extend(tx.snapshot_datasets(&asset_id)?);
-            // 修补记录删除（已应用的修补文本仍在产物中），同一文件再导入不继承旧修补（§8.1 第 22 条）；
+            // 修补记录删除（已应用的修补文本仍在产物中），同一文件再导入不继承旧修补；
             // patch_stale 问题随之由系统解决
             let patch_subjects = crate::patches::delete_patches_of_purged(tx.as_mut(), &asset_id)?;
             // 资源的问题一并删除（回收站中的资源没有 open 的 pending_proposals 问题）

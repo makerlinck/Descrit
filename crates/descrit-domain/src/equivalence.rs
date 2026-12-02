@@ -1,4 +1,4 @@
-//! 等价关系与词条的弃用、镜像（M2b 计划 §3.4.4；契约 `addEquivalence`、`patchTerm`）。
+//! 等价关系与词条的弃用、镜像（契约 `addEquivalence`、`patchTerm`）。
 //!
 //! 等价组是一组指同一个东西的词条（资源库词条或参考词条），对称、可传递：记录 a ≡ b 时两者所在的组合并。
 //! 蕴含关系按等价类计算：X 蕴含 Y 视为 X 所在的类蕴含 Y 所在的类（不在任何组中的词条自成一类）。这里只有
@@ -256,7 +256,7 @@ fn unify_names(names: &[String], others: &HashSet<&str>, representative: &str) -
     out
 }
 
-/// 「统一资源库中的词条记录」对一个基准内容的改写（M2b 计划 §3.4.4 第 3 步）：tags 与各条目的 terms 中
+/// 「统一资源库中的词条记录」对一个基准内容的改写：tags 与各条目的 terms 中
 /// `others` 的名称换成 `representative`，换完后已存在的保留靠前的位置（之后的去掉）；NL、rating 与条目的其它
 /// 字段不变。内容中没有 `others` 时返回 None（不需要改写）。
 pub fn unify_content(

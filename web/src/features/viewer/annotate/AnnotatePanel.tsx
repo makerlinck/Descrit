@@ -1,4 +1,4 @@
-// 标注模式的右侧面板（审核工作台，plan §4.3）：顶部待审条目数与「存草稿 ⇧↵」「确认 ↵」，
+// 标注模式的右侧面板（审核工作台）：顶部待审条目数与「存草稿 ⇧↵」「确认 ↵」，
 // 冲突横幅，词条区、NL 区、区域条目列表、分级。
 import { CircleAlert } from "lucide-react";
 import { type Ref, useMemo, useState } from "react";

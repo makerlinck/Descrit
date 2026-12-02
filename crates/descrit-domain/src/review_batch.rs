@@ -1,4 +1,4 @@
-//! 抽检批次（M2b 计划 §3.4.1；契约 `ReviewBatch`、`createReviewBatch`、`decideReviewBatch`）：入批条件、
+//! 抽检批次（契约 `ReviewBatch`、`createReviewBatch`、`decideReviewBatch`）：入批条件、
 //! 确定性抽样、结论、可否决定与结果、升级与撤销的资格、事后缺陷的阈值。
 
 use serde::{Deserialize, Serialize};

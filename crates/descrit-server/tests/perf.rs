@@ -1,5 +1,5 @@
-//! `dev-seed` 与查询性能（M1 B5、M2a B12 ①–③；M2b B12 ①–⑤、⑥ 的词条浏览与补全、⑧ 的等价展开与统一、⑨ 的组合
-//! 条件）。M2b 的测量用 `dev-seed --count 100000 --baselines --review` 的数据（例外见各测试的说明）。
+//! `dev-seed` 与查询性能：资源库查询与统计、补全、基准提交、问题列表、抽检批次、词条浏览、等价展开与统一、
+//! 组合条件。M2b 的测量用 `dev-seed --count 100000 --baselines --review` 的数据（例外见各测试的说明）。
 //!
 //! 性能测量默认不运行：
 //! `cargo test --release -p descrit-server --test perf -- --ignored --nocapture --test-threads 1`
@@ -34,7 +34,7 @@ fn dev_seed(data_dir: &Path, count: u64, baselines: bool) -> String {
     )
 }
 
-/// `dev-seed --count N --baselines --review`（M2b 计划 §3.4.9；B12 的正式测量用 10 万资源）。
+/// `dev-seed --count N --baselines --review`（正式测量用 10 万资源）。
 ///
 /// 写入 10 万资源约需 4 分钟。设置 `DESCRIT_PERF_REVIEW_DATA=<数据目录>`（事先用 `descrit-server --data-dir <目录>
 /// dev-seed --count 100000 --baselines --review` 写好、之后没有启动过服务的目录）时，10 万资源的测试改为复制它
@@ -420,7 +420,7 @@ async fn add_implication(s: &TestServer, implier: &str, target: &str) {
     assert_eq!(st, StatusCode::OK);
 }
 
-/// B5（M1）与 B12 ①（M2a），M2b B12 ⑧⑨：`dev-seed --count 100000 --baselines --review` 之后的查询延迟。
+/// `dev-seed --count 100000 --baselines --review` 之后的查询延迟。
 #[tokio::test]
 #[ignore = "性能测量：cargo test --release -p descrit-server --test perf -- --ignored --nocapture --test-threads 1"]
 async fn query_latency_100k() {
@@ -428,7 +428,7 @@ async fn query_latency_100k() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let started = Instant::now();
-    // B12 的数据（含 1 万个等价组；组的词条避开最常见的 100 个合成词条，下面自己记录的等价不冲突）
+    // 测量数据（含 1 万个等价组；组的词条避开最常见的 100 个合成词条，下面自己记录的等价不冲突）
     let seeded = dev_seed_review(&data, COUNT);
     let seed_time = started.elapsed();
     let mut server = TestServer::start_with(Options {
@@ -456,7 +456,7 @@ async fn query_latency_100k() {
     // 各含一次蕴含展开：新词条蕴含被筛选的词条
     add_implication(s, "perf_implies_common", &common).await;
     add_implication(s, "perf_implies_rare", &rare).await;
-    // B12 ⑧：另一个常见词条与一个约 2 万个资源的词条等价（组内 2 个资源库词条），筛选前者时展开为两者
+    // 另一个常见词条与一个约 2 万个资源的词条等价（组内 2 个资源库词条），筛选前者时展开为两者
     let grouped = "seed_t00002".to_string();
     let (partner, partner_usage) = term_with_usage(s, COUNT / 5).await;
     assert_ne!(partner, grouped);
@@ -690,7 +690,7 @@ fn add_tag_like_terms(data: &Path, n: usize) -> i64 {
         .unwrap()
 }
 
-/// M2a B12 ② 与 M2b B12 ⑥ 的场景：补全（M2a 的 9 个 q；`in_use=true` 的 5 个），`equivalent_qs` 中的 q 另测两种
+/// M2a 与 M2b 的场景：补全（M2a 的 9 个 q；`in_use=true` 的 5 个），`equivalent_qs` 中的 q 另测两种
 /// （它们只经等价的参考词条命中，先断言结果中确有 `matched_equivalent`）；浏览按 name / usage、带 contains 或
 /// in_use 的首页与深页。
 async fn term_scenarios(s: &TestServer, equivalent_qs: &[&str]) -> Vec<(Stat, Option<Duration>)> {
@@ -707,7 +707,7 @@ async fn term_scenarios(s: &TestServer, equivalent_qs: &[&str]) -> Vec<(Stat, Op
         .await;
         results.push((r.0, Some(Duration::from_millis(20))));
     }
-    // B12 ⑥：补全 in_use=true（界面的默认值）；zzq：没有命中（输入一个新名称时常见），包含组要看完全部词条
+    // 补全 in_use=true（界面的默认值）；zzq：没有命中（输入一个新名称时常见），包含组要看完全部词条
     for q in ["l", "ha", "lon", "_s", "zzq"] {
         let path = format!("/api/terms?q={q}&limit=20&in_use=true");
         let r = measure(
@@ -767,7 +767,7 @@ async fn term_scenarios(s: &TestServer, equivalent_qs: &[&str]) -> Vec<(Stat, Op
     results
 }
 
-/// M2a B12 ②、M2b B12 ⑥：5 万个词条时 1–3 个字符的自动补全与浏览（没有等价数据）。
+/// 5 万个词条时 1–3 个字符的自动补全与浏览（没有等价数据）。
 #[tokio::test]
 #[ignore = "性能测量：cargo test --release -p descrit-server --test perf -- --ignored --nocapture --test-threads 1"]
 async fn autocomplete_50k_terms() {
@@ -788,7 +788,7 @@ async fn autocomplete_50k_terms() {
     assert_limits(&results);
 }
 
-/// M2b B12 ⑥ 在 `dev-seed --count 100000 --baselines --review` 的数据上：2.2 万个资源库词条、3 个已启用的参考词库
+/// 词条浏览与补全在 `dev-seed --count 100000 --baselines --review` 的数据上：2.2 万个资源库词条、3 个已启用的参考词库
 /// （各 15 万个名称）、1 万个等价组（1 万个参考成员），再直接写入 3 万个像标签的名称凑够 5 万个词条。补全的等价
 /// 分支（`matched_equivalent`）在这份数据上才有规模；ca / gi / sk / ho 只有参考词条以它们开头。
 #[tokio::test]
@@ -832,7 +832,7 @@ async fn term_cursor_far(s: &TestServer, query: &str) -> String {
     cursor
 }
 
-/// B12 ③：提交（100 个词条、10 个条目、500 字符 NL、2 条 reject）与读取基准。
+/// 提交（100 个词条、10 个条目、500 字符 NL、2 条 reject）与读取基准。
 #[tokio::test]
 #[ignore = "性能测量：cargo test --release -p descrit-server --test perf -- --ignored --nocapture --test-threads 1"]
 async fn commit_and_read_latency() {
@@ -952,7 +952,7 @@ async fn issue_cursor_at(s: &TestServer, query: &str, position: usize) -> String
     cursor.unwrap()
 }
 
-/// B12 ⑤：问题列表（10 万个历史问题 + 约 1.1 万个 open）首页与深页 p95 < 30 ms，`/api/issues/stats` p95 < 5 ms，
+/// 问题列表（10 万个历史问题 + 约 1.1 万个 open）首页与深页 p95 < 30 ms，`/api/issues/stats` p95 < 5 ms，
 /// `has_issues=true` 的资源首页 p95 < 50 ms。数据为 `dev-seed --count 100000 --baselines --review`（经用例写入，
 /// 不再直接改库）。
 #[tokio::test]
@@ -962,7 +962,7 @@ async fn issues_latency_100k() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let started = Instant::now();
-    // B12 ⑤ 的数据：约 9 000 个 open 的 pending_proposals 问题（verified 资源的 30% 有待审提议）、2 000 个 open 的
+    // 问题列表的数据：约 9 000 个 open 的 pending_proposals 问题（verified 资源的 30% 有待审提议）、2 000 个 open 的
     // unknown_terms 问题与 10 万个已解决的历史问题，都由 dev-seed --review 经用例写入
     let seeded = dev_seed_review(&data, COUNT);
     let seed_time = started.elapsed();
@@ -1083,7 +1083,7 @@ async fn issues_latency_100k() {
     assert_limits(&results);
 }
 
-// ---------- 抽检批次（M2b B12 ①–④ 的快速检查） ----------
+// ---------- 抽检批次（快速检查） ----------
 
 /// 采样：`call` 返回本次要计入的耗时（可以在其中做不计时的准备与清理）。
 async fn sample(
@@ -1243,13 +1243,13 @@ fn stat_of(name: &str, mut samples: Vec<Duration>) -> Stat {
     }
 }
 
-/// B12 ① 与 ② 的 10 万成员部分：发起 10 万成员的批次 < 5 s，决定 p95 < 50 ms，升级 10 万成员 < 120 s。
+/// 10 万成员的部分：发起 10 万成员的批次 < 5 s，决定 p95 < 50 ms，升级 10 万成员 < 120 s。
 ///
 /// 只有草稿（与 derived）可以入批，`dev-seed --review` 的 10 万资源中约 3.8 万个草稿，凑不出 10 万个成员；这里用
-/// `dev-seed --count 150000 --baselines` 再把 verified 改为 draft（计划 B12 ①：15 万资源、草稿的库；直接写库，计数
+/// `dev-seed --count 150000 --baselines` 再把 verified 改为 draft（15 万资源、草稿的库；直接写库，计数
 /// 由触发器维护，服务启动时的一致性检查核对），使可以入批的草稿至多 10 万个（成员上限；dev-seed 的状态是随机的，
 /// 全部改写时有时略多于 10 万）。只改没有待审提议的 verified（改为草稿后不会留下 pending_proposals 问题）。其余
-/// B12 ①–④ 的场景在 `review_batches_latency`（`--review` 的数据）。
+/// 其余场景在 `review_batches_latency`（`--review` 的数据）。
 #[tokio::test]
 #[ignore = "性能测量：cargo test --release -p descrit-server --test perf -- --ignored --nocapture --test-threads 1"]
 async fn review_batches_100k_members() {
@@ -1383,7 +1383,7 @@ async fn review_batches_100k_members() {
     }
 }
 
-/// B12 ①–④（1 万成员）：`dev-seed --count 100000 --baselines --review` 的数据。① 预览 1 万成员 p95 < 200 ms，发起
+/// 抽检批次（1 万成员）：`dev-seed --count 100000 --baselines --review` 的数据。① 预览 1 万成员 p95 < 200 ms，发起
 /// 1 万成员的批次 p95 < 500 ms；② 决定 p95 < 50 ms，升级 1 万成员 < 15 s；③ 读取批次 p95 < 10 ms，成员列表首页与
 /// 深页 p95 < 30 ms；④ 记录结论的提交 p95 < 30 ms。③④② 用 dev-seed 建好的 1 万成员的 open 批次（抽中 2%，一半已有
 /// 结论）；新建的批次取不在它之中的草稿。10 万成员的部分见 `review_batches_100k_members`。
@@ -1607,9 +1607,9 @@ async fn review_batches_latency() {
     }
 }
 
-// ---------- 统一资源库中的词条记录（M2b B12 ⑧ 的统一部分，快速检查） ----------
+// ---------- 统一资源库中的词条记录（快速检查） ----------
 
-/// B12 ⑧：统一预览（约 1 万个基准）p95 < 100 ms，统一任务改写约 1 万个基准 < 30 s。数据为
+/// 统一预览（约 1 万个基准）p95 < 100 ms，统一任务改写约 1 万个基准 < 30 s。数据为
 /// `dev-seed --count 100000 --baselines --review`；取用量最接近 1 万的合成词条，与一个新词条记录等价，再统一到
 /// 新词条（被改写的基准中约十分之一是 open 批次的成员，入批修订随之更新）。
 #[tokio::test]

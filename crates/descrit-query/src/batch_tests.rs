@@ -1,4 +1,4 @@
-//! 测试（WP-C）：抽检批次的读侧——批次视图、成员列表的分页、`AssetFilter.review_batch` 的页面与计数、
+//! 测试：抽检批次的读侧——批次视图、成员列表的分页、`AssetFilter.review_batch` 的页面与计数、
 //! `Baseline.review_batch`。数据经存储层写入（计数由触发器维护），结果与暴力计算比对。
 
 use std::collections::BTreeSet;

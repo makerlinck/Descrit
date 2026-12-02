@@ -1,5 +1,5 @@
 // 鉴权的组件测试：启动时用 #token= 换取会话并移出地址栏；遇到 401 显示解锁对话框，
-// token 无效时提示，有效时关闭并重新拉取数据（plan §4.3 鉴权）。
+// token 无效时提示，有效时关闭并重新拉取数据。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";

@@ -1,4 +1,4 @@
-/* 960×640，各分区共用同一尺寸（design/ui-v1/NOTES.md「S10 设置弹窗」） */
+/* 960×640，各分区共用同一尺寸（design/ui-v1 的 S10 设置帧） */
 .dialog {
   display: flex;
   width: 960px;

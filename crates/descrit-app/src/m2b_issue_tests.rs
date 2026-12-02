@@ -1,4 +1,4 @@
-//! M2b 用例测试（端口的内存实现、假模型）：问题队列的条件维护与动作、实体（WP-B）。真实 SQLite 上的同类场景
+//! M2b 用例测试（端口的内存实现、假模型）：问题队列的条件维护与动作、实体。真实 SQLite 上的同类场景
 //! 在 descrit-server 的 `contract_issues` 与 `contract_entities` 中。
 
 use std::collections::BTreeMap;
@@ -485,7 +485,7 @@ fn linked(r: Result<impl std::fmt::Debug, AppError>) -> EntityId {
     }
 }
 
-/// 实体（B5，内存端口）：kind 与分类的对应（400）、已关联到其它实体（409，details.entity_id）、固有属性不得
+/// 实体（内存端口）：kind 与分类的对应（400）、已关联到其它实体（409，details.entity_id）、固有属性不得
 /// 含身份词条、名称唯一、整体替换、PATCH /api/terms 改已关联词条的分类（409）、等价与实体的双向检查、删除后
 /// 词条与基准不变。
 #[test]

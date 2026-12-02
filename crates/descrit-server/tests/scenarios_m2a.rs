@@ -1,4 +1,4 @@
-//! M2a 场景测试：资源库的新筛选与计数（B8）、事件（B10）、会话空闲过期（B11）。
+//! M2a 场景测试：资源库的新筛选与计数、事件、会话空闲过期。
 
 mod common;
 
@@ -88,7 +88,7 @@ async fn usage(s: &TestServer, id: u64) -> u64 {
     t["usage"].as_u64().unwrap()
 }
 
-/// B8：tags_include / tags_exclude 的蕴含展开、别名、无法解析的名称；ratings、protected、
+/// tags_include / tags_exclude 的蕴含展开、别名、无法解析的名称；ratings、protected、
 /// has_pending_proposals、review_states；统计计数；带词条条件的智能集合；清空回收站后词条 usage 与 blob。
 #[tokio::test]
 async fn library_filters_counts_and_purge() {
@@ -393,7 +393,7 @@ async fn proposals(s: &TestServer, asset: &str, query: &str) -> Vec<Value> {
     list["items"].as_array().unwrap().clone()
 }
 
-/// 评审修复 1：替代 pending 提议的每条路径都在真实的 SQLite 存储上成功（此前违反 proposals 的 CHECK：
+/// 替代 pending 提议的每条路径都在真实的 SQLite 存储上成功（此前违反 proposals 的 CHECK：
 /// 回退 / 清空返回 500，改阈值重跑与自动填充时任务整体失败）。
 #[tokio::test]
 async fn superseding_pending_proposals_on_sqlite() {
@@ -597,7 +597,7 @@ async fn superseding_pending_proposals_on_sqlite() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 评审修复 2：高于阈值的标签超过 MAX_TAGS（500）时，自动填充保留置信度最高的 500 个（顺序不变），提议的
+/// 高于阈值的标签超过 MAX_TAGS（500）时，自动填充保留置信度最高的 500 个（顺序不变），提议的
 /// 条目同样至多 500 个；写入基准时只取决于内容的校验失败只让这一项不可重试地失败，任务继续（真实 SQLite）。
 #[tokio::test]
 async fn many_tags_and_invalid_content_on_sqlite() {
@@ -784,7 +784,7 @@ fn types(events: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// B10：§3.5.9 表中每一行的事件；标注任务中的合并。
+/// 每种写操作推送的事件；标注任务中的合并。
 #[tokio::test]
 async fn events_for_each_change() {
     let models = Arc::new(FakeModels::default());
@@ -966,7 +966,7 @@ async fn events_for_each_change() {
     server.stop().await;
 }
 
-/// B10：标注任务中带 ID 列表的事件按批合并，同一任务至多每秒一条。
+/// 标注任务中带 ID 列表的事件按批合并，同一任务至多每秒一条。
 #[tokio::test]
 async fn annotate_events_are_batched_at_most_once_per_second() {
     let models = Arc::new(FakeModels::default());
@@ -1016,7 +1016,7 @@ async fn annotate_events_are_batched_at_most_once_per_second() {
     server.stop().await;
 }
 
-/// B11：会话空闲过期。TTL 内的请求刷新空闲计时；过期后 401；WebSocket 连接被关闭，重连时握手 401；
+/// 会话空闲过期。TTL 内的请求刷新空闲计时；过期后 401；WebSocket 连接被关闭，重连时握手 401；
 /// Bearer token 不受影响。
 #[tokio::test]
 async fn sessions_expire_when_idle() {

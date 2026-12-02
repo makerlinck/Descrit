@@ -1,4 +1,4 @@
-// 抽检（S3）与抽检上下文（S2）、问题队列（S8）的组件测试（F2）：
+// 抽检（S3）与抽检上下文（S2）、问题队列（S8）的组件测试：
 // 「通过 / 修正后通过」标签与响应中的结论；批次的「决定」按钮与 outcome_if_decided、撤销；
 // 发起抽检的预览与提交；问题的批量动作与 IssueSelection。
 import { QueryClientProvider } from "@tanstack/react-query";

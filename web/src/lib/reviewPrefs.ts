@@ -1,6 +1,6 @@
 // 审核偏好：「确认后跳到下一张」（advance_after_confirm，默认开）、单图视图上次使用的模式，
 // 以及 M2b 的补全范围（默认只列出资源库中使用的词条）与「下划线显示为空格」（默认关，只影响显示）。
-// 只保存在浏览器本地（localStorage，与主题相同；M2a plan §8 决定 8、M2b plan §8 决定 16），修改后立即生效。
+// 只保存在浏览器本地（localStorage，与主题相同），修改后立即生效。
 import { useSyncExternalStore } from "react";
 
 export type ViewerMode = "view" | "annotate";

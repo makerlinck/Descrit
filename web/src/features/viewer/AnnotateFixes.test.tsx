@@ -1,4 +1,4 @@
-// 评审修复的回归测试（标注模式）：每一项对应 docs/plans/M2a-records/frontend.md「评审修复」中的一行。
+// 评审修复的回归测试（标注模式）：每一项对应 「评审修复」中的一行。
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";

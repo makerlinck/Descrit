@@ -1,5 +1,5 @@
 // 资源库的组件测试：网格选择（单击、Ctrl 加选、Shift 范围选、Ctrl+A 全选筛选结果）、
-// 批量操作提交的 Selection、以及只按需请求分页（F2、F3）。
+// 批量操作提交的 Selection、以及只按需请求分页。
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
@@ -91,7 +91,7 @@ describe("资源库选择", () => {
   });
 });
 
-describe("按需分页（F3）", () => {
+describe("按需分页", () => {
   it("10 万条资源时首屏只请求一页，滚动到已加载末尾附近才请求下一页", async () => {
     const rec = recordRequests();
     renderApp("/library", { assetCount: 100_000, trashedCount: 0 });

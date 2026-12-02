@@ -1,4 +1,4 @@
-//! M2a 契约测试（B2）：新增与修改的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验。
+//! M2a 契约测试：新增与修改的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验。
 //! 401 由 contract.rs 的 `every_protected_operation_requires_auth` 逐个覆盖。需要真实模型才能得到的响应
 //! （测试推理的 200、标注任务真正执行）注入假的推理端口（`descrit_app::testing::FakeModels`）。
 

@@ -11,7 +11,7 @@
   min-width: 0;
 }
 
-/* 面包屑区域宽度固定，使全局搜索固定在 x=568（design/ui-v1/NOTES.md） */
+/* 面包屑区域宽度固定，使全局搜索固定在 x=568（design/ui-v1） */
 .left {
   display: flex;
   align-items: center;

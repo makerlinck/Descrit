@@ -1,4 +1,4 @@
-// mock 后端的 M2b 接口符合契约（F3）：资源库词表的浏览与补全、弃用与镜像、参考词库、等价与统一、实体，
+// mock 后端的 M2b 接口符合契约：资源库词表的浏览与补全、弃用与镜像、参考词库、等价与统一、实体，
 // 以及抽检批次与问题队列。每个响应（含错误响应）都用 contracts/openapi.yaml 的 schema 校验。
 import { describe, expect, it } from "vitest";
 import type {

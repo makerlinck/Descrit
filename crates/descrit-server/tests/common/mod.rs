@@ -123,7 +123,7 @@ impl Contract {
 }
 
 /// 设置 `DESCRIT_CONTRACT_COVERAGE=<文件>` 时，把校验过的「方法 路径 状态码」逐行追加到该文件，
-/// 用于核对每个接口的成功与错误响应都被覆盖（B2）。
+/// 用于核对每个接口的成功与错误响应都被覆盖。
 pub fn record_coverage(method: &Method, template: &str, status: StatusCode) {
     use std::io::Write;
     let Some(path) = std::env::var_os("DESCRIT_CONTRACT_COVERAGE") else {
@@ -870,7 +870,7 @@ pub fn assert_counts_consistent(data_dir: &Path) {
         0,
         "参考成员的 vrid 与 near_key 与参考词条相同"
     );
-    // 问题的条件（WP-B）：current 问题 ⇔ 条件成立。每个写入路径都必须经过 issues::sync，漏掉时这里发现
+    // 问题的条件：current 问题 ⇔ 条件成立。每个写入路径都必须经过 issues::sync，漏掉时这里发现
     let pending_holds = "a.status = 'active' AND b.review_state IN ('verified', 'sampled')
                          AND b.pending_proposals > 0";
     assert_eq!(
@@ -917,7 +917,7 @@ pub fn assert_counts_consistent(data_dir: &Path) {
         0,
         "unknown_terms：current 问题的条件仍成立"
     );
-    // 实体（WP-B）
+    // 实体
     assert_eq!(
         count(
             "SELECT COUNT(*) FROM terms t JOIN entities e ON e.entity_id = t.entity_id
@@ -951,7 +951,7 @@ pub fn assert_counts_consistent(data_dir: &Path) {
         0,
         "同一等价组中的资源库词条不关联到不同的实体"
     );
-    // 抽检批次（WP-C）：计数列与成员行一致（启动检查同样核对），以及应用层维护的不变量
+    // 抽检批次：计数列与成员行一致（启动检查同样核对），以及应用层维护的不变量
     assert_eq!(
         count(
             "SELECT COUNT(*) FROM review_batches rb WHERE

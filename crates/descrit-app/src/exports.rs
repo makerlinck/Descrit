@@ -1,11 +1,11 @@
-//! 导出（契约 `/api/runs/{run_id}/exports`、`/api/runs/{run_id}/export.zip`；plans/M3-datasets.md §3.4.10）。
+//! 导出（契约 `/api/runs/{run_id}/exports`、`/api/runs/{run_id}/export.zip`）。
 //!
 //! 布局是 domain 的纯函数（`descrit_domain::item_files`、`jsonl_line`），写到哪里由 `ExportSinks` 端口决定：
 //! - 服务器目录：以 export 任务执行，每个产物一项（jsonl 另有最后的 metadata.jsonl 一项）。目录只能在导出根目录
 //!   之内、不存在或为空；每个文件先写临时名再重命名，续跑时覆盖未完成的文件；
 //! - zip：同一布局逐个文件写进 zip 流（不在服务器上落盘、不产生导出记录）。
 //!
-//! 永远不给出不完整而看似正常的结果（§8.1 第 24 条）：资源已被清除的跳过；生成途中运行被删除、或未清除的资源的
+//! 永远不给出不完整而看似正常的结果：资源已被清除的跳过；生成途中运行被删除、或未清除的资源的
 //! 文件读不到时，zip 流中止（响应体在写完之前关闭），导出任务中为失败项。
 //!
 //! 只导出 ok 与 patched 的产物，按快照顺序；资源已被清除的跳过；图片原样复制，不用硬链接（I5）。
@@ -79,7 +79,7 @@ fn write_item(
     Ok(())
 }
 
-/// 与 queued / running 的导出路径相同、互为上下级时 409（details.export_id，§8.1 第 25 条）。`except` 为要重试的
+/// 与 queued / running 的导出路径相同、互为上下级时 409（details.export_id）。`except` 为要重试的
 /// 导出自己。
 pub(crate) fn overlapping_export(
     tx: &mut dyn crate::Tx,
@@ -213,7 +213,7 @@ impl App {
     }
 
     /// 导出路径（契约 `ExportCreate.path`）：绝对路径（400）；先按词法、再解析符号链接后判断在某个导出根目录之内
-    /// （可以是根目录本身），否则 403，且不读根目录之外的文件系统、不返回它的任何信息（评审第 2 条）；在根目录
+    /// （可以是根目录本身），否则 403，且不读根目录之外的文件系统、不返回它的任何信息；在根目录
     /// 之内：不是目录或不为空 409，无法检查 400（不会是 500）。不存在时连同中间目录创建。返回解析后的绝对路径与
     /// 是否由本次创建。
     fn prepare_export_dir(&self, raw: &str) -> AppResult<(PathBuf, bool)> {
@@ -265,8 +265,7 @@ impl App {
     }
 
     /// 导出目录仍在导出根目录之内、且就是记录中的路径（之后的步骤再检查一次：目录或它的上级可能被换成指向别处的
-    /// 符号链接，评审第 11 条）。`first` 时（任务开始执行）目录必须不存在、为空，或只有本次导出写入的文件（§8.1
-    /// 第 25 条）。
+    /// 符号链接）。`first` 时（任务开始执行）目录必须不存在、为空，或只有本次导出写入的文件。
     fn check_export_dir(
         &self,
         record: &ExportRecord,
@@ -341,7 +340,7 @@ impl App {
         let (real, created) = self.prepare_export_dir(path)?;
         let result = self.insert_export(run_id, &target, spec, &real);
         if result.is_err() && created {
-            // 本次创建的目录（仍为空时）随失败的请求删除（评审第 11 条）
+            // 本次创建的目录（仍为空时）随失败的请求删除
             if let Err(e) = self.ports.exports.remove_empty_dir(&real) {
                 tracing::warn!(error = %e, path = %real.display(), "failed to remove the export directory");
             }
@@ -350,7 +349,7 @@ impl App {
     }
 
     /// 写导出记录与 export 任务。运行在同一事务中再读一次（并发删除构建、目标或数据集时 404，而不是外键失败）；
-    /// 与 queued / running 的导出路径相同、互为上下级时 409（details.export_id，§8.1 第 25 条）。
+    /// 与 queued / running 的导出路径相同、互为上下级时 409（details.export_id）。
     fn insert_export(
         &self,
         run_id: RunId,
@@ -411,7 +410,7 @@ impl App {
                 .ok_or_else(|| AppError::NotFound(format!("export {export_id}")))?
         };
         let candidates = self.all_candidates(record.run)?;
-        // 任务开始执行时再检查目录：不存在、为空，或只有本次导出写入的文件（§8.1 第 25 条）
+        // 任务开始执行时再检查目录：不存在、为空，或只有本次导出写入的文件
         self.check_export_dir(&record, Some(&expected_files(&record.spec, &candidates)))?;
         let mut items: Vec<JobItem> = candidates
             .into_iter()
@@ -466,7 +465,7 @@ impl App {
         let mut results: Vec<ItemResult> = Vec::with_capacity(items.len());
         for (item, c) in items.iter().zip(&candidates) {
             let result = if item.key == JSONL_FILE {
-                // 只列出已导出的产物（失败与跳过的不列出，评审第 10 条）：之前各步已记录的与这一步中写好的
+                // 只列出已导出的产物（失败与跳过的不列出）：之前各步已记录的与这一步中写好的
                 let mut exported = {
                     let mut tx = self.ports.store.begin()?;
                     tx.done_item_assets(job_id)?
@@ -507,7 +506,7 @@ impl App {
                                     asset_id: None,
                                 }
                             }
-                            // 未清除的资源的文件读不到（或写不进）：失败项，不给出看似完整的导出（§8.1 第 24 条）
+                            // 未清除的资源的文件读不到（或写不进）：失败项，不给出看似完整的导出
                             Err(e) => ItemResult::Failed(JobError::new(
                                 ErrorCode::Internal,
                                 format!("{}: {e}", c.asset_id),
@@ -639,7 +638,7 @@ impl App {
         loop {
             let page = {
                 let mut tx = self.ports.store.begin()?;
-                // 生成途中运行被删除（删除了构建、目标或数据集）：中止，不给出看似完整的压缩包（评审第 2 条）
+                // 生成途中运行被删除（删除了构建、目标或数据集）：中止，不给出看似完整的压缩包
                 if tx.run(plan.run)?.is_none() {
                     return Err(AppError::Conflict(format!(
                         "run {} was deleted while the zip was being written",
@@ -660,7 +659,7 @@ impl App {
                     {
                         continue;
                     }
-                    // 未清除的资源的文件读不到：中止（§8.1 第 24 条）
+                    // 未清除的资源的文件读不到：中止
                     Err(e) => return Err(AppError::Io(e)),
                 }
                 if matches!(plan.spec, ExportSpec::Jsonl { .. }) {

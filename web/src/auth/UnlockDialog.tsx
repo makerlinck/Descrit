@@ -1,4 +1,4 @@
-// 解锁对话框：遇到 401 时显示，只有 token 输入框与按钮（plan §4.3 鉴权）。
+// 解锁对话框：遇到 401 时显示，只有 token 输入框与按钮。
 import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound } from "lucide-react";
 import { useState } from "react";

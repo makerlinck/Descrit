@@ -1,4 +1,4 @@
-// M2b 的标注模式（F2）：补全范围（默认只请求 in_use=true；放宽后合并参考建议、资源库在前）、
+// M2b 的标注模式：补全范围（默认只请求 in_use=true；放宽后合并参考建议、资源库在前）、
 // 下划线显示为空格、已弃用词条的「弃」小标与替换、in_library=false 的提议 chip 带「新」小标。
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

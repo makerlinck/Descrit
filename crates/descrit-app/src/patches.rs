@@ -1,4 +1,4 @@
-//! 修补（契约 `/api/targets/{target_id}/patches*`；plans/M3-datasets.md §3.4.8）。
+//! 修补（契约 `/api/targets/{target_id}/patches*`）。
 //!
 //! 修补属于目标，是唯一允许人工写入任意文本的地方，按原样保存。它作用于写入（或 rebase）所基于的运行与之后
 //! 编译的运行：指纹等于 base_fingerprint 时产物为修补文本，否则为编译结果并标为过期（`stale`，patch_stale 问题
@@ -72,7 +72,7 @@ fn revert_outputs(tx: &mut dyn Tx, outputs: Vec<crate::OutputRecord>) -> AppResu
     Ok(builds)
 }
 
-/// 资源被清除时：删除它在全部目标上的修补（§8.1 第 22 条），修补在其中过期的产物改为 none（stale 要求修补存在，
+/// 资源被清除时：删除它在全部目标上的修补，修补在其中过期的产物改为 none（stale 要求修补存在，
 /// 启动检查核对）；应用过修补的产物保持历史。返回删除的修补的主题（patch_stale 问题随之由系统解决）。
 pub(crate) fn delete_patches_of_purged(
     tx: &mut dyn Tx,
@@ -151,7 +151,7 @@ impl App {
         };
         tx.put_patch(&patch)?;
         Self::patch_output(tx.as_mut(), &mut run, output, &patch)?;
-        // 产物改指新的文本之后才回收旧的（写入修补记录时旧文本仍被这个产物引用，评审第 1 条）
+        // 产物改指新的文本之后才回收旧的（写入修补记录时旧文本仍被这个产物引用）
         if let Some(old) = old_hash.filter(|h| *h != patch.content_hash) {
             tx.delete_unreferenced_blob(&old)?;
         }
@@ -189,7 +189,7 @@ impl App {
             None => None,
         };
         let mut builds: Vec<BuildId> = build.into_iter().collect();
-        // 最近一次的运行中的产物回到编译结果（§8.1 第 21 条）；修补在其中过期的产物改为 none；其它运行中应用过它的
+        // 最近一次的运行中的产物回到编译结果；修补在其中过期的产物改为 none；其它运行中应用过它的
         // 产物保持历史。先改产物、再删除修补：删除时回收不再被引用的修补文本
         let mut changed = tx.stale_outputs(target, asset)?;
         if let Some(latest) = tx.latest_output(target, asset)?

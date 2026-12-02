@@ -1,4 +1,4 @@
-//! 提议：条目的计算、满足与状态推导（docs/02 §4、M2a 计划 §3.5.4）。
+//! 提议：条目的计算、满足与状态推导（docs/02 §4）。
 
 use std::collections::{HashMap, HashSet};
 

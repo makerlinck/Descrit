@@ -26,7 +26,7 @@ pub(crate) fn temp_name(prefix: &str) -> String {
 ///
 /// Windows 上目录不能这样同步（打开目录需要 FILE_FLAG_BACKUP_SEMANTICS，且对目录句柄调用
 /// FlushFileBuffers 不保证目录项落盘）；`MoveFileExW(MOVEFILE_WRITE_THROUGH)` 需要 unsafe，
-/// 本仓库禁止。Windows 上重命名的持久性依赖 NTFS 的元数据日志，见实现记录。
+/// 本仓库禁止。Windows 上重命名的持久性依赖 NTFS 的元数据日志。
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

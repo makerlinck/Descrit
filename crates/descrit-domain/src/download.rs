@@ -1,4 +1,4 @@
-//! 下载原图的文件名（契约 `getOriginal` 的 `download` 参数；M2b 计划 §3.4.7）。前端用同样的规则生成拖出导出
+//! 下载原图的文件名（契约 `getOriginal` 的 `download` 参数）。前端用同样的规则生成拖出导出
 //! （`DownloadURL`）中的文件名，两边共用 `tests::DOWNLOAD_VECTORS` 中带编号的测试向量。只处理字符串，不涉及任何
 //! 平台的路径语义。
 
@@ -203,7 +203,7 @@ mod tests {
         AssetId::parse(&"ab".repeat(32)).unwrap()
     }
 
-    /// 一个测试向量：`id` 稳定不变（前端 `downloadFileName` 的测试按同样的编号镜像这张表，实现记录列出全部），
+    /// 一个测试向量：`id` 稳定不变（前端 `downloadFileName` 的测试按同样的编号镜像这张表），
     /// 新增的向量用新的编号，不重新编号。asset_id 为 `ab` × 32，前 12 位 `abababababab`。
     struct Vector {
         id: &'static str,

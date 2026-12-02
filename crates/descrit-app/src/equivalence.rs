@@ -1,4 +1,4 @@
-//! 等价关系（M2b 计划 §3.4.4；契约 `addEquivalence`、`removeEquivalence`）：记录与移除。只是词表层面的记录，
+//! 等价关系（契约 `addEquivalence`、`removeEquivalence`）：记录与移除。只是词表层面的记录，
 //! 不改动任何基准与修订；筛选、补全与名称解析读取这些数据。
 
 use std::collections::HashSet;

@@ -1,4 +1,4 @@
-//! 开发用：`dev-seed --count N --baselines --review`（M2b 计划 §3.4.9）。在 `--baselines` 的基础上写入审核相关的
+//! 开发用：`dev-seed --count N --baselines --review`。在 `--baselines` 的基础上写入审核相关的
 //! 数据，规模按 10 万资源给出（`ReviewPlan::for_count` 按资源数等比缩放，便于在测试中用小库验证）：
 //!
 //! - 2 000 个 unknown 词条，各被 1–5 个基准使用（写入资源时经 `BaselineCommitter` 放进内容，问题由每批的
@@ -29,7 +29,7 @@ use crate::{
     MemberRef, ReferenceImport, Step,
 };
 
-/// 10 万资源时的规模（M2b 计划 §3.4.9）。
+/// 10 万资源时的规模。
 const FULL: u64 = 100_000;
 
 /// `--review` 的规模。

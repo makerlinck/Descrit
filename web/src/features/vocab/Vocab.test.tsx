@@ -1,4 +1,4 @@
-// 词表（S9）的组件测试（F2）：参考词库的导入表单、分类映射与排序；等价的添加与移除；
+// 词表（S9）的组件测试：参考词库的导入表单、分类映射与排序；等价的添加与移除；
 // 统一对话框（预览、同时弃用）；实体编辑器的分类限制；名称原样显示。
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

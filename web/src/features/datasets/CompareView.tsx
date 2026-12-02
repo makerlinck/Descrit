@@ -1,4 +1,4 @@
-// 「与上一次对比」（plan §4.3）：摘要计数（成员增 / 减 / 修订变化，各目标产物增 / 减 / 变化、过期修补），
+// 「与上一次对比」：摘要计数（成员增 / 减 / 修订变化，各目标产物增 / 减 / 变化、过期修补），
 // 点击进入成员或产物的变化列表；产物变化并排显示前后文本。against 默认为上一个构建（契约 compareBuilds）。
 import { useMemo } from "react";
 import { ApiRequestError, thumbUrl } from "../../api/client";

@@ -1,4 +1,4 @@
-//! M2b 用例测试（端口的内存实现、假模型）：统一资源库中的词条记录（WP-D，B8 的统一部分）。真实 SQLite 上的同类
+//! M2b 用例测试（端口的内存实现、假模型）：统一资源库中的词条记录。真实 SQLite 上的同类
 //! 场景在 descrit-server 的 `contract_unify` 中。
 
 use std::collections::BTreeMap;

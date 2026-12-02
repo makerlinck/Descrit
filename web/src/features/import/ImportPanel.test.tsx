@@ -1,5 +1,5 @@
 // 导入面板的组件测试：上传会话、按 max_upload_batch_bytes 分批、超限文件列为未上传、
-// 结果中的新增 / 重复 / 失败计数（F2 上传分批，plan §4.3 导入面板）。
+// 结果中的新增 / 重复 / 失败计数（上传分批）。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse, http } from "msw";

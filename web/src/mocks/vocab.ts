@@ -1,6 +1,6 @@
 // mock 后端的词表：约 2 000 个词条的 fixture（含颜文字、近似重复对、别名与蕴含关系），
-// 以及按契约实现的自动补全与浏览、解析、新建、修改（弃用、镜像）、等价、实体与按等价类的蕴含展开
-// （M2a plan §3.5.1，M2b plan §3.4）。参考词库见 reference.ts。
+// 以及按契约实现的自动补全与浏览、解析、新建、修改（弃用、镜像）、等价、实体与按等价类的蕴含展开。
+// 参考词库见 reference.ts。
 import type {
   Entity,
   EntityCreate,
@@ -369,7 +369,7 @@ interface EntityRow {
   updatedAt: number;
 }
 
-/** 实体 kind 对应的身份词条分类（plan §3.4.3） */
+/** 实体 kind 对应的身份词条分类 */
 export const ENTITY_TERM_CATEGORY: Readonly<Record<EntityKind, TermCategory>> = {
   character: "character",
   copyright: "copyright",
@@ -509,7 +509,7 @@ export class TermStore {
     return row;
   }
 
-  // ---------- 名称解析与新词条（plan §3.4.5） ----------
+  // ---------- 名称解析与新词条 ----------
 
   /** 已启用参考词库（或指定的参考词库）中同名、且与资源库词条等价的参考词条 → 该资源库词条 */
   equivalentOf(name: string, vocabIds?: readonly string[]): TermRow | undefined {
@@ -606,7 +606,7 @@ export class TermStore {
 
   /**
    * 参考词库导入、启用、排序、改映射、模型登记之后：分类为 unknown 的资源库词条在已启用的参考词库中
-   * （按顺序）找到同名、映射为具体分类的词条时改为该分类（plan §3.4.4）。返回改了分类的词条
+   * （按顺序）找到同名、映射为具体分类的词条时改为该分类。返回改了分类的词条
    */
   completeUnknown(): TermRow[] {
     const changed: TermRow[] = [];
@@ -990,7 +990,7 @@ export class TermStore {
     return this.term(row);
   }
 
-  // ---------- 等价（plan §3.4.4） ----------
+  // ---------- 等价 ----------
 
   private refKey(m: MemberRef): string {
     return m.kind === "library" ? `t${m.termId}` : `r${m.refId}`;
@@ -1315,7 +1315,7 @@ export class TermStore {
     return null;
   }
 
-  // ---------- 实体（plan §3.4.3） ----------
+  // ---------- 实体 ----------
 
   private entityRow(id: string): EntityRow {
     const e = this.entities.get(id);

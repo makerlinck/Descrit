@@ -1,4 +1,4 @@
-//! 实体与固有属性（M2b 计划 §3.4.3；契约 `createEntity`、`patchEntity`、`deleteEntity`）。
+//! 实体与固有属性（契约 `createEntity`、`patchEntity`、`deleteEntity`）。
 //!
 //! - 身份词条：分类必须与 kind 对应（400）；一个词条至多是一个实体的身份词条（409，`details.entity_id`）；
 //!   同一等价组中的资源库词条不能关联到不同的实体（记录等价时由等价用例检查，这里检查反方向：409）；

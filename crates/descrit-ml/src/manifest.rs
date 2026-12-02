@@ -208,7 +208,7 @@ struct Source {
 mod tests {
     use super::*;
 
-    /// plan §3.5.6 的示例。
+    /// docs/05 §6.1 的示例。
     pub(crate) const EXAMPLE: &str = r#"{
       "schema": "descrit.model.v1",
       "name": "WD ViT Tagger v3",

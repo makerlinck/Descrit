@@ -1,5 +1,5 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: 参数引用 ${name} 是配置中的字面量
-// profile 编辑器的规则操作（F2「profile 编辑器的规则增删改、排序、开关与参数位置」）。
+// profile 编辑器的规则操作。
 import { describe, expect, it } from "vitest";
 import type { ProfileConfig } from "../api/types";
 import {

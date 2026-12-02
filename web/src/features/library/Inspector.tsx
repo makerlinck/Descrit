@@ -1,4 +1,4 @@
-// 右侧检查器：单选显示详情，多选显示计数与缩略图（plan §4.3）。
+// 右侧检查器：单选显示详情，多选显示计数与缩略图。
 import { Folder, X } from "lucide-react";
 import { useState } from "react";
 import { useBaseline } from "../../api/annotation";

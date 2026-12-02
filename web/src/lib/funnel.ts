@@ -1,4 +1,4 @@
-// 准入漏斗的跳转（plan §4.4）：由目标的准入条件与漏斗的级别生成 AssetFilter（契约 AssetFilter 的
+// 准入漏斗的跳转：由目标的准入条件与漏斗的级别生成 AssetFilter（契约 AssetFilter 的
 // dataset_id + review_states / ratings / has_rating / has_tags / has_nl / has_items）。
 //
 // 漏斗依次为：成员 → 审核状态 → 分级 → 必需字段（= 可编译），每一级是前一级的子集。

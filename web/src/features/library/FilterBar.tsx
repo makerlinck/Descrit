@@ -1,4 +1,4 @@
-// 筛选栏与排序（plan §4.3）。筛选条件按契约 AssetFilter：词条包含 / 排除（chip 输入）、审核状态
+// 筛选栏与排序。筛选条件按契约 AssetFilter：词条包含 / 排除（chip 输入）、审核状态
 // （含 protected、有待审提议）、分级、格式、来源、导入时间、最小尺寸；全文条件来自顶栏的全局搜索，
 // 这里显示为可移除的标记。
 import { ArrowUpDown, Check, ChevronDown, ImageIcon, Trash2, X } from "lucide-react";

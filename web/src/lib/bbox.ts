@@ -1,4 +1,4 @@
-// 区域条目的几何（plan §4.4「坐标换算」）：
+// 区域条目的几何：
 // - 图像像素 (px, py)（左上原点）与 abs_centralized 的换算：x = px − w/2，y = py − h/2；
 // - bbox 为 [y_min, x_min, y_max, x_max]，w、h 取 Baseline.reference_size；
 // - 屏幕坐标经画布的缩放与平移再换算一次。

@@ -1,5 +1,5 @@
 // npm run dev:mock：浏览器中用 MSW 的 Service Worker 模拟后端。
-// 默认 10 万条资源（F3）；地址栏加 ?mock-assets=N 可以改变数量。
+// 默认 10 万条资源；地址栏加 ?mock-assets=N 可以改变数量。
 // M2b 的性能测量：?mock-terms=N 另外合成资源库词条，?mock-refterms=N 设置图站参考词库的词条数，
 // ?mock-issues=N 另外合成已解决的历史问题。M3：?mock-no-datasets 不预置数据集。
 import { setupWorker } from "msw/browser";

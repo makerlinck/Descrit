@@ -1,4 +1,4 @@
-// 标注模式的本地草稿（plan §4.4）：每个打开的资源一份 { baseRevision, content, rejects, undo 栈 }。
+// 标注模式的本地草稿：每个打开的资源一份 { baseRevision, content, rejects, undo 栈 }。
 // 接受条目 = 修改本地内容；拒绝条目 = 记入 rejects；提交时发送完整 content 与 rejects，接受由内容推出。
 // 这里只有纯函数与一个很小的外部存储（模式切换、组件重新挂载时草稿保留）。
 import { useSyncExternalStore } from "react";
@@ -337,8 +337,8 @@ export function commitBody(
 // ---------- 与服务端同步 ----------
 
 /**
- * 服务端基准变化（读取到更新的修订）：没有未保存修改就静默载入；有修改就保留草稿并标记冲突
- * （plan §4.4「冲突」）。提交进行中不处理，由提交结果决定。
+ * 服务端基准变化（读取到更新的修订）：没有未保存修改就静默载入；有修改就保留草稿并标记冲突。
+ * 提交进行中不处理，由提交结果决定。
  */
 export function syncWithServer(d: Draft, b: Baseline): Draft {
   if (b.revision <= d.baseRevision) return d;

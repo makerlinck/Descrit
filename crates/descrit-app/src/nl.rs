@@ -1,8 +1,8 @@
-//! NL 语言检测（docs/plans/M2a-annotation.md §3.5.7）。
+//! NL 语言检测（规则见 docs/01 §2.1）。
 //!
 //! 纯函数，不做 IO。前 5 步只遍历字符、不分配内存；只有落到第 6 步时才调用 `whatlang`。
 //!
-//! 按 B9 的 fixture 实测，与 §3.5.7 原文相比有两处细化：
+//! 按 fixture 实测，与最初的规则相比有两处细化（docs/01 §2.1 按细化后的规则写）：
 //! - 第 5 步：a、an、in、on 等词在其它常见拉丁文字语言中也是高频词（葡语冠词 a，德语 in、an……），
 //!   只靠这类词凑够 15% 的文本不直接判为英语，继续交给第 6 步；
 //! - 第 6 步：`is_reliable()` 衡量的是第一名与第二名的差距，而西、葡、意等近亲语言之间常常分不开，
@@ -76,7 +76,7 @@ static WITHOUT_SIBLINGS: LazyLock<Vec<(Lang, Detector)>> = LazyLock::new(|| {
         .collect()
 });
 
-/// docs/plans/M2a-annotation.md §3.5.7
+/// 判定 NL 的语言（docs/01 §2.1）。
 pub fn nl_language(text: &str) -> NlVerdict {
     // 1. 统计字母（汉字、假名等也算字母）
     let mut letters = 0usize;

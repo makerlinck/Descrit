@@ -1,4 +1,4 @@
-//! 配置（`[ml]` 表，plan §3.2）。
+//! 配置（`[ml]` 表）。
 
 use std::path::PathBuf;
 use std::time::Duration;

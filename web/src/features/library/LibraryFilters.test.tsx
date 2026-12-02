@@ -1,4 +1,4 @@
-// 资源库的 M2a 筛选（F2）：词条 chip 输入（自动补全、- 前缀排除）、侧栏的有待审提议与 draft 锁定计数，
+// 资源库的 M2a 筛选：词条 chip 输入（自动补全、- 前缀排除）、侧栏的有待审提议与 draft 锁定计数，
 // 筛选条件进入地址栏并以 AssetFilter 提交。
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

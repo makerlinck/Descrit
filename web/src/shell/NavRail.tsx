@@ -1,4 +1,4 @@
-// 左侧导航：只放工作对象（plan §4.3）。M3：资源库、抽检、数据集、问题、词表；「审核」在实现前隐藏。
+// 左侧导航：只放工作对象。M3：资源库、抽检、数据集、问题、词表；「审核」在实现前隐藏。
 // 「编译配置」是数据集页的二级入口（docs/07 S4），不在导航中。
 // 「问题」带 open 计数（/api/issues/stats），为 0 时不显示。
 import { BookOpen, ClipboardCheck, Database, Images, TriangleAlert } from "lucide-react";

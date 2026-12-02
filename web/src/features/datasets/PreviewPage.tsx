@@ -1,4 +1,4 @@
-// 预览页（从目标卡片进入，plan §4.3）：/datasets/:datasetId/preview?target=<target_id>。
+// 预览页（从目标卡片进入）：/datasets/:datasetId/preview?target=<target_id>。
 // 换目标在页内切换；目标有 problems 时列出问题（预览会被 409 拒绝）。
 import { ArrowLeft } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router";

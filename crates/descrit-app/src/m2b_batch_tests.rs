@@ -1,4 +1,4 @@
-//! M2b 用例测试（端口的内存实现、假模型）：抽检批次（WP-C）。真实 SQLite 上的同类场景在 descrit-server 的
+//! M2b 用例测试（端口的内存实现、假模型）：抽检批次。真实 SQLite 上的同类场景在 descrit-server 的
 //! `contract_batches` 中。内存端口在每次提交时核对批次的不变量（open_batch 指向 open 批次等），计数按与 SQLite
 //! 触发器相同的定义计算。
 
@@ -986,7 +986,7 @@ fn promotion_resumes_and_retries_without_duplicate_revisions() {
     assert_eq!(record(&h, id).counts.promoted, changed);
 }
 
-/// 升级期间的事后缺陷按当时的 promoted 判断；升级任务完成时按最终的 promoted 重新判断 batch_defects（评审修复 8）：
+/// 升级期间的事后缺陷按当时的 promoted 判断；升级任务完成时按最终的 promoted 重新判断 batch_defects：
 /// 第一步之后 3 / 500 > 0.005 打开的问题，在全部成员升级之后（3 / 1 000+ < 0.005）自动解决（system）。
 #[test]
 fn batch_defects_are_rechecked_when_the_promotion_completes() {
@@ -1147,7 +1147,7 @@ fn unify_keeps_members_at_their_entry() {
 }
 
 /// 契约 `63e3fe3`：只有 open 批次成员的入批修订随统一更新。统一在批次决定之后、升级任务处理之前改写基准时，
-/// 入批修订不更新，升级时按修订变化跳过（评审修复 9；实现原本如此）。
+/// 入批修订不更新，升级时按修订变化跳过（实现原本如此）。
 #[test]
 fn unify_after_decide_skips_members_awaiting_promotion() {
     let h = Harness::new();
@@ -1217,7 +1217,7 @@ fn purge_keeps_member_rows() {
     );
 }
 
-/// 清空回收站后再导入同一个文件（同一个 asset_id）、自动填充回入批修订（评审修复 1）：脱离的成员行不是新资源的
+/// 清空回收站后再导入同一个文件（同一个 asset_id）、自动填充回入批修订：脱离的成员行不是新资源的
 /// 成员关系——不在 open 批次中、verify 不在旧批次上记录结论、excluded 不变、批次通过时不升级它。
 #[test]
 fn purged_members_stay_detached_after_reimport() {

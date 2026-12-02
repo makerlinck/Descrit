@@ -1,4 +1,4 @@
-// 资源库侧栏：快捷筛选、手动集合树、智能集合、回收站（docs/07 S1，plan §4.3）。
+// 资源库侧栏：快捷筛选、手动集合树、智能集合、回收站（docs/07 S1）。
 import {
   ChevronDown,
   ChevronRight,
@@ -539,7 +539,7 @@ export function Sidebar({
               </button>
             </li>
             {REVIEW_STATES.filter(
-              // derived、sampled 计数为 0 时不显示（plan §4.3）
+              // derived、sampled 计数为 0 时不显示
               (state) =>
                 !(state === "derived" || state === "sampled") ||
                 (st?.by_review_state[state] ?? 0) > 0,

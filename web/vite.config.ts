@@ -54,7 +54,7 @@ export default defineConfig(({ mode }) => ({
     sourcemap: true,
     rolldownOptions: {
       output: {
-        // React 单独成块：首屏仍一起加载，但单个块远离 500 kB 的上限（plan §4.4「代码分割」）
+        // React 单独成块：首屏仍一起加载，但单个块远离 500 kB 的上限
         codeSplitting: {
           groups: [{ name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }],
         },

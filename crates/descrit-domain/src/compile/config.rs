@@ -1,4 +1,4 @@
-//! 编译配置 `descrit.profile.v1`（契约 `ProfileConfig`，M3 的子集；plans/M3-datasets.md §3.4.1）。
+//! 编译配置 `descrit.profile.v1`（契约 `ProfileConfig`，M3 的子集）。
 //!
 //! 配置按 JSON 树逐字段解析与校验：任何不合法之处都给出 JSON Pointer（契约 `details.pointer`，相对于配置本身，
 //! 如 `/delete/2/entities/0`）。M3 子集之外的取值（`nl` 等格式、`plugin` 规则、`bucket` 插入、`nl_deletion`、
@@ -650,7 +650,7 @@ impl ProfileConfig {
     }
 
     /// 启用的 `terms` 规则中的全部名称（去重、排序）：运行级事实要解析它们（指纹的 `run_facts`）。与
-    /// [`Self::rule_entities`] 一样只看启用的规则（未启用的规则不进入指纹，§8.1 第 19 条）。
+    /// [`Self::rule_entities`] 一样只看启用的规则（未启用的规则不进入指纹）。
     pub fn rule_term_names(&self) -> Vec<String> {
         let mut out = BTreeSet::new();
         for (_, r) in self.enabled_deletes() {
@@ -661,7 +661,7 @@ impl ProfileConfig {
         out.into_iter().collect()
     }
 
-    /// 配置的语义投影（指纹中的 profile 部分，plans/M3-datasets.md §8.1 第 19 条）：规范形式去掉规则的 `label`、
+    /// 配置的语义投影（指纹中的 profile 部分）：规范形式去掉规则的 `label`、
     /// 参数的 `description`、未启用的规则（以及规则的 `enabled`），`tag_order` 不是 shuffle 时去掉 `shuffle_seed`。
     /// 只改这些的配置编译结果相同；`config_hash` 仍按完整的规范形式计算（决定是否产生新版本）。
     ///
@@ -1251,7 +1251,7 @@ pub fn resolve_entities(list: &[EntityRef], bindings: &Bindings) -> Vec<EntityId
     out
 }
 
-/// 预设（契约 `ProfilePreset`），由服务端内置：「booru tags · 通用」与「角色 LoRA · booru」（§3.4.2、§8 第 4 条）。
+/// 预设（契约 `ProfilePreset`），由服务端内置：「booru tags · 通用」与「角色 LoRA · booru」。
 pub struct ProfilePreset {
     pub preset_id: &'static str,
     pub name: &'static str,

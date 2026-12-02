@@ -1,4 +1,4 @@
-// 上传分批（plan §4.3 导入面板；契约 Meta.limits.max_upload_batch_bytes）。
+// 上传分批（契约 Meta.limits.max_upload_batch_bytes）。
 //
 // max_upload_batch_bytes 是单次 files 请求的请求体上限。multipart 除文件内容外还有分隔线与
 // 每个部分的头，这里按保守的估计计入，保证每批的请求体不超过上限。

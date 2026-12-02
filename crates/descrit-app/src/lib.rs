@@ -268,7 +268,7 @@ impl AppError {
 pub enum ConflictDetails {
     Target(TargetId),
     Run(RunId),
-    /// 与之冲突的、进行中的导出（同一目录或互为上下级，§8.1 第 25 条）
+    /// 与之冲突的、进行中的导出（同一目录或互为上下级）
     Export(descrit_domain::ExportId),
     Problems {
         target: Option<TargetId>,

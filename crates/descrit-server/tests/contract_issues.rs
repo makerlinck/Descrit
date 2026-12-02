@@ -1,5 +1,5 @@
-//! M2b 契约测试（WP-B）：问题队列的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
-//! contract.rs 的 `every_protected_operation_requires_auth` 覆盖）；以及真实 SQLite 上的场景（B4）：两种自动问题
+//! M2b 契约测试：问题队列的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
+//! contract.rs 的 `every_protected_operation_requires_auth` 覆盖）；以及真实 SQLite 上的场景：两种自动问题
 //! 在每个触发点的打开与解决、dismiss 之后条件消失与再次出现、reopen 与 resolve 的适用范围、计数与列表一致、
 //! 回收站与清空回收站、事件。
 
@@ -188,7 +188,7 @@ async fn act(s: &TestServer, path: &str, selection: Value) -> u64 {
     r["count"].as_u64().unwrap()
 }
 
-/// 计数与列表一致（B4）：stats 的各项等于列表中的问题数；AssetSummary.issue_count 等于该资源 open 的
+/// 计数与列表一致：stats 的各项等于列表中的问题数；AssetSummary.issue_count 等于该资源 open 的
 /// pending_proposals 问题数；with_issues、has_issues（单独与组合条件下的 total 与集合）都由它得到。
 async fn check_counts(s: &TestServer) {
     let (st, stats) = s.get(STATS, STATS).await;
@@ -779,7 +779,7 @@ async fn unknown_terms_triggers_on_sqlite() {
         .post("/api/models/rescan", "/api/models/rescan", json!({}))
         .await;
     assert_eq!(st, StatusCode::OK);
-    // §3.4.6：模型登记或更新推送 reference_vocabularies.changed，unknown 词条改了分类时加 terms.changed
+    // 模型登记或更新推送 reference_vocabularies.changed，unknown 词条改了分类时加 terms.changed
     let seen = until_issues(&mut ev).await;
     assert!(
         has(&seen, "reference_vocabularies.changed") && has(&seen, "terms.changed"),

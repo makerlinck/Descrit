@@ -1,4 +1,4 @@
-//! M3 的性能测量（plans/M3-datasets.md §3.5 B11 ①–⑧）：`dev-seed --count 100000 --baselines --review --datasets`
+//! M3 的性能测量：`dev-seed --count 100000 --baselines --review --datasets`
 //! 的数据（10 万资源；「seed · 全部资源」数据集以全部 active 资源为成员，「booru tags · 通用」目标）。
 //!
 //! 默认不运行：
@@ -419,7 +419,7 @@ async fn m3_latency_100k() {
         })
         .await,
     );
-    // ⑥ 两次 10 万成员构建的对比。第一次请求归并两边并缓存结果（§2.2），之后的摘要与列表页从缓存得出：先各计一次
+    // ⑥ 两次 10 万成员构建的对比。第一次请求归并两边并缓存结果，之后的摘要与列表页从缓存得出：先各计一次
     // 没有缓存时的耗时（摘要；反过来的一对的列表，由列表请求自己归并）
     let compare = format!("/api/builds/{b2_id}/compare");
     let b1_id = b1["build_id"].as_str().unwrap().to_string();
@@ -472,7 +472,7 @@ async fn m3_latency_100k() {
         )
         .await,
     );
-    print("B11 ③–⑥（release，loopback HTTP）", &stats);
+    print("③–⑥（release，loopback HTTP）", &stats);
 
     // ⑦ 导出 1 万张图：服务器目录与 zip 流，与 cp -r 同一量级
     let kb: usize = std::env::var("DESCRIT_PERF_M3_FILE_KB")
@@ -532,7 +532,7 @@ async fn m3_latency_100k() {
         .unwrap();
     assert!(st.success());
     let cp_time = t.elapsed();
-    // 落盘的复制（目录导出每一步写完时落盘，评审第 9 条）
+    // 落盘的复制（目录导出每一步写完时落盘）
     let cp_sync_dir = root.join("cp-sync");
     let t = Instant::now();
     let st = std::process::Command::new("cp")
@@ -586,7 +586,7 @@ async fn m3_latency_100k() {
     std::fs::remove_dir_all(&cp_sync_dir).unwrap();
     std::fs::remove_dir_all(&export_dir).unwrap();
 
-    // ② 强制重编译、缓存中已有这些指纹（联调发现：替换被引用的缓存行时外键检查扫描整张产物表，§10）：要求同冷缓存
+    // ② 强制重编译、缓存中已有这些指纹（联调发现：替换被引用的缓存行时外键检查扫描整张产物表）：要求同冷缓存
     let (_, forced, bf) = timed_build(s, &ds, json!({"label": "forced", "force": true})).await;
     println!(
         "\n② 强制重编译（缓存已有）{:.1} s（stats {}）",

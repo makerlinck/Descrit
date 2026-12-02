@@ -1,8 +1,8 @@
-//! M2b 契约测试（WP-D）：「统一资源库中的词条记录」的两个接口，契约声明的全部状态码都被请求到，响应体按契约
+//! M2b 契约测试：「统一资源库中的词条记录」的两个接口，契约声明的全部状态码都被请求到，响应体按契约
 //! schema 校验（401 由 contract.rs 的 `every_protected_operation_requires_auth` 覆盖），`term_unify` 任务的 Job、
-//! `TermUnifyResult` 与任务项；以及真实 SQLite 上的场景（B8 的统一部分）：预览的计数、各状态的改写（状态与
+//! `TermUnifyResult` 与任务项；以及真实 SQLite 上的场景：预览的计数、各状态的改写（状态与
 //! protected 不变、action term_unify、重复去重、条目同样处理）、deprecate_others、不算事后缺陷、open 批次成员的
-//! 入批修订更新（之后仍能升级、仍记 pass）、同组并发 409、中途重启续跑不重复修订；事件（B11）：提交时
+//! 入批修订更新（之后仍能升级、仍记 pass）、同组并发 409、中途重启续跑不重复修订；事件：提交时
 //! terms.changed，改写按批推送 baseline / assets / review_batches.changed，升级 / 撤销 / 统一任务同一任务至多
 //! 每个间隔一条。
 
@@ -478,7 +478,7 @@ async fn unify_every_status() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// B8 的统一部分（真实 SQLite）：预览的计数（按状态拆分、回收站单独计数、去重后的总数、open 批次的成员数）；统一
+/// 统一资源库中的词条记录（真实 SQLite）：预览的计数（按状态拆分、回收站单独计数、去重后的总数、open 批次的成员数）；统一
 /// 任务改写未保护的草稿、protected 的草稿、verified、sampled 与回收站中的基准：状态与 protected 不变、action
 /// term_unify、actor human、重复时保留靠前的位置、条目同样处理、tags_preview 随之更新；deprecate_others；被改写
 /// 掉的词条留在词表与组中（usage 为 0）、unknown_terms 自动解决；不处理提议、不算事后缺陷；open 批次成员的入批修订
@@ -896,7 +896,7 @@ fn min_gap(times: &[Instant]) -> Option<Duration> {
     times.windows(2).map(|w| w[1] - w[0]).min()
 }
 
-/// B11：升级、撤销与统一任务中产生的带 ID 列表的事件（baseline / assets / review_batches.changed）按批合并，同一
+/// 升级、撤销与统一任务中产生的带 ID 列表的事件（baseline / assets / review_batches.changed）按批合并，同一
 /// 任务至多每个间隔一条（这里 400 ms）；合并后的 baseline.changed 覆盖任务改写的全部资源。
 #[tokio::test]
 async fn job_events_are_merged_per_interval_on_sqlite() {
@@ -1026,7 +1026,7 @@ async fn job_events_are_merged_per_interval_on_sqlite() {
     assert_counts_consistent(&data_dir);
 }
 
-/// 契约 `63e3fe3`（评审修复 9）：只有 open 批次成员的入批修订随统一更新。统一任务在批次决定之后、升级任务处理之前
+/// 契约 `63e3fe3`：只有 open 批次成员的入批修订随统一更新。统一任务在批次决定之后、升级任务处理之前
 /// 改写基准时，未抽中成员的入批修订不更新，升级时按修订变化跳过（不升级、没有 batch_pass 修订）。
 #[tokio::test]
 async fn unify_between_decide_and_promotion_on_sqlite() {

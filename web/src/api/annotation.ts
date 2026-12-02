@@ -87,7 +87,7 @@ export function useProposals(id: string | null) {
   return useQuery({ ...proposalsQuery(id ?? ""), enabled: id !== null });
 }
 
-/** 预取（胶片条前后各一张，plan §4.4） */
+/** 预取（胶片条前后各一张） */
 export function prefetchAnnotation(qc: QueryClient, id: string) {
   void qc.prefetchQuery(baselineQuery(qc, id));
   void qc.prefetchQuery(proposalsQuery(id));

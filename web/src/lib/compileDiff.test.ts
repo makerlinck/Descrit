@@ -1,4 +1,4 @@
-// CompileTrace → diff 片段（F2「diff 片段（每种去向）」）。
+// CompileTrace → diff 片段。
 import { describe, expect, it } from "vitest";
 import type { CompileTrace, TraceTag } from "../api/types";
 import { itemSegments, outputTokens, segmentCounts, traceSegments } from "./compileDiff";

@@ -246,7 +246,7 @@ fn normalize_names(
     Ok(out)
 }
 
-/// 规范化并校验提交的内容（M2a 计划 §3.5.2）。`aliases` 为「别名 → 词条名」，至少包含
+/// 规范化并校验提交的内容。`aliases` 为「别名 → 词条名」，至少包含
 /// [`content_names`] 中是别名的那些名称。任何一条不满足时返回 `DomainError::InvalidAt`，`path` 指向出错的字段。
 pub fn normalize_content(
     content: &BaselineContent,
@@ -443,7 +443,7 @@ pub fn auto_fill_allowed(state: ReviewState, protected: bool) -> bool {
     state == ReviewState::Empty || (state == ReviewState::Draft && !protected)
 }
 
-/// 审核状态机（M2a 计划 §3.5.3）。`empty` 为规范化之后的内容是否为空。
+/// 审核状态机。`empty` 为规范化之后的内容是否为空。
 /// 自动填充只能作用于 empty 或未保护的 draft，否则为冲突。
 pub fn transition(
     kind: CommitKind,

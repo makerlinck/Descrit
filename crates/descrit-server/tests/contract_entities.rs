@@ -1,5 +1,5 @@
-//! M2b 契约测试（WP-B）：实体的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
-//! contract.rs 的 `every_protected_operation_requires_auth` 覆盖）；以及真实 SQLite 上的 B5：kind 与分类的对应、
+//! M2b 契约测试：实体的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
+//! contract.rs 的 `every_protected_operation_requires_auth` 覆盖）；以及真实 SQLite 上的 kind 与分类的对应、
 //! 已关联到其它实体、改已关联词条的分类、固有属性不得含身份词条、删除后词条与基准不变、asset_count、
 //! Term.entity 与 TermMatch.entity、等价与实体的双向检查、事件。
 
@@ -98,7 +98,7 @@ fn entity_changed(e: &[Value]) -> bool {
         && e.iter().any(|e| e["type"] == "terms.changed")
 }
 
-/// 实体接口的每个状态码，以及 B5 的各条规则（真实 SQLite）。
+/// 实体接口的每个状态码，以及实体的各条规则（真实 SQLite）。
 #[tokio::test]
 async fn entities_every_status() {
     let mut server = TestServer::start().await;
@@ -384,7 +384,7 @@ async fn entities_every_status() {
                    "b": {"kind": "library", "term_id": alice_alt}}),
         )
         .await;
-    assert_eq!(st, StatusCode::CONFLICT, "记录等价的方向（WP-A2）");
+    assert_eq!(st, StatusCode::CONFLICT, "记录等价的方向");
 
     // deleteEntity 204：解除关联、删除固有属性；词条与基准不变；404
     let before: Vec<Value> = {

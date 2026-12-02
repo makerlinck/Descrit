@@ -1,4 +1,4 @@
-// 构建与产物的组件测试（F2）：新建构建（目标多选、强制）；补编译；产物表的筛选；修补的写入、rebase、丢弃；
+// 构建与产物的组件测试：新建构建（目标多选、强制）；补编译；产物表的筛选；修补的写入、rebase、丢弃；
 // 「与上一次对比」；导出表单（根目录、相对路径、参数）与 zip 链接；patch_stale 问题行。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

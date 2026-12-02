@@ -159,7 +159,7 @@ pub struct PatchRecord {
     pub asset: AssetId,
     /// 写入或 rebase 时所基于的运行；运行被删除后为 None
     pub run: Option<RunId>,
-    /// 基线运行所属构建的 seq（运行被删除后仍保留）：修补只应用于所属构建 seq 不小于它的运行（§8.1 第 20 条）
+    /// 基线运行所属构建的 seq（运行被删除后仍保留）：修补只应用于所属构建 seq 不小于它的运行
     pub base_seq: u64,
     pub base_fingerprint: String,
     pub content_hash: String,
@@ -330,7 +330,7 @@ pub trait DatasetTx {
         asset: &AssetId,
     ) -> StoreResult<Vec<OutputRecord>>;
     /// 该目标对该资源最近一次的运行：所属构建 seq 最大、产生了非跳过产物的运行（每个构建中一个目标至多一次运行；
-    /// 补编译到较早构建上的运行不会成为最近一次，§8.1 第 20 条），以及其中的指纹。
+    /// 补编译到较早构建上的运行不会成为最近一次），以及其中的指纹。
     fn latest_output(
         &mut self,
         target: TargetId,
@@ -352,14 +352,14 @@ pub trait DatasetTx {
     fn delete_patch(&mut self, target: TargetId, asset: &AssetId) -> StoreResult<bool>;
     /// 目标的全部修补。
     fn patches_of(&mut self, target: TargetId) -> StoreResult<Vec<PatchRecord>>;
-    /// 删除该资源在全部目标上的修补（资源被清除时，§8.1 第 22 条），回收不再被引用的修补文本（已应用的仍被产物
+    /// 删除该资源在全部目标上的修补（资源被清除时），回收不再被引用的修补文本（已应用的仍被产物
     /// 引用）。返回删除的修补的主题。
     fn delete_patches_of_asset(&mut self, asset: &AssetId) -> StoreResult<PatchSubjects>;
 
     // ---------- 导出记录 ----------
     fn insert_export(&mut self, e: &ExportRecord) -> StoreResult<()>;
     fn export(&mut self, id: ExportId) -> StoreResult<Option<ExportRecord>>;
-    /// queued / running 的导出记录的 ID 与路径（同一目录的并发导出的检查，§8.1 第 25 条）。
+    /// queued / running 的导出记录的 ID 与路径（同一目录的并发导出的检查）。
     fn active_exports(&mut self) -> StoreResult<Vec<(ExportId, String)>>;
     /// 任务中已完成、记了资源的项的资源（导出任务中为已导出的产物：metadata.jsonl 只列出它们）。
     fn done_item_assets(&mut self, job: JobId) -> StoreResult<BTreeSet<AssetId>>;

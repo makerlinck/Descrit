@@ -1,7 +1,7 @@
-//! 编译任务、指纹与预览（plans/M3-datasets.md §3.4.4–§3.4.7）。
+//! 编译任务、指纹与预览。
 //!
 //! 管线本身是 domain 的纯函数（`descrit_domain::compile`）；这里负责：读取冻结的修订与词表、计算输入指纹、查与
-//! 写输出缓存、写产物与运行统计、按修补决定产物（§3.4.8），以及任务的逐项执行。
+//! 写输出缓存、写产物与运行统计、按修补决定产物，以及任务的逐项执行。
 //!
 //! **词条事实**：编译任务每次开始执行（首次与续跑：调度器取到任务时清掉上一次的）时读取一次词表，得到
 //! [`RunState`]，之后整个执行期间不变。同一任务中途重启时，剩余的项按重启后读到的事实编译。
@@ -41,7 +41,7 @@ pub(crate) struct RunState {
     pub facts: FactTable,
     /// 指纹中运行级的部分（规范 JSON，构造时算好）
     prefix: FingerprintPrefix,
-    /// 配置会读到的词条事实字段（指纹中每个名称的事实只含这些，§8.1 第 19 条）
+    /// 配置会读到的词条事实字段（指纹中每个名称的事实只含这些）
     fields: FactFields,
     /// 名称 → 它的词条事实（投影）的规范 JSON（用到时算一次；同一次执行中不变）
     fact_json: std::sync::Mutex<std::collections::HashMap<String, Arc<str>>>,
@@ -99,14 +99,14 @@ impl RunState {
         }
     }
 
-    /// 输入指纹（§3.4.5，另加 `review` 与 `asset`，见 [`FingerprintInput`]）。`facts` 只含文档中出现的名称（不在
+    /// 输入指纹（另加 `review` 与 `asset`，见 [`FingerprintInput`]）。`facts` 只含文档中出现的名称（不在
     /// 资源库中的名称为 null）。
     ///
     /// 与 [`fingerprint`] 得到同样的规范 JSON（测试核对），但运行级的部分与每个名称的事实只序列化一次：逐项按
     /// `serde_json::Value` 构造再规范化时，25 个名称的文档要约 130 µs，是编译任务每项开销的大头。
     pub(crate) fn fingerprint(&self, item: &CompileInput<'_>) -> String {
         // 准入未通过：管线只读准入的配置、审核状态与文档（分级、必需字段），不读词条事实、规则、绑定与种子；指纹也
-        // 只含这些（联调发现：实体的固有属性变化时，被跳过的草稿的指纹也变了，§10）
+        // 只含这些（联调发现：实体的固有属性变化时，被跳过的草稿的指纹也变了）
         if compile::admit(&self.config.admission, item.review_state, item.content).is_err() {
             return self.prefix.admission_fingerprint(
                 item.content_hash,
@@ -160,7 +160,7 @@ pub(crate) struct CompileInput<'a> {
     pub content: &'a BaselineContent,
 }
 
-/// 指纹中除词条事实之外的成分。在计划 §3.4.5 的公式之外另有两项（编译读到它们，缺少时缓存会给出错误的结果）：
+/// 指纹中除词条事实之外的成分。在指纹公式之外另有两项（编译读到它们，缺少时缓存会给出错误的结果）：
 /// - `review`：编译读到的审核状态（[`compile::review_input`]），准入与 `unannotated` / `unreviewed` 警告取决于它；
 /// - `asset`：shuffle 时的 asset_id（排序键含 asset_id），其它排序为 null，内容相同的资源共享缓存。
 #[cfg(test)]
@@ -351,7 +351,7 @@ pub(crate) fn compile_cached(
     Ok(Ok((entry, compiled.trace, false)))
 }
 
-/// 修补对产物的作用（§3.4.8）：有修补且指纹等于 base_fingerprint → patched（修补文本）；不同 → 编译结果、stale。
+/// 修补对产物的作用：有修补且指纹等于 base_fingerprint → patched（修补文本）；不同 → 编译结果、stale。
 /// 资源被跳过时不涉及修补。
 pub(crate) fn apply_patch(output: &mut OutputRecord, patch: Option<&PatchRecord>) {
     if output.status == OutputStatus::Skipped {
@@ -446,7 +446,7 @@ impl App {
             .run(run_id)?
             .ok_or_else(|| AppError::NotFound(format!("run {run_id}")))?;
         // 键为快照内的位置（seq 从 0 起连续，与 snapshot_titles 的顺序相同）：比 asset_id 短得多，10 万项的任务
-        // 项表与它的索引因此小一半以上（plans/M3-datasets.md B11 ⑧）；资源记在任务项的 asset_id 上
+        // 项表与它的索引因此小一半以上；资源记在任务项的 asset_id 上
         Ok(tx
             .snapshot_titles(run.snapshot)?
             .into_iter()
@@ -567,7 +567,7 @@ impl App {
             patch_hash: None,
             cache_hit: hit,
         };
-        // 修补只应用于所属构建不早于其基线运行所属构建的运行（之后才补编译或重试的较早构建不应用，§8.1 第 20 条）
+        // 修补只应用于所属构建不早于其基线运行所属构建的运行（之后才补编译或重试的较早构建不应用）
         let patch = if output.status == OutputStatus::Skipped {
             None
         } else {
@@ -1040,7 +1040,7 @@ mod tests {
         );
     }
 
-    /// 准入未通过的资源的指纹（联调后的修复，§10）：只含准入的配置、审核状态的类别与文档；与 profile 的其它部分、
+    /// 准入未通过的资源的指纹（联调后的修复）：只含准入的配置、审核状态的类别与文档；与 profile 的其它部分、
     /// 绑定、规则中的词条、种子无关（测试向量由 Python 计算）。
     #[test]
     fn admission_skip_fingerprint_vector() {

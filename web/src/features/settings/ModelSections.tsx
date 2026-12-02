@@ -1,7 +1,7 @@
-// 设置弹窗的 M2a 分区（plan §4.3「设置弹窗」）：
+// 设置弹窗的 M2a 分区：
 // - 审核：「确认后跳到下一张」开关（advance_after_confirm，只保存在浏览器本地）；
 // - 模型：推理运行库、模型表格（状态、sha256、输入尺寸、标签数、默认阈值、词表、是否已加载）、
-//   每行「测试」、重新扫描与模型目录（带复制）；状态用中性 ✓ / 红色 ✕，成功不用绿色（design/ui-v1 NOTES）；
+//   每行「测试」、重新扫描与模型目录（带复制）；状态用中性 ✓ / 红色 ✕，成功不用绿色（design/ui-v1）；
 // - 自动填充来源：tags、rating 两行，选项为 /api/annotators 中支持该类型的提供方加「无」。
 import { Check, RefreshCw, X } from "lucide-react";
 import { Fragment, useState } from "react";

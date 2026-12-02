@@ -121,7 +121,7 @@ fn run_of(h: &Harness, build: descrit_domain::BuildId) -> crate::RunRecord {
         .unwrap()
 }
 
-/// 中途重启后续跑（B6）：每步 1 000 个快照条目；第一步之后改了词表（tag 的分类改为 meta）再「重启」——续跑时重新读取
+/// 中途重启后续跑：每步 1 000 个快照条目；第一步之后改了词表（tag 的分类改为 meta）再「重启」——续跑时重新读取
 /// 词表，剩余的项按新的事实编译，已处理的项不重复；运行的统计与产物一致。
 #[test]
 fn compile_resumes_with_the_vocabulary_read_at_each_execution() {
@@ -184,7 +184,7 @@ fn compile_resumes_with_the_vocabulary_read_at_each_execution() {
     assert_eq!(s.jobs[&job].status, JobStatus::Done);
 }
 
-/// 取消（B6）：运行随之为 cancelled、已处理的项保留；重试时跳过的项重新置为 pending，继续处理剩余的项。
+/// 取消：运行随之为 cancelled、已处理的项保留；重试时跳过的项重新置为 pending，继续处理剩余的项。
 #[test]
 fn cancelled_compile_jobs_resume_on_retry() {
     let h = Harness::new();
@@ -227,11 +227,11 @@ fn cancelled_compile_jobs_resume_on_retry() {
     );
 }
 
-/// C1 断言失败是实现错误：该项记为失败（internal，不可重试），不写产物（B3）。
+/// C1 断言失败是实现错误：该项记为失败（internal，不可重试），不写产物。
 ///
 /// 不经 `compile_item` 的真实失败路径：管线在构造上满足 C1（保留的词条与条目都取自基准，`check_subset` 不可能
 /// 失败），要触发它只能给 domain 加只为测试存在的注入点，所以这里核对失败如何分类；`compile_item` 中对
-/// `Err(CompileError)` 的处理只有「计入 failed、返回 Failed(Internal)、不写产物」三行（评审的建议，记在实现记录中）。
+/// `Err(CompileError)` 的处理只有「计入 failed、返回 Failed(Internal)、不写产物」三行（评审的建议）。
 #[test]
 fn c1_failures_are_failed_items() {
     let e = CompileError::SubsetViolated("tag z is not in the baseline".into());
@@ -250,7 +250,7 @@ fn c1_failures_are_failed_items() {
     ));
 }
 
-/// 构建（B5）：没有目标、归档、没有 active 成员、目标有问题时 409（问题带 target_id 与 problems），不创建任何东西；
+/// 构建：没有目标、归档、没有 active 成员、目标有问题时 409（问题带 target_id 与 problems），不创建任何东西；
 /// seq 递增不复用；补编译每个目标一次。
 #[test]
 fn build_rules() {
@@ -360,7 +360,7 @@ fn build_rules() {
     );
 }
 
-/// 导出任务中途重启后续跑（B9）：每步 100 项；第一步之后「重启」，续跑时已写过的文件被覆盖，计数不重复；
+/// 导出任务中途重启后续跑：每步 100 项；第一步之后「重启」，续跑时已写过的文件被覆盖，计数不重复；
 /// jsonl 的 metadata.jsonl 在最后一项写出，含全部产物。
 #[test]
 fn export_jobs_resume_without_double_counting() {
@@ -539,7 +539,7 @@ fn export_progress_only_pushes_job_events() {
             .filter(|e| matches!(e, Event::DatasetsChanged(_)))
             .count()
     };
-    // 任务被取到：导出记录 queued → running，推送 datasets.changed（评审第 8 条）
+    // 任务被取到：导出记录 queued → running，推送 datasets.changed
     let before = h.events().len();
     h.app.claim_next_job(CPU).unwrap();
     assert_eq!(h.state().m3.exports[&export].status, RunStatus::Running);
@@ -592,7 +592,7 @@ fn export_progress_only_pushes_job_events() {
     assert!(h.events()[before..].contains(&Event::ProfilesChanged(vec![other])));
 }
 
-/// 事件中的 ID 列表（B10）：`datasets.changed` 去重、没有时不推送、超过 100 个时为空数组（整体刷新）；`builds.changed`
+/// 事件中的 ID 列表：`datasets.changed` 去重、没有时不推送、超过 100 个时为空数组（整体刷新）；`builds.changed`
 /// 与 `profiles.changed` 每条至多 100 个。
 #[test]
 fn event_id_lists() {
@@ -625,7 +625,7 @@ fn event_id_lists() {
     assert_eq!(profiles.len(), 2);
 }
 
-/// 指纹取语义投影（§8.1 第 19 条，回归）：改规则名、参数说明、加一条未启用的规则只产生新版本，下一次构建全部命中
+/// 指纹取语义投影（回归）：改规则名、参数说明、加一条未启用的规则只产生新版本，下一次构建全部命中
 /// 缓存；改一个配置不读的词条字段（没有分类规则、也不按分类排序时的分类）同样命中；改为按分类排序后不再命中。
 #[test]
 fn fingerprints_use_the_semantic_projection() {
@@ -681,7 +681,7 @@ fn fingerprints_use_the_semantic_projection() {
     assert_eq!(build(&h).cache_hits, 2, "新的指纹");
 }
 
-/// 「最近一次的运行」按构建顺序（§8.1 第 20 条，评审第 6 条的回归）：补编译到较早构建上的运行即使创建得更晚也不是
+/// 「最近一次的运行」按构建顺序（回归）：补编译到较早构建上的运行即使创建得更晚也不是
 /// 最近一次；修补只应用于所属构建不早于基线运行所属构建的运行（较早的构建之后补编译或重试时不应用）。
 #[test]
 fn latest_run_and_patches_follow_build_order() {
@@ -771,8 +771,8 @@ fn latest_run_and_patches_follow_build_order() {
     assert_eq!(output_of(&r4, &assets[0]).status, OutputStatus::Patched);
 }
 
-/// 丢弃修补（§8.1 第 21 条）：最近一次的运行中的产物回到编译结果，更早的运行中应用过它的产物保持历史；同一运行上
-/// 再次写入修补时旧的修补文本被回收（评审第 1 条），历史中仍引用的文本保留。
+/// 丢弃修补：最近一次的运行中的产物回到编译结果，更早的运行中应用过它的产物保持历史；同一运行上
+/// 再次写入修补时旧的修补文本被回收，历史中仍引用的文本保留。
 #[test]
 fn delete_patch_reverts_the_latest_run_and_texts_are_collected() {
     let h = Harness::new();
@@ -824,7 +824,7 @@ fn delete_patch_reverts_the_latest_run_and_texts_are_collected() {
     assert!(h.state().m3.patches.is_empty());
 }
 
-/// shuffle 而 shuffle_seed 为 null 时种子取 target_id（§8.1 第 23 条）：各次构建的顺序相同，第二次构建全部命中缓存。
+/// shuffle 而 shuffle_seed 为 null 时种子取 target_id：各次构建的顺序相同，第二次构建全部命中缓存。
 #[test]
 fn shuffle_without_a_seed_uses_the_target_id() {
     let h = Harness::new();
@@ -858,7 +858,7 @@ fn shuffle_without_a_seed_uses_the_target_id() {
     assert_eq!(r2.stats.cache_hits, 2, "同样的顺序，全部命中");
 }
 
-/// 编译运行或导出记录被删除后重试任务：409（契约 0e865cf，评审第 7 条）。
+/// 编译运行或导出记录被删除后重试任务：409（契约 0e865cf）。
 #[test]
 fn retrying_jobs_of_deleted_subjects_conflicts() {
     let h = Harness::new();
@@ -890,7 +890,7 @@ fn compiled_run(h: &Harness, n: usize) -> (Vec<AssetId>, descrit_domain::RunId) 
     (assets, run_of(h, build).id)
 }
 
-/// 同一目录的并发导出（§8.1 第 25 条，评审第 1 条）：与 queued / running 的导出路径相同、互为上下级时 409
+/// 同一目录的并发导出：与 queued / running 的导出路径相同、互为上下级时 409
 /// （details.export_id）；无关的路径与已完成的导出目录之内的新子目录可以。
 #[test]
 fn concurrent_exports_into_overlapping_directories_conflict() {
@@ -914,7 +914,7 @@ fn concurrent_exports_into_overlapping_directories_conflict() {
         .expect("已完成的导出目录之内另建子目录");
 }
 
-/// 任务开始执行时再检查目录（§8.1 第 25 条）：期间出现了别的文件时任务失败；失败与取消时删除本次导出的临时文件。
+/// 任务开始执行时再检查目录：期间出现了别的文件时任务失败；失败与取消时删除本次导出的临时文件。
 #[test]
 fn export_jobs_recheck_the_directory_and_clean_up_temps() {
     let h = Harness::new();
@@ -942,8 +942,8 @@ fn export_jobs_recheck_the_directory_and_clean_up_temps() {
     assert!(files.contains_key(&std::path::PathBuf::from("/exports/late/foreign.txt")));
 }
 
-/// 不给出不完整的结果（§8.1 第 24 条）：未清除的资源的文件读不到时导出任务中为失败项（metadata.jsonl 不列出它，
-/// 评审第 10 条），zip 流中止；生成途中运行被删除时 zip 中止（评审第 2 条）；已清除的资源照常跳过。
+/// 不给出不完整的结果：未清除的资源的文件读不到时导出任务中为失败项（metadata.jsonl 不列出它），
+/// zip 流中止；生成途中运行被删除时 zip 中止；已清除的资源照常跳过。
 #[test]
 fn exports_and_zips_are_never_silently_incomplete() {
     let h = Harness::new();
@@ -1163,7 +1163,7 @@ fn cancelling_a_recovered_export_removes_its_temps() {
     assert!(!h.exports.0.lock().unwrap().contains_key(&temp));
 }
 
-/// 准入未通过的产物的指纹不含词条事实（联调后的修复，§10）：词条的分类改变后，被跳过的草稿的指纹不变、命中缓存；
+/// 准入未通过的产物的指纹不含词条事实（联调后的修复）：词条的分类改变后，被跳过的草稿的指纹不变、命中缓存；
 /// 通过准入的资源的指纹随之改变。
 #[test]
 fn admission_skipped_fingerprints_ignore_term_facts() {

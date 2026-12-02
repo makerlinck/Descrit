@@ -1,4 +1,4 @@
-// 词表（S9，plan §4.3）：「词条」「参考词库」「实体」三个页签（地址栏 tab）。名称一律原样显示，
+// 词表（S9）：「词条」「参考词库」「实体」三个页签（地址栏 tab）。名称一律原样显示，
 // 不受「下划线显示为空格」影响。
 import { useSearchParams } from "react-router";
 import s from "../../components/page.module.css";

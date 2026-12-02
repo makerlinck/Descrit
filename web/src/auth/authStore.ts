@@ -1,4 +1,4 @@
-// 会话状态：遇到 401 时锁定，显示解锁对话框（plan §4.3 鉴权）。
+// 会话状态：遇到 401 时锁定，显示解锁对话框。
 import { useSyncExternalStore } from "react";
 
 export type AuthState = "ok" | "locked";

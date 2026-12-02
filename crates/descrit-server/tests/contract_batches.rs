@@ -1,8 +1,8 @@
-//! M2b 契约测试（WP-C）：抽检批次的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
+//! M2b 契约测试：抽检批次的每个接口，契约声明的全部状态码都被请求到，响应体按契约 schema 校验（401 由
 //! contract.rs 的 `every_protected_operation_requires_auth` 覆盖），两种任务（review_promote、review_revoke）的
-//! Job 与结果；以及真实 SQLite 上的场景（B3）：入批条件与确定性抽样、按动作的结论、decidable 与 excluded、提前
+//! Job 与结果；以及真实 SQLite 上的场景：入批条件与确定性抽样、按动作的结论、decidable 与 excluded、提前
 //! 失败、升级资格与 batch_pass、撤销恢复入批 protected、事后缺陷、取消、`AssetFilter.review_batch`、
-//! `Baseline.review_batch`、事件（B11），以及升级 / 撤销任务中途重启后续跑不重复修订。
+//! `Baseline.review_batch`、事件，以及升级 / 撤销任务中途重启后续跑不重复修订。
 
 mod common;
 
@@ -603,7 +603,7 @@ async fn review_batches_every_status() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// B3 的生命周期（真实 SQLite）：按动作的结论（含内容为空的 verify → fixed、存草稿后回退）、excluded 与提前失败、
+/// 抽检批次的生命周期（真实 SQLite）：按动作的结论（含内容为空的 verify → fixed、存草稿后回退）、excluded 与提前失败、
 /// batch_failed 问题；升级资格（修订变化、状态变化、回收站各一例）、batch_pass 修订、`AssetFilter.review_batch`、
 /// 事后缺陷（每个资源一次、至少 3 个）与 batch_defects、撤销时问题自动解决与入批 protected 的恢复、取消；
 /// 成员进出回收站推送 review_batches.changed。
@@ -1341,7 +1341,7 @@ async fn cancel_job(s: &TestServer, job: &str) -> (StatusCode, Value) {
         .await
 }
 
-/// review_promote 与 review_revoke 不能取消（契约 `cancelJob`，评审修复 3）：排队时 409 `conflict`，任务不变、
+/// review_promote 与 review_revoke 不能取消（契约 `cancelJob`）：排队时 409 `conflict`，任务不变、
 /// 之后照常完成；已结束的同样 409。
 #[tokio::test]
 async fn review_batch_jobs_cannot_be_cancelled() {
@@ -1410,7 +1410,7 @@ async fn purge_and_reimport(s: &TestServer, dir: &str, asset: &String) {
     s.wait_job(job["job_id"].as_str().unwrap()).await;
 }
 
-/// 被清除的资源的成员行脱离资源（评审修复 1）：再导入同一个文件得到同一个 asset_id，旧的成员行不能接到新资源上。
+/// 被清除的资源的成员行脱离资源：再导入同一个文件得到同一个 asset_id，旧的成员行不能接到新资源上。
 /// - 抽中、pending 的成员：再导入后不在 open 批次中（可以加入新批次），verify 不在旧批次上记录结论，旧批次的
 ///   excluded 仍为 1，重启时启动检查通过；
 /// - 未抽中的成员：再导入并自动填充回入批修订后，批次通过时不被升级（skipped），仍是草稿、没有 batch_pass 修订。
@@ -1677,7 +1677,7 @@ async fn batch_jobs_resume_after_restart_without_duplicate_revisions() {
     assert_counts_consistent(&data_dir);
 }
 
-/// 评审修复 8：升级期间的事后缺陷按当时的 promoted 判断，升级任务完成时按最终的 promoted 重新判断 batch_defects。
+/// 升级期间的事后缺陷按当时的 promoted 判断，升级任务完成时按最终的 promoted 重新判断 batch_defects。
 /// 第一步（500 个成员）之后改 3 个：3 / 500 > 0.005 打开问题；任务完成后 3 / 全部 ≤ 0.005，问题自动解决（system）。
 /// 事件在 app 的同名测试中核对（这里任务在重启时就开始执行，来不及先连上事件）。
 #[tokio::test]

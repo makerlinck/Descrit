@@ -1042,7 +1042,7 @@ impl DatasetTx for SqliteTx<'_> {
     }
 
     /// 不用 `INSERT OR REPLACE`：REPLACE 先删除旧行，`outputs.input_fingerprint` 引用这张表，删除时外键检查要扫描整张
-    /// 产物表（没有、也不需要这一列的索引）；缓存已有的强制重编译因此每项要扫描 20 万行（联调发现，§10）。同一指纹的
+    /// 产物表（没有、也不需要这一列的索引）；缓存已有的强制重编译因此每项要扫描 20 万行（联调发现）。同一指纹的
     /// 结果相同，内容不变时什么也不写。
     fn put_cache_entry(&mut self, e: &CacheEntry) -> StoreResult<()> {
         exec(

@@ -1,4 +1,4 @@
-// 问题队列（M2b，plan §3.4.2）：每个主题至多一个 current 问题；自动问题随条件打开与解决，
+// 问题队列（M2b）：每个主题至多一个 current 问题；自动问题随条件打开与解决，
 // dismissed 的问题在条件消失后保持 dismissed（current 置 0），条件再次出现时开新问题。
 // 这里只管存储与生命周期；条件由 MockDb 判断后调用 sync。
 import type { IssueKind, IssueKindCounts, IssueSelection, IssueStatus } from "../api/types";

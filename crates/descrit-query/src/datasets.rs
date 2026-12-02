@@ -463,7 +463,7 @@ fn build_by_id(conn: &Connection, id: &str) -> QueryResult<Option<BuildView>> {
 }
 
 /// 目标对资源最近一次的运行：所属构建 seq 最大、产生了非 skipped 产物的运行（与 app 的 `DatasetTx::latest_output` 同一
-/// 定义：PatchStaleIssue.run、OutputDetail.latest_run 与修补写入的 409 都用它，§8.1 第 20 条）。
+/// 定义：PatchStaleIssue.run、OutputDetail.latest_run 与修补写入的 409 都用它）。
 fn latest_run(conn: &Connection, target: &str, asset: &str) -> QueryResult<Option<PatchRunRef>> {
     let run: Option<(String, String, i64)> = conn
         .prepare_cached(

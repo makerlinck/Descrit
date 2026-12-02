@@ -1,4 +1,4 @@
-// bbox 几何（plan §4.4「坐标换算」）：屏幕 ↔ abs_centralized、限制在图内、8 个手柄、最小尺寸、
+// bbox 几何：屏幕 ↔ abs_centralized、限制在图内、8 个手柄、最小尺寸、
 // border / style 整图、新条目的 id。
 import { describe, expect, it } from "vitest";
 import {

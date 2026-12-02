@@ -1,4 +1,4 @@
-// 拖放的纯函数（plan §4.4、F2）：拖动解析为 Selection、放置目标判定、下载文件名与 DownloadURL。
+// 拖放的纯函数：拖动解析为 Selection、放置目标判定、下载文件名与 DownloadURL。
 import { describe, expect, it } from "vitest";
 import {
   ASSET_DRAG_TYPE,

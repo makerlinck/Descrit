@@ -741,7 +741,7 @@ impl Queries {
     }
 
     /// 批量解析名称（调用方已校验并去掉首尾空白）：完全匹配、别名、已启用参考词库中等价的参考词条与同名的
-    /// 参考词条（名称解析的第 1–3 步与新词条分类的依据，§3.4.5）、近似重复。
+    /// 参考词条（名称解析的第 1–3 步与新词条分类的依据）、近似重复。
     pub fn resolve_terms(&self, names: &[String]) -> QueryResult<Vec<TermResolutionItem>> {
         self.with(|conn| {
             let vocabularies = references::vocabularies(conn)?;

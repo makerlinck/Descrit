@@ -1,4 +1,4 @@
-// 词条输入（F2）：自动补全的键盘操作、粘贴逗号分隔的名称整体解析、近似重复对话框的三条路径。
+// 词条输入：自动补全的键盘操作、粘贴逗号分隔的名称整体解析、近似重复对话框的三条路径。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http } from "msw";

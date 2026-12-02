@@ -1,6 +1,6 @@
-// mock 后端的内存数据库。行为按契约与 plan §3.4 实现：游标分页、Selection 展开、集合、回收站、
+// mock 后端的内存数据库。行为按契约实现：游标分页、Selection 展开、集合、回收站、
 // 上传会话与导入任务（逐项处理、去重、来源合并）、清空回收站任务，以及实时事件。
-// M2a（plan §3.5）：词表、基准与修订、提议、标注任务（固定分数表的假 tagger）、模型与设置。
+// M2a：词表、基准与修订、提议、标注任务（固定分数表的假 tagger）、模型与设置。
 // 所有对外返回的结构都用契约生成的类型标注。
 import type {
   AnnotateRequest,
@@ -151,7 +151,7 @@ export interface MockDbOptions {
   /** 是否预置历史任务与集合 */
   seedJobs?: boolean;
   seedCollections?: boolean;
-  /** 合成基准与提议（plan §3.5.11 的比例）；默认开启 */
+  /** 合成基准与提议（比例同 `dev-seed --baselines`）；默认开启 */
   seedBaselines?: boolean;
   /** 推理运行库的状态 */
   modelRuntime?: "available" | "runtime_missing";
@@ -333,7 +333,7 @@ type WorkItem =
   /** M3 的编译与导出任务：一项为一个快照条目，由 DatasetStore 处理 */
   | { kind: "dataset"; key: string; assetId: string };
 
-/** 抽检批次的成员（plan §3.4.1） */
+/** 抽检批次的成员 */
 interface BatchMember {
   assetId: string;
   sampled: boolean;
@@ -1906,7 +1906,7 @@ export class MockDb {
         row.deleted = true;
         this.byId.delete(row.id);
         for (const c of this.collections.values()) c.members.delete(row.id);
-        // 从数据集成员中移除；被快照引用的条目标为已清除（plan §3.4.9）
+        // 从数据集成员中移除；被快照引用的条目标为已清除
         this.datasets.onPurged(row.id);
         // 清空回收站同时删除基准、修订与提议，并减少词条的 usage
         this.terms.adjustUsage(row.baseline.content.tags, []);
@@ -2237,7 +2237,7 @@ export class MockDb {
     ];
   }
 
-  /** 合成基准（plan §3.5.11 的比例）：70% 有基准，draft 40%（八分之一 protected）、verified 30%；10% 有待审提议 */
+  /** 合成基准（比例同 `dev-seed --baselines`）：70% 有基准，draft 40%（八分之一 protected）、verified 30%；10% 有待审提议 */
   private seedBaselines(now: number) {
     const generals = VOCAB_SEEDS.filter(
       (s) => s.category === "general" && !s.traits?.includes("verbatim") && s.name !== "1girl",
@@ -2382,7 +2382,7 @@ export class MockDb {
 
   // ---------- M2b · 参考词库的 fixture 与模型登记 ----------
 
-  /** 模型的标签表登记为参考词库（plan §3.4.4）：默认启用、booru 预设，rating 行不登记 */
+  /** 模型的标签表登记为参考词库：默认启用、booru 预设，rating 行不登记 */
   private registerModelVocabularies(now: number) {
     for (const m of this.models) {
       if (m.tag_count === null || m.reference_vocabulary_id) continue;
@@ -2404,7 +2404,7 @@ export class MockDb {
     }
   }
 
-  /** 两个导入的参考词库：图站导出的 CSV（数字来源分类与次数）与每行一个名称的列表（plan §4.5） */
+  /** 两个导入的参考词库：图站导出的 CSV（数字来源分类与次数）与每行一个名称的列表 */
   private seedReferenceVocabularies(now: number, count: number) {
     const SOURCE: Partial<Record<TermCategory, string>> = {
       general: "0",
@@ -2472,7 +2472,7 @@ export class MockDb {
   }
 
   /**
-   * 等价、弃用与实体的 fixture（plan §4.5）：school_uniform 与 school uniform 及 danbooru 的 school_uniform 等价
+   * 等价、弃用与实体的 fixture：school_uniform 与 school uniform 及 danbooru 的 school_uniform 等价
    * （可以统一）；long_hair 与 danbooru 的 long_hair 等价；Hair_Ornament 已弃用并替代为 hair_ornament，
    * close-up 已弃用没有替代；角色、作品与物件实体各一个
    */
@@ -2650,7 +2650,7 @@ export class MockDb {
     return this.baselineOf(this.requireRow(id));
   }
 
-  /** 人工提交（plan §3.5.3）：乐观锁、规范化与校验、状态表、空操作、提议的接受与拒绝 */
+  /** 人工提交：乐观锁、规范化与校验、状态表、空操作、提议的接受与拒绝 */
   commitBaseline(id: string, body: BaselineCommit): BaselineCommitResult {
     const row = this.requireRow(id);
     if (row.status === "trashed") throw new MockHttpError(409, "conflict", "asset is in trash");
@@ -2785,7 +2785,7 @@ export class MockDb {
     }
     let newTerms = 0;
     for (const t of content.tags) {
-      // 新词条的分类先看本次接受的提议条目所属提供方的参考词库（plan §3.4.5）
+      // 新词条的分类先看本次接受的提议条目所属提供方的参考词库
       const prefer = (row.proposals ?? [])
         .filter(
           (p) =>
@@ -2992,7 +2992,7 @@ export class MockDb {
   }
 
   /**
-   * 按 plan §3.5.4 / §3.5.5 计算某个类型的待审提议并与最近一条比较：
+   * 按提议的规则计算某个类型的待审提议并与最近一条比较：
    * proposed（新建）或 unchanged（没有条目、或与仍 pending 的上一条相同）
    */
   private propose(
@@ -3320,7 +3320,7 @@ export class MockDb {
     return this.snap(jr);
   }
 
-  /** 统一一个资源：其它成员换成代表词条，重复时保留靠前的位置；状态与 protected 不变（plan §3.4.4） */
+  /** 统一一个资源：其它成员换成代表词条，重复时保留靠前的位置；状态与 protected 不变 */
   private unifyItem(j: JobRow, item: JobItem, id: string, changed: string[]) {
     const u = j.unify;
     const row = this.byId.get(id);
@@ -3443,7 +3443,7 @@ export class MockDb {
     return this.issues.isOpen("pending_proposals", row.id) ? 1 : 0;
   }
 
-  /** pending_proposals 的条件：active ∧ verified / sampled ∧ 有 pending 提议（plan §3.4.2） */
+  /** pending_proposals 的条件：active ∧ verified / sampled ∧ 有 pending 提议 */
   private syncAssetIssues(rows: readonly AssetRow[]) {
     const now = Date.now();
     const changed: string[] = [];
@@ -3893,7 +3893,7 @@ export class MockDb {
     return v;
   }
 
-  /** 选择中可以入批的资源与三类跳过（plan §3.4.1） */
+  /** 选择中可以入批的资源与三类跳过 */
   private batchEligibility(selection: Selection) {
     const rows = this.expand(selection);
     const skipped = { state: 0, in_open_batch: 0, inactive: 0 };
@@ -4158,7 +4158,7 @@ export class MockDb {
     return job.job_id;
   }
 
-  /** 升级或撤销一个成员（plan §3.4.1） */
+  /** 升级或撤销一个成员 */
   private batchItem(j: JobRow, item: JobItem, id: string, changed: string[]) {
     const st = j.batch;
     const b = st ? this.batches.get(st.batchId) : undefined;
@@ -4265,7 +4265,7 @@ export class MockDb {
   }
 
   /**
-   * 人工提交的批次结论与事后缺陷（plan §3.4.1），在写入新修订之后调用：
+   * 人工提交的批次结论与事后缺陷，在写入新修订之后调用：
    * 抽中、pending 的成员：结果为 verified 时按内容与入批时比较记 pass / fixed，clear 记 fixed，存草稿不记；
    * sampled 资源的内容被人工改变：记一次事后缺陷
    */
@@ -4609,7 +4609,7 @@ export class MockDb {
     }
     if (applied.length > 0) {
       this.historyOf(row);
-      // 只有自动填充写进基准的名称才新建词条（分类取自模型的参考词库，plan §3.4.5）
+      // 只有自动填充写进基准的名称才新建词条（分类取自模型的参考词库）
       const vocab = this.modelVocab(a.runs[0]?.modelId ?? "");
       for (const t of next.tags) {
         if (!this.terms.resolveRow(t)) {

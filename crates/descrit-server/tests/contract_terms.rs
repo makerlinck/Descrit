@@ -1,4 +1,4 @@
-//! M2b 契约测试（WP-A2）：词条（弃用与替代、镜像、浏览与补全的新参数）与等价关系的每个接口，契约声明的全部
+//! M2b 契约测试：词条（弃用与替代、镜像、浏览与补全的新参数）与等价关系的每个接口，契约声明的全部
 //! 状态码都被请求到，响应体按契约 schema 校验（401 由 contract.rs 的 `every_protected_operation_requires_auth`
 //! 覆盖）；以及真实 SQLite 上的场景：筛选按等价类展开（与暴力计算比对）、提供方输出的第 4 步、事件。
 
@@ -650,7 +650,7 @@ async fn equivalences_every_status() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 提供方输出的第 4 步在真实 SQLite 上（B9，FakeModels）：解析结果已弃用且有替代时换成替代，没有替代时
+/// 提供方输出的第 4 步在真实 SQLite 上（FakeModels）：解析结果已弃用且有替代时换成替代，没有替代时
 /// 保持原样；该模型参考词库中等价的资源库词条不是已弃用的优先。人工提交保留已弃用的词条；弃用不改动已有基准。
 #[tokio::test]
 async fn provider_output_replaces_deprecated_terms_on_sqlite() {

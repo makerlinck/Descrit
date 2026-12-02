@@ -1,4 +1,4 @@
-//! 端到端场景：导入（B3）、任务取消与重启续跑（B4）、WebSocket 事件（B7）。
+//! 端到端场景：导入、任务取消与重启续跑、WebSocket 事件。
 
 mod common;
 
@@ -51,7 +51,7 @@ fn processed(job: &Value) -> u64 {
     p["done"].as_u64().unwrap() + p["failed"].as_u64().unwrap() + p["skipped"].as_u64().unwrap()
 }
 
-// ---------- B3：导入 ----------
+// ---------- 导入 ----------
 
 /// 混合格式目录：不支持的文件、伪装扩展名、损坏文件、重复文件、EXIF 旋转图、隐藏文件。
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn import_mixed_directory() {
     server.stop().await;
 }
 
-// ---------- B4：任务 ----------
+// ---------- 任务 ----------
 
 /// 取消在两项之间生效：正在处理的项完成，剩余项记为 skipped。
 ///
@@ -849,7 +849,7 @@ async fn sessions_do_not_survive_restart() {
     server.stop().await;
 }
 
-// ---------- B7：WebSocket ----------
+// ---------- WebSocket ----------
 
 fn is_type(e: &Value, t: &str) -> bool {
     e["type"] == t

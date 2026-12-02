@@ -1,4 +1,4 @@
-// mock 后端的 M3 接口符合契约（F3）：编译配置与版本、数据集与成员、目标与漏斗、预览、构建与运行、产物与对比、
+// mock 后端的 M3 接口符合契约：编译配置与版本、数据集与成员、目标与漏斗、预览、构建与运行、产物与对比、
 // 修补与 patch_stale、导出与 zip。每个响应（含错误响应）都经 HTTP 请求并用 contracts/openapi.yaml 的 schema 校验；
 // 新事件、patch_stale 问题与结束的 compile / export 任务另外按 schema 校验。
 import { describe, expect, it } from "vitest";

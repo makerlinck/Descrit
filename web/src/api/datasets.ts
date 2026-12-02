@@ -1,5 +1,5 @@
 // M3 编译配置、数据集、构建与产物、修补与导出的查询键与数据钩子。
-// 失效规则（plan §4.4「缓存失效」，events.ts 中按 400 ms 合并）：
+// 失效规则（events.ts 中按 400 ms 合并）：
 // - datasets.changed → 数据集列表与这些数据集的详情、漏斗、构建历史、导出记录，以及按数据集筛选的资源列表；
 // - builds.changed → 这些构建的详情与运行、可见的产物页（节流）、产物详情与对比；
 // - profiles.changed → profile 列表、详情与版本历史（编辑器中的配置不被覆盖，见 ProfileEditor）。
@@ -38,7 +38,7 @@ import type {
   TargetPatch,
 } from "./types";
 
-/** 产物表的筛选（plan §4.3：全部 / 正常 / 跳过 / 已修补 / 修补过期） */
+/** 产物表的筛选（全部 / 正常 / 跳过 / 已修补 / 修补过期） */
 export type OutputFilter = "all" | "ok" | "skipped" | "patched" | "stale";
 
 export const OUTPUT_FILTERS: readonly OutputFilter[] = ["all", "ok", "skipped", "patched", "stale"];
@@ -602,7 +602,7 @@ export function useFunnel(id: string | null) {
         }),
       ),
     enabled: id !== null,
-    // 漏斗按当前词表与基准实时计算，打开时重新请求（plan §3.4.11 最后一行）
+    // 漏斗按当前词表与基准实时计算，打开时重新请求
     staleTime: 0,
   });
 }
@@ -1019,7 +1019,7 @@ export function useCreateExport() {
 
 /**
  * zip 下载的地址（GET /api/runs/{run_id}/export.zip）：导出器与参数作为查询参数；
- * 未给出的取目标上的设置（契约）。用普通的 <a href download>，会话 cookie 鉴权（plan §4.1）。
+ * 未给出的取目标上的设置（契约）。用普通的 <a href download>，会话 cookie 鉴权。
  */
 export function exportZipUrl(runId: string, spec: ExportSpec | null): string {
   const p = new URLSearchParams();
@@ -1037,7 +1037,7 @@ export function exportZipUrl(runId: string, spec: ExportSpec | null): string {
 
 /**
  * 满足筛选的资源数（POST /api/assets/query，limit 1 只取 total）：漏斗中一级的阻塞分成几段时，
- * 每段的数量（plan §4.3「每一级的阻塞数可以点击」）。打开时重新请求。
+ * 每段的数量。打开时重新请求。
  */
 export function useAssetTotal(filter: AssetFilter | null) {
   return useQuery({

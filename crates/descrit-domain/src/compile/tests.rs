@@ -1,4 +1,4 @@
-//! 编译管线的表驱动测试（plans/M3-datasets.md §3.5 B3）。
+//! 编译管线的表驱动测试。
 
 #![allow(clippy::type_complexity)] // 表驱动测试的用例元组
 
@@ -1616,7 +1616,7 @@ impl Facts for PerturbedFacts {
     }
 }
 
-/// 指纹的词条事实只含配置会读到的字段（§8.1 第 19 条，[`FactFields`]）：分别开关每种规则与渲染选项，投影之外的
+/// 指纹的词条事实只含配置会读到的字段（[`FactFields`]）：分别开关每种规则与渲染选项，投影之外的
 /// 每个字段改成别的值时编译结果（文本与追踪）都不变；投影之内的字段在某个配置下确实改变结果（扰动有效）。
 #[test]
 fn fact_projection_covers_what_the_pipeline_reads() {
@@ -1792,7 +1792,7 @@ fn fact_projection_covers_what_the_pipeline_reads() {
     assert_eq!(none.project(None), Value::Null);
 }
 
-/// 配置的语义投影（§8.1 第 19 条）：规则名、参数说明、未启用的规则、非 shuffle 时的种子不进入投影，编译结果（含按
+/// 配置的语义投影：规则名、参数说明、未启用的规则、非 shuffle 时的种子不进入投影，编译结果（含按
 /// 启用规则序号记录的紧凑追踪）相同；展开的追踪给出各自配置中的下标。`rule_term_names` 只含启用的规则。
 #[test]
 fn semantic_projection_ignores_names_and_disabled_rules() {

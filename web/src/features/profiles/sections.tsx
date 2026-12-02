@@ -1,4 +1,4 @@
-// profile 编辑器的分区（plan §4.3）：参数声明、准入、删除规则、插入规则、渲染。
+// profile 编辑器的分区：参数声明、准入、删除规则、插入规则、渲染。
 // 每个分区读写同一份完整配置（lib/profileEdit 的纯函数），出错的字段按 JSON Pointer 标红（本地校验与服务端 400）。
 // readOnly 时只读（版本历史的查看）。
 import { ArrowDown, ArrowUp, GripVertical, Trash2, X } from "lucide-react";

@@ -1,5 +1,5 @@
-//! M3 场景（真实 SQLite，经 HTTP）：端到端的编译（B3 的语义在 SQLite 上的复核）、缓存与强制重编译（B6）、修补与
-//! patch_stale（B7）、预览、漏斗与对比（B8）。每个场景结束时核对计数与不变量（`assert_counts_consistent`）。
+//! M3 场景（真实 SQLite，经 HTTP）：端到端的编译（编译语义在 SQLite 上的复核）、缓存与强制重编译、修补与
+//! patch_stale、预览、漏斗与对比。每个场景结束时核对计数与不变量（`assert_counts_consistent`）。
 
 mod common;
 mod m3;
@@ -329,7 +329,7 @@ async fn compile_end_to_end_on_sqlite() {
     assert_counts_consistent(&server.data_dir);
 }
 
-/// 修补（B7）：写入条件；之后的运行指纹相同时应用；基准修改后过期、问题打开；rebase 与丢弃后问题自动解决；
+/// 修补：写入条件；之后的运行指纹相同时应用；基准修改后过期、问题打开；rebase 与丢弃后问题自动解决；
 /// 忽略后条件消失保持 dismissed、再出现时开新问题；修补率。
 #[tokio::test]
 async fn patches_and_patch_stale_on_sqlite() {

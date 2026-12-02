@@ -1028,7 +1028,7 @@ fn reference_suggestions_dedupe_before_the_category_filter() {
     assert_eq!(only_b.items[0].category, TermCategory::Character);
 }
 
-/// 去重按有效分类（契约 `63e3fe3`，评审修复 11）：同名的取 priority 最前、分类不是 unknown 的那条（按它的 count
+/// 去重按有效分类（契约 `63e3fe3`）：同名的取 priority 最前、分类不是 unknown 的那条（按它的 count
 /// 排序），都是 unknown 时取 priority 最前的那条；exclude 的先去掉；之后才按 category 筛选。
 #[test]
 fn reference_suggestions_dedupe_by_effective_category() {
@@ -1113,7 +1113,7 @@ fn reference_suggestions_dedupe_by_effective_category() {
     );
 }
 
-/// q 中的控制字符（Unicode Cc：U+0000–U+001F、U+007F–U+009F）按空格处理（评审修复 5）：NUL 曾使三元组索引的
+/// q 中的控制字符（Unicode Cc：U+0000–U+001F、U+007F–U+009F）按空格处理：NUL 曾使三元组索引的
 /// MATCH 表达式无法解析（500）。名称中不含控制字符，所以 `long<控制字符>hair` 与 `long hair` 匹配同样的词条。
 #[test]
 fn reference_suggestions_treat_control_characters_as_spaces() {
@@ -1196,7 +1196,7 @@ fn short_contains_pool_is_combined_across_vocabularies() {
     assert_eq!(suggested(&f, "aq", &[]).len(), 2);
 }
 
-/// 筛选与暴力计算一致（WP-A2；WP-B 加入 has_issues）：随机的基准内容、回收站、多成员的等价组、组内与跨等价类的
+/// 筛选与暴力计算一致（加入 has_issues）：随机的基准内容、回收站、多成员的等价组、组内与跨等价类的
 /// 蕴含、open 问题；随机组合的条件下，每页的 total、逐页取完的结果与展开选择都等于暴力计算的结果。覆盖计数的各条路径（统计表、词条一侧、
 /// 资源列表归并、逐行）与词条条件的两种页面形式（密集的逐行探查、稀疏的 IN）。
 #[test]
@@ -1243,7 +1243,7 @@ fn filters_match_brute_force_with_equivalence_and_implication() {
         rating: Option<Rating>,
         width: u32,
         terms: BTreeSet<usize>,
-        /// 有 open 的 pending_proposals 问题（open_issues > 0，WP-B）
+        /// 有 open 的 pending_proposals 问题（open_issues > 0）
         issues: bool,
     }
     let mut rows: Vec<Row> = Vec::new();
@@ -1507,7 +1507,7 @@ fn filters_match_brute_force_with_equivalence_and_implication() {
     assert!(dense_seen && sparse_seen, "两种页面形式都被覆盖");
 }
 
-/// 词条浏览（WP-A2）：sort=name / usage、contains（名称与别名的近似键，经别名命中时给出 matched_alias）、in_use、
+/// 词条浏览：sort=name / usage、contains（名称与别名的近似键，经别名命中时给出 matched_alias）、in_use、
 /// include_deprecated、category 的各种组合下，逐页取完的顺序与暴力计算完全相同；游标与 sort 不一致时为错误。
 #[test]
 fn term_browse_matches_brute_force() {
@@ -1712,7 +1712,7 @@ fn autocomplete_equivalents_are_read_along_the_member_index() {
     }
 }
 
-/// 补全（WP-A2）：同时匹配已启用参考词库中等价的参考词条（matched_equivalent；停用的参考词库与映射为 exclude 的
+/// 补全：同时匹配已启用参考词库中等价的参考词条（matched_equivalent；停用的参考词库与映射为 exclude 的
 /// 不算）；默认不返回已弃用的词条；in_use 只返回 usage > 0 的词条；equivalence_group_id。
 #[test]
 fn autocomplete_matches_equivalents_and_hides_deprecated() {

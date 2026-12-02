@@ -1,4 +1,4 @@
-//! 编译追踪（契约 `CompileTrace`；plans/M3-datasets.md §3.4.6）。
+//! 编译追踪（契约 `CompileTrace`）。
 //!
 //! [`Trace`] 是存进输出缓存（`output_cache.trace_json`）的紧凑形式：按基准 tags / items 的下标记录去向，只记
 //! 默认之外的部分（删除及规则序号、改名、verbatim、去重），另记插入的 token、最终 token 序列与警告。字符转换由

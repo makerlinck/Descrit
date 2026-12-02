@@ -1,4 +1,4 @@
-// 单图视图（docs/07 S2，plan §4.3）：视图条（返回、标题、模式切换「查看 1」「标注 3」、状态与修订号）·
+// 单图视图（docs/07 S2）：视图条（返回、标题、模式切换「查看 1」「标注 3」、状态与修订号）·
 // 工具栏 + 画布 + 右侧面板（随模式切换）· 胶片条（J / K 切换）。
 // 标注模式的修改是本地草稿（lib/draft）：切换模式时保留；切换图片或离开时有未保存修改则询问
 // 「确认 / 存草稿 / 丢弃 / 取消」；409 revision_conflict 时保留草稿并显示冲突横幅。
@@ -249,7 +249,7 @@ export function Viewer({
     setSelectedId(null);
   }, [assetId]);
 
-  // 本地草稿：第一次读到基准时建立；之后服务端有更新的修订时同步（plan §4.4「冲突」）
+  // 本地草稿：第一次读到基准时建立；之后服务端有更新的修订时同步
   useEffect(() => {
     if (!baseline || baseline.asset_id !== assetId) return;
     if (!draftStore.get(assetId)) {
@@ -260,7 +260,7 @@ export function Viewer({
     draftStore.update(assetId, (d) => syncWithServer(d, baseline));
   }, [baseline, assetId]);
 
-  // 预取胶片条前后各一张的基准与提议（F4）
+  // 预取胶片条前后各一张的基准与提议
   const prev = neighbour(items, index, leftPos, -1).id;
   const next = neighbour(items, index, leftPos, 1).id;
   useEffect(() => {

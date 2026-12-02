@@ -1,4 +1,4 @@
-# B9：tag 列表式的文本，不得判为 not_english（english、undetermined 均可）。
+# tag 列表式的文本，不得判为 not_english（english、undetermined 均可）。
 1girl, solo, long hair, smile
 1girl, solo, long_hair, looking_at_viewer, smile, open_mouth, blue_eyes, blonde_hair, shirt, long_sleeves
 2girls, multiple_girls, yuri, holding_hands, school_uniform, serafuku, pleated_skirt, outdoors, cherry_blossoms

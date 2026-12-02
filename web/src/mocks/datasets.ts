@@ -1,5 +1,5 @@
 // mock 后端的 M3：profile 与版本、数据集与成员、目标与漏斗、预览、构建（冻结快照）与编译运行、产物与输出缓存、
-// 对比、修补与 patch_stale、导出记录与 zip（plan §3.4，契约 0.3.0-dev）。
+// 对比、修补与 patch_stale、导出记录与 zip（契约 0.3.0-dev）。
 // 资源、词表、问题与任务队列由 MockDb 通过 DatasetHost 提供；这里只管 M3 自己的数据与规则。
 import type {
   ApiEvent,

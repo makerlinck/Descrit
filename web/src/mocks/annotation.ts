@@ -1,5 +1,5 @@
 // mock 后端的基准与标注规则（纯函数）：内容规范化与校验、规范化 JSON、NL 语言检测、
-// 固定分数表的假 tagger（plan §3.5.2、§3.5.4、§3.5.7）。
+// 固定分数表的假 tagger。
 import type {
   BaselineContent,
   BaselineItem,
@@ -32,7 +32,7 @@ function bad(path: string, message = `invalid ${path}`): MockHttpError {
 const round2 = (v: number) => Math.round(v * 100) / 100;
 
 /**
- * 提交内容的规范化与校验（plan §3.5.2）：词条名去掉首尾空白、别名解析为词条名、去重保留第一次出现的位置；
+ * 提交内容的规范化与校验：词条名去掉首尾空白、别名解析为词条名、去重保留第一次出现的位置；
  * nl 去掉首尾空白，空串归为 null；bbox 保留两位小数。不满足时 400 invalid_request（details.path）。
  */
 export function normalizeContent(
@@ -105,7 +105,7 @@ export function canonical(v: unknown): string {
   return JSON.stringify(v ?? null);
 }
 
-// ---------- NL 语言检测（plan §3.5.7） ----------
+// ---------- NL 语言检测 ----------
 
 const FUNCTION_WORDS = new Set(
   `the a an and of in on with her his is are wearing holding at to by for from she he it its their they
@@ -183,7 +183,7 @@ const GENERAL_POOL: readonly string[] = [
   ...EXTRA_GENERAL,
   "^_^",
 ];
-/** WD14 的颜文字名单（plan §3.5.1） */
+/** WD14 的颜文字名单 */
 const KAOMOJI = new Set(
   "0_0 (o)_(o) +_+ +_- ._. <o>_<o> <|>_<|> =_= >_< 3_3 6_9 >_o @_@ ^_^ o_o u_u x_x |_| ||_||".split(
     " ",

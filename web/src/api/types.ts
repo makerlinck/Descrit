@@ -344,7 +344,7 @@ export const TERM_CATEGORIES: readonly TermCategory[] = [
   "meta",
   "unknown",
 ];
-/** 标注模式词条区的分组顺序：unknown 醒目在前，general 最后（plan §4.3） */
+/** 标注模式词条区的分组顺序：unknown 醒目在前，general 最后 */
 export const TERM_CATEGORY_ORDER: readonly TermCategory[] = [
   "unknown",
   "character",

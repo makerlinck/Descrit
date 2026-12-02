@@ -1,4 +1,4 @@
-// 标注模式（F2）：接受与拒绝随提交发送、确认后跳转（开关、列表末尾、存草稿不跳、失败不跳）、
+// 标注模式：接受与拒绝随提交发送、确认后跳转（开关、列表末尾、存草稿不跳、失败不跳）、
 // 冲突横幅的两种操作、J / K 离开时的未保存提示、快捷键作用域、修订号按钮、带 remove 条目的提议。
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";

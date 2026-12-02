@@ -1,4 +1,4 @@
-// 产物详情（侧栏，plan §4.3）：diff（CompileTrace）、指纹与是否命中缓存、修补编辑器。
+// 产物详情（侧栏）：diff（CompileTrace）、指纹与是否命中缓存、修补编辑器。
 // 修补编辑器：文本框初始为当前产物文本，旁边是编译结果与基准的 diff；保存、丢弃。
 // 过期的修补（patch = stale）显示新的编译结果与修补文本的对比，提供「沿用修补」（rebase）与「丢弃」。
 import { useQueryClient } from "@tanstack/react-query";

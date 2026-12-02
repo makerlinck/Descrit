@@ -1,4 +1,4 @@
-// 预览与 diff 的组件测试（F2）：diff 的视觉编码（删除、插入、改名与字符转换的小标、去重、规则名、产物文本中的斜体）；
+// 预览与 diff 的组件测试：diff 的视觉编码（删除、插入、改名与字符转换的小标、去重、规则名、产物文本中的斜体）；
 // 目标预览页（target 形式、换一组样本为新种子、样本数、跳过与警告的标记）；任务队列中 compile / export 的文字。
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
