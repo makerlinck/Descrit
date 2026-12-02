@@ -3926,6 +3926,11 @@ components:
       properties:
         code: { $ref: "#/components/schemas/ErrorCode" }
         message: { type: string }
+        provider:
+          $ref: "#/components/schemas/ProviderId"
+          description: |
+            只在错误来自某个远程提供方时出现（llm_unavailable、region_unavailable、provider_output_invalid、provider_refused）：
+            出错的提供方，如 `llm:<提供方>/<模型 key>`、`region:<名称>`。界面据此打开对应的设置分区
     ImportResult:
       type: object
       required: [kind, added, duplicates, failed]
