@@ -3,9 +3,12 @@
 Descrit 的区域提供方是实现 `descrit.region.v1` 协议（Descrit 仓库的 `contracts/region-provider.yaml`）的外部 HTTP 服务。
 本目录是用 [LocateAnything](https://huggingface.co/nvidia/LocateAnything-3B)（NVIDIA 的开放词汇定位模型）实现这个协议的**参考适配器**：
 
-- `adapter.py`：HTTP 服务，只用 Python 标准库；推理代码与权重由你自己安装；
+- `adapter.py`：LocateAnything 的后端（推理代码与权重由你自己安装）；
+- `../common/region_server.py`：与模型无关的协议层（HTTP 服务、鉴权、请求校验、图像解码），只用 Python 标准库，与其它区域适配器共用；
 - `test_adapter.py`：用确定性的桩后端测试协议，不需要 torch、Pillow 与模型；
 - `requirements.txt`：真实后端需要的包。
+
+`adapter.py` 从同级的 `../common/` 导入协议层，部署时复制整个 `region-adapters/` 目录。
 
 `contrib/` 中的内容不属于 Descrit 的任何构建产物，**不随发行版分发**。适配器是独立的进程，Descrit 只通过 HTTP 调用它。
 
