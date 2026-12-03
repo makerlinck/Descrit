@@ -632,7 +632,9 @@
 
 /* ---------- 区域条目提议的行 ---------- */
 
-.itemRowProposed {
+/* 提议行同时带 .itemRow：用复合选择器提高优先级，否则写在后面的 .itemRow 会盖掉这里的对齐、高度与边框
+   （内容被居中、原文所在的第二行被 30px 的行高截掉） */
+.itemRow.itemRowProposed {
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-1);
@@ -643,7 +645,7 @@
   border-left: 2px dashed var(--item-color);
 }
 
-.itemRowHighlighted {
+.itemRow.itemRowHighlighted {
   background: var(--bg-hover);
 }
 
