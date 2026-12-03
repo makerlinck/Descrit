@@ -685,6 +685,16 @@ pub fn png(width: u32, height: u32, seed: u8) -> Vec<u8> {
     out
 }
 
+/// 64×48 的纯色 PNG（mock 按图像左上角的颜色选择回复的场景）。
+pub fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
+    let img = RgbaImage::from_pixel(64, 48, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), 64, 48, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    out
+}
+
 /// 只含 Orientation 一项的 TIFF（大端），作为 JPEG 的 EXIF 数据。
 fn exif_orientation(orientation: u16) -> Vec<u8> {
     let mut t = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();

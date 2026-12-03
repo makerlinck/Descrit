@@ -756,17 +756,6 @@ async fn deleted_preset_fails_the_job() {
     server.stop().await;
 }
 
-/// 纯色的 PNG（mock 按图像左上角的颜色选择回复的场景）。
-fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
-    let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(img.as_raw(), 64, 48, image::ExtendedColorType::Rgba8)
-        .unwrap();
-    out
-}
-
 /// 传输重试与修复轮来自真实的适配器与 HTTP mock：第一次 429（`Retry-After`），传输重试得到不是 JSON 的回复，
 /// 修复的一轮（带 assistant 消息）得到可用的回复。记录按发出的顺序列出三次尝试，把占位换回图像数据就是 mock
 /// 收到的字节，提议与记录对应。

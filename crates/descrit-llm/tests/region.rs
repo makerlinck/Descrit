@@ -231,6 +231,15 @@ fn locate_results_are_parsed_leniently() {
     // 超发的框原样交给调用方（按 max_boxes_per_query 截断在 domain 中）
     let r = get(RegionScenario::TooManyBoxes);
     assert_eq!(r.results[0].boxes.len(), 20);
+    // 可定位词条与自定义查询给出同一个框，其余照常
+    let r = get(RegionScenario::SameBox);
+    assert_eq!(r.results[0].boxes[0].bbox, [0.25, 0.2, 0.65, 0.7]);
+    assert_eq!(r.results[1].boxes[0].bbox, r.results[0].boxes[0].bbox);
+    assert_eq!(
+        (r.results[0].boxes[0].score, r.results[1].boxes[0].score),
+        (Some(0.9), Some(0.8))
+    );
+    assert_ne!(r.results[2].boxes[0].bbox, r.results[0].boxes[0].bbox);
     assert_eq!(mock.stats().shape_errors(), Vec::<String>::new());
 }
 

@@ -1330,4 +1330,201 @@ mod acquire {
         assert_eq!(j.done, 4);
         assert_eq!(h.remote.region.infos().len(), infos, "没有区域 run");
     }
+
+    /// 可定位词条的等价类与蕴含闭包来自词表（每次开始执行时读取）：同一等价组的词条合并为一个查询，
+    /// 按等价类的蕴含（含间接蕴含）判定相关查询，重叠的框并入最具体的查询。
+    #[test]
+    fn region_relations_come_from_the_vocabulary() {
+        use descrit_domain::{
+            OverlapOutcome, QueryRelation, RegionQueryHit, RelationVia, TermCategory,
+        };
+
+        use crate::{MemberRef, TermCreate, TermPatch};
+
+        let h = Harness::new();
+        let a = h.seed_asset(1);
+        setup(&h, 2);
+        // 每个查询都给出同一个框，分数随查询的序号变化
+        h.remote.region.on_locate(|_, queries, _| {
+            let mut r = boxes(queries);
+            for (i, res) in r.results.iter_mut().enumerate() {
+                res.boxes[0].bbox = [0.2, 0.2, 0.6, 0.7];
+                res.boxes[0].score = Some(0.5 + 0.1 * i as f64);
+            }
+            Ok(r)
+        });
+        let term = |name: &str| {
+            let id = h
+                .app
+                .create_term(TermCreate {
+                    name: name.into(),
+                    category: TermCategory::General,
+                    traits: vec![],
+                    aliases: vec![],
+                    allow_near_duplicate: true,
+                })
+                .unwrap();
+            h.app
+                .patch_term(
+                    id,
+                    TermPatch {
+                        localizable: Some(Some(true)),
+                        ..TermPatch::default()
+                    },
+                )
+                .unwrap();
+            id
+        };
+        let implies = |id, implied: Vec<_>| {
+            h.app
+                .patch_term(
+                    id,
+                    TermPatch {
+                        implies: Some(implied),
+                        ..TermPatch::default()
+                    },
+                )
+                .unwrap();
+        };
+        let accessory = term("accessory");
+        let ornament = term("hair_ornament");
+        let bow = term("hair_bow");
+        let alias = term("hairbow");
+        h.app
+            .add_equivalence(MemberRef::Library(bow), MemberRef::Library(alias))
+            .unwrap();
+        // hair_bow → hair_ornament → accessory：hairbow 与 hair_bow 同一等价类，间接蕴含 accessory
+        implies(bow, vec![ornament]);
+        implies(ornament, vec![accessory]);
+        h.app
+            .commit_baseline(
+                &a,
+                crate::BaselineCommitRequest::SaveDraft {
+                    expected_revision: 0,
+                    content: BaselineContent {
+                        tags: ["accessory", "hair_ornament", "hairbow", "hair_bow"]
+                            .map(String::from)
+                            .to_vec(),
+                        ..BaselineContent::default()
+                    },
+                    reject: vec![],
+                    accept: vec![],
+                },
+            )
+            .unwrap();
+
+        let run = |n: usize| {
+            let job = annotate(&h, std::slice::from_ref(&a), vec![region(vec![])]);
+            h.run_all();
+            assert_eq!(h.state().jobs[&job].status, JobStatus::Done);
+            let calls = h.remote.region.calls();
+            assert_eq!(calls.len(), n);
+            let texts: Vec<String> = calls[n - 1]
+                .queries
+                .iter()
+                .map(|q| q.text.clone())
+                .collect();
+            let it = find(&proposals(&h, &a), REGION, ProposalKind::Items);
+            assert_eq!(it.status, ProposalStatus::Pending);
+            let payload: serde_json::Value = serde_json::from_str(&it.payload_json).unwrap();
+            let signals: ItemsSignals = serde_json::from_value(payload["signals"].clone()).unwrap();
+            (texts, it, signals)
+        };
+        let item_of = |p: &Proposal, i: usize| match &p.entries[i].value {
+            EntryValue::Item {
+                item,
+                also_matched,
+                overlaps,
+                ..
+            } => (item.clone(), also_matched.clone(), overlaps.clone()),
+            other => panic!("{other:?}"),
+        };
+        let hit = |text: &str, score: f64| RegionQueryHit {
+            text: text.into(),
+            score: Some(score),
+        };
+
+        let (texts, it, signals) = run(1);
+        assert_eq!(
+            texts,
+            ["accessory", "hair ornament", "hairbow"],
+            "同一等价组的词条只查一次，查询文字取最先出现的"
+        );
+        assert_eq!(it.entries.len(), 1);
+        let (item, also_matched, overlaps) = item_of(&it, 0);
+        assert_eq!(item.text, "hairbow");
+        assert_eq!(
+            item.terms,
+            ["hairbow", "hair_bow", "accessory", "hair_ornament"]
+        );
+        assert_eq!(
+            also_matched,
+            vec![hit("accessory", 0.5), hit("hair ornament", 0.6)]
+        );
+        assert!(overlaps.is_empty());
+        assert_eq!(signals.merged_boxes, 2);
+        assert_eq!(
+            signals.queries.iter().map(|q| q.merged).collect::<Vec<_>>(),
+            [1, 1, 0]
+        );
+        assert!(signals.not_located.is_empty());
+        let pairs: Vec<(&str, &str)> = signals
+            .overlap_pairs
+            .iter()
+            .map(|p| (p.a.text.as_str(), p.b.text.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("accessory", "hair ornament"),
+                ("accessory", "hairbow"),
+                ("hair ornament", "hairbow")
+            ]
+        );
+        assert!(signals.overlap_pairs.iter().all(|p| {
+            p.relation == QueryRelation::Generic
+                && p.via == Some(RelationVia::Implication)
+                && p.outcome == OverlapOutcome::Merged
+        }));
+
+        // 去掉 hair_ornament → accessory：下一次执行读到新的蕴含，accessory 与其余两者无关
+        implies(ornament, vec![]);
+        let (texts, it, signals) = run(2);
+        assert_eq!(texts, ["accessory", "hair ornament", "hairbow"]);
+        assert_eq!(it.entries.len(), 2);
+        assert_eq!(item_of(&it, 0).0.text, "accessory");
+        let (item, also_matched, _) = item_of(&it, 1);
+        assert_eq!(item.text, "hairbow");
+        assert_eq!(item.terms, ["hairbow", "hair_bow", "hair_ornament"]);
+        assert_eq!(also_matched, vec![hit("hair ornament", 0.6)]);
+        assert_eq!(signals.merged_boxes, 1);
+        let outcomes: Vec<(&str, &str, QueryRelation, OverlapOutcome)> = signals
+            .overlap_pairs
+            .iter()
+            .map(|p| (p.a.text.as_str(), p.b.text.as_str(), p.relation, p.outcome))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    "accessory",
+                    "hair ornament",
+                    QueryRelation::Unrelated,
+                    OverlapOutcome::None
+                ),
+                (
+                    "accessory",
+                    "hairbow",
+                    QueryRelation::Unrelated,
+                    OverlapOutcome::None
+                ),
+                (
+                    "hair ornament",
+                    "hairbow",
+                    QueryRelation::Generic,
+                    OverlapOutcome::Merged
+                ),
+            ]
+        );
+    }
 }

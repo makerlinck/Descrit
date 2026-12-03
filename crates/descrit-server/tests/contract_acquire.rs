@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use descrit_app::testing::{FakeModels, TEST_MODEL};
-use descrit_llm::mock::{MockLlm, MockRegion};
+use descrit_llm::mock::{MockLlm, MockRegion, RegionScenario};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -240,6 +240,238 @@ async fn acquisition_autofills_items_and_nl() {
     server.stop().await;
 }
 
+/// 资源待审的 items 提议。
+async fn pending_items(s: &TestServer, asset: &str) -> Value {
+    let (st, list) = s
+        .get(
+            PROPOSALS,
+            &format!("/api/assets/{asset}/proposals?status=pending"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "items")
+        .cloned()
+        .unwrap_or_else(|| panic!("{list}"))
+}
+
+/// 相关查询的合并：可定位词条与自定义查询都落在同一处（mock 的 SameBox 场景）。bow 并入 blue bow，兄弟 blue hair
+/// 与 yellow hair 互相标记；新字段按契约 schema 校验。关闭合并时只记录重叠对。
+#[tokio::test]
+async fn related_region_queries_merge_and_flag() {
+    let mut server = server().await;
+    let s = &server;
+    let mock_region = MockRegion::start().unwrap();
+    region_provider(s, mock_region.base_url(), None).await;
+    let mut term_ids = Vec::new();
+    for name in ["bow", "blue_bow", "blue_hair", "yellow_hair"] {
+        let (st, t) = s
+            .post(
+                "/api/terms",
+                "/api/terms",
+                json!({"name": name, "category": "general", "allow_near_duplicate": true}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{t}");
+        // 发色默认不可定位：人工设置
+        let (st, t) = s
+            .json(
+                Method::PATCH,
+                "/api/terms/{term_id}",
+                &format!("/api/terms/{}", t["term_id"]),
+                Some(json!({"localizable": true})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{t}");
+        term_ids.push(t["term_id"].clone());
+    }
+    write(
+        &s.import_root.join("merge/same.png"),
+        &solid_png(RegionScenario::SameBox.color()),
+    );
+    let job = s.import_dir(&s.import_root.join("merge")).await;
+    assert_eq!(job["result"]["added"], 1, "{job}");
+    let asset = s.assets(json!({})).await[0]["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/api/assets/{asset}/baseline");
+    let (st, r) = s
+        .post(
+            BASELINE,
+            &path,
+            json!({"action": "verify", "expected_revision": 0,
+                   "content": {"tags": ["bow", "blue_bow", "blue_hair", "yellow_hair"], "nl": null,
+                               "nl_links": [], "rating": null, "items": []}}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+
+    let run = |merge: bool| {
+        json!({"type": "region", "provider": REGION_ID, "queries": {"custom": ["ribbon"]},
+               "merge_related": merge, "overlap_iou": 0.8})
+    };
+
+    let (st, job) = annotate(s, std::slice::from_ref(&asset), vec![run(true)]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+    let job = s.wait_job(job["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert!(mock_region.stats().shape_errors().is_empty());
+    let it = pending_items(s, &asset).await;
+    let entries: Vec<(&str, &Value, &Value, &Value)> = it["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["item"]["text"].as_str().unwrap(),
+                &e["item"]["terms"],
+                &e["also_matched"],
+                &e["overlaps"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("ribbon", &json!([]), &json!([]), &json!([])),
+            (
+                "blue bow",
+                &json!(["blue_bow", "bow"]),
+                &json!([{"text": "bow", "score": 0.8}]),
+                &json!([])
+            ),
+            (
+                "blue hair",
+                &json!(["blue_hair"]),
+                &json!([]),
+                &json!(["yellow hair"])
+            ),
+            (
+                "yellow hair",
+                &json!(["yellow_hair"]),
+                &json!([]),
+                &json!(["blue hair"])
+            ),
+        ],
+        "{it}"
+    );
+    let signals = &it["signals"];
+    assert_eq!(signals["merged_boxes"], 1, "{signals}");
+    let merged: Vec<&Value> = signals["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| &q["merged"])
+        .collect();
+    assert_eq!(
+        merged,
+        [&json!(0), &json!(1), &json!(0), &json!(0), &json!(0)]
+    );
+    assert_eq!(signals["not_located"], json!([]));
+    let pairs = signals["overlap_pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 10, "{signals}");
+    let find = |a: &str, b: &str| {
+        pairs
+            .iter()
+            .find(|p| p["a"]["text"] == a && p["b"]["text"] == b)
+            .unwrap_or_else(|| panic!("{a} / {b}: {signals}"))
+    };
+    assert_eq!(
+        find("bow", "blue bow"),
+        &json!({"a": {"text": "bow", "score": 0.8}, "b": {"text": "blue bow", "score": 0.7},
+                "relation": "generic", "via": "suffix", "iou": 1.0, "ios": 1.0,
+                "outcome": "merged"})
+    );
+    let hair = find("blue hair", "yellow hair");
+    assert_eq!(
+        (&hair["relation"], &hair["via"], &hair["outcome"]),
+        (&json!("sibling"), &Value::Null, &json!("flagged"))
+    );
+    let custom = find("ribbon", "bow");
+    assert_eq!(
+        (&custom["relation"], &custom["outcome"]),
+        (&json!("unrelated"), &json!("none"))
+    );
+
+    // 关闭合并：不合并、不标记，重叠对照样记录
+    let (_, job) = annotate(s, std::slice::from_ref(&asset), vec![run(false)]).await;
+    let job = s.wait_job(job["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let it = pending_items(s, &asset).await;
+    let entries = it["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 5, "{it}");
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["also_matched"] == json!([]) && e["overlaps"] == json!([])),
+        "{it}"
+    );
+    assert_eq!(it["signals"]["merged_boxes"], 0);
+    let pairs = it["signals"]["overlap_pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 10);
+    assert!(pairs.iter().all(|p| p["outcome"] == "none"), "{it}");
+
+    // 人工设置蕴含（只为测试）：yellow_hair 蕴含 blue_hair 之后两者不再是兄弟，下一次执行读取到它并合并；
+    // 合并的条目位于 blue hair 的框的位置
+    let (st, t) = s
+        .json(
+            Method::PATCH,
+            "/api/terms/{term_id}",
+            &format!("/api/terms/{}", term_ids[3]),
+            Some(json!({"implies": [term_ids[2]]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    let (_, job) = annotate(s, std::slice::from_ref(&asset), vec![run(true)]).await;
+    let job = s.wait_job(job["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let it = pending_items(s, &asset).await;
+    let entries: Vec<(&str, &Value, &Value)> = it["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["item"]["text"].as_str().unwrap(),
+                &e["also_matched"],
+                &e["overlaps"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("ribbon", &json!([]), &json!([])),
+            (
+                "blue bow",
+                &json!([{"text": "bow", "score": 0.8}]),
+                &json!([])
+            ),
+            (
+                "yellow hair",
+                &json!([{"text": "blue hair", "score": 0.6}]),
+                &json!([])
+            ),
+        ],
+        "{it}"
+    );
+    let pairs = it["signals"]["overlap_pairs"].as_array().unwrap();
+    let hair = pairs
+        .iter()
+        .find(|p| p["a"]["text"] == "blue hair" && p["b"]["text"] == "yellow hair")
+        .unwrap_or_else(|| panic!("{it}"));
+    assert_eq!(
+        (&hair["relation"], &hair["via"], &hair["outcome"]),
+        (&json!("generic"), &json!("implication"), &json!("merged"))
+    );
+    assert_eq!(it["signals"]["merged_boxes"], 2);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn annotate_rejects_bad_runs_and_unavailable_providers() {
     let mut server = server().await;
@@ -269,6 +501,14 @@ async fn annotate_rejects_bad_runs_and_unavailable_providers() {
                 json!({"type": "region", "provider": REGION_ID, "queries": {"localizable_terms": false}}),
             ],
             Some("runs[0].queries"),
+        ),
+        (
+            vec![json!({"type": "region", "provider": REGION_ID, "overlap_iou": 0.45})],
+            Some("runs[0].overlap_iou"),
+        ),
+        (
+            vec![json!({"type": "region", "provider": REGION_ID, "overlap_iou": 0.96})],
+            Some("runs[0].overlap_iou"),
         ),
         (
             vec![json!({"type": "description", "provider": "llm:local"})],

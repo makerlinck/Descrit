@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     AssetId, BaselineContent, BaselineItem, DomainError, NlLink, ProposalId, Rating,
-    RegionQueryKind, Timestamp,
+    RegionQueryHit, RegionQueryKind, Timestamp,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -102,11 +102,16 @@ pub enum EntryValue {
     Rating { rating: Rating, confidence: f64 },
     /// nl 的 set：英文 NL 与它的片段链接（区间相对于这段 NL）
     Nl { nl: String, nl_links: Vec<NlLink> },
-    /// items 的 add：完整的区域条目，以及产生它的查询与分数
+    /// items 的 add：完整的区域条目，产生它的查询与分数，并入它的其它查询，以及与它重叠而没有合并的查询的文字
+    /// （较早的提议没有后两项：按空读取；为空时不写出）
     Item {
         item: BaselineItem,
         query: ItemQuery,
         score: Option<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also_matched: Vec<RegionQueryHit>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        overlaps: Vec<String>,
     },
 }
 
@@ -204,8 +209,14 @@ impl ProposalEntry {
         )
     }
 
-    /// items 的 add（key 为 `add:<item_id>`）。
-    pub fn item(item: BaselineItem, query: ItemQuery, score: Option<f64>) -> Self {
+    /// items 的 add（key 为 `add:<item_id>`）。分数（含并入的查询的分数）保留 4 位小数。
+    pub fn item(
+        item: BaselineItem,
+        query: ItemQuery,
+        score: Option<f64>,
+        also_matched: Vec<RegionQueryHit>,
+        overlaps: Vec<String>,
+    ) -> Self {
         Self::open(
             format!("add:{}", item.id),
             EntryOp::Add,
@@ -213,6 +224,14 @@ impl ProposalEntry {
                 item,
                 query,
                 score: score.map(round_confidence),
+                also_matched: also_matched
+                    .into_iter()
+                    .map(|h| RegionQueryHit {
+                        score: h.score.map(round_confidence),
+                        ..h
+                    })
+                    .collect(),
+                overlaps,
             },
         )
     }
@@ -579,10 +598,13 @@ mod tests {
         let mut moved = item("it_1");
         moved.bbox = [-5.0, -5.0, 5.0, 5.0];
         assert!(
-            ProposalEntry::item(moved, query.clone(), None).satisfied_by(&content),
+            ProposalEntry::item(moved, query.clone(), None, vec![], vec![]).satisfied_by(&content),
             "按 id 判断：调整过 bbox 也算满足"
         );
-        assert!(!ProposalEntry::item(item("it_2"), query, Some(0.3)).satisfied_by(&content));
+        assert!(
+            !ProposalEntry::item(item("it_2"), query, Some(0.3), vec![], vec![])
+                .satisfied_by(&content)
+        );
 
         let mut p = proposal(vec![
             ProposalEntry::add("a", 0.9),
@@ -686,6 +708,47 @@ mod tests {
             nl_entry_key("A cat."),
             format!("set:{}", &sha256_hex("A cat.")[..16])
         );
+    }
+
+    #[test]
+    fn item_entries_with_and_without_matches() {
+        let item = BaselineItem {
+            id: "it_1".into(),
+            label: crate::ItemLabel::Object,
+            text: "blue bow".into(),
+            content: None,
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            terms: vec!["blue_bow".into(), "bow".into()],
+        };
+        let query = ItemQuery {
+            kind: RegionQueryKind::Term,
+            text: "blue bow".into(),
+        };
+        let merged = ProposalEntry::item(
+            item.clone(),
+            query.clone(),
+            Some(0.9),
+            vec![RegionQueryHit {
+                text: "bow".into(),
+                score: Some(0.123_456),
+            }],
+            vec!["red bow".into()],
+        );
+        let v = serde_json::to_value(&merged).unwrap();
+        assert_eq!(
+            v["value"]["also_matched"],
+            serde_json::json!([{"text": "bow", "score": 0.1235}])
+        );
+        assert_eq!(v["value"]["overlaps"], serde_json::json!(["red bow"]));
+        let back: ProposalEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back, merged);
+        // 为空时不写出；较早的提议没有这两项：按空读取
+        let plain = ProposalEntry::item(item, query, None, vec![], vec![]);
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v["value"].get("also_matched").is_none());
+        assert!(v["value"].get("overlaps").is_none());
+        let back: ProposalEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(back, plain);
     }
 
     fn sha256_hex(s: &str) -> String {

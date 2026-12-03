@@ -1,6 +1,7 @@
 //! 含远程 run（区域定位、画面描述）的标注任务。
 //!
-//! 每次开始执行（首次与重启后续跑）时读取提供方的配置与凭据、区域提供方的 `/info`，做成本次执行的快照
+//! 每次开始执行（首次与重启后续跑）时读取提供方的配置与凭据、区域提供方的 `/info`，以及区域运行查询可定位
+//! 词条时所需的词表关系（等价类与蕴含：按等价类规划查询、判定相关查询），做成本次执行的快照
 //! （[`RemoteSession`]）；提供方或模型已不存在、凭据缺失、`/info` 失败时任务整体失败。之后一步处理一批资源：
 //! 1. 读事务：取一批 pending 项，读出资源与基准；
 //! 2. tagger（本线程，与只有 tagger 的任务相同的解码与预处理，结果与单独运行时一致）；
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
+use descrit_domain::compile::FactTable;
 use descrit_domain::prompt::desc::ReferenceOptions;
 use descrit_domain::prompt::{PromptPurpose, ResolvedPrompt};
 use descrit_domain::{
@@ -255,12 +257,15 @@ pub(crate) fn items_signals(done: &RegionDone) -> ItemsSignals {
                 text: q.text.clone(),
                 status: q.status,
                 boxes: q.boxes,
+                merged: q.merged,
             })
             .collect(),
         truncated_queries: done.plan.truncated,
         not_located: done.outcome.not_located.clone(),
         dropped_boxes: done.outcome.dropped_boxes,
         dropped_results: done.outcome.dropped_results,
+        merged_boxes: done.outcome.merged_boxes,
+        overlap_pairs: done.outcome.overlap_pairs.clone(),
     }
 }
 
@@ -302,11 +307,16 @@ impl App {
         {
             return Ok(SessionStart::Ready(s.clone()));
         }
-        let (region_record, llm_record, prompt) = {
+        let (region_record, relations, llm_record, prompt) = {
             let mut tx = self.ports.store.begin()?;
             let region_record = match region {
                 Some(r) => Some(tx.region_provider(r.name())?),
                 None => None,
+            };
+            // 词表的等价类与蕴含：本次执行读取一次（编译任务的同一份读取），之后的修改从下一次执行起生效
+            let relations = match region {
+                Some(r) if r.localizable_terms => FactTable::build(tx.compile_vocabulary(None)?),
+                _ => FactTable::default(),
             };
             let llm_record = match description {
                 Some(d) => Some(tx.llm_provider(d.names().0)?),
@@ -319,7 +329,7 @@ impl App {
                 }
                 None => None,
             };
-            (region_record, llm_record, prompt)
+            (region_record, Arc::new(relations), llm_record, prompt)
         };
         if let Some(d) = description
             && prompt.is_none()
@@ -451,6 +461,8 @@ impl App {
                         custom: spec.custom.clone(),
                         localizable_terms: spec.localizable_terms,
                         max_boxes_per_query: spec.max_boxes_per_query,
+                        merge: spec.merge(),
+                        relations,
                     },
                 })
             }

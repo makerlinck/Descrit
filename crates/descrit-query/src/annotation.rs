@@ -622,7 +622,14 @@ fn proposal_view(
             let entries = entries
                 .into_iter()
                 .map(|e| {
-                    let EntryValue::Item { item, query, score } = e.value else {
+                    let EntryValue::Item {
+                        item,
+                        query,
+                        score,
+                        also_matched,
+                        overlaps,
+                    } = e.value
+                    else {
                         return Err(data_err("items proposal entry is not an item"));
                     };
                     Ok(ItemEntryView {
@@ -631,6 +638,8 @@ fn proposal_view(
                         item,
                         query,
                         score,
+                        also_matched,
+                        overlaps,
                         resolution: e.resolution,
                     })
                 })

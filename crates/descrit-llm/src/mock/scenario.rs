@@ -188,10 +188,13 @@ pub enum RegionScenario {
     MalformedBoxes,
     /// 第一个查询返回 20 个互不重叠的框（超过请求的 max_boxes_per_query 的上限 16）
     TooManyBoxes,
+    /// 可定位词条与自定义查询都给出同一个框（`[0.25, 0.2, 0.65, 0.7]`，分数依次为 0.9、0.8……至少 0.5），
+    /// 其余查询照常：相关查询的合并与重叠
+    SameBox,
 }
 
 impl RegionScenario {
-    pub const ALL: [RegionScenario; 11] = [
+    pub const ALL: [RegionScenario; 12] = [
         Self::Default,
         Self::OutOfRange,
         Self::Inverted,
@@ -203,6 +206,7 @@ impl RegionScenario {
         Self::Empty,
         Self::MalformedBoxes,
         Self::TooManyBoxes,
+        Self::SameBox,
     ];
 
     /// 选择这个场景的颜色（与 LLM 场景的颜色都不同）。
@@ -682,6 +686,16 @@ pub(crate) fn region_results(scenario: RegionScenario, queries: &[Query]) -> Vec
                     {"box": [0.1, 0.2, 0.6, 0.7], "score": -0.1, "text": 5},
                 ]);
                 r["points"] = json!([[0.5], [0.1, 0.2], "x"]);
+            }
+        }
+        S::SameBox => {
+            let mut n = 0;
+            for (r, q) in results.iter_mut().zip(queries) {
+                if q.kind == "term" || q.kind == "custom" {
+                    let score = (0.9 - 0.1 * f64::from(n)).max(0.5);
+                    r["boxes"] = json!([{"box": [0.25, 0.2, 0.65, 0.7], "score": score}]);
+                    n += 1;
+                }
             }
         }
         S::TooManyBoxes => {

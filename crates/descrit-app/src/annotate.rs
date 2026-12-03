@@ -9,12 +9,13 @@ use std::thread::JoinHandle;
 use descrit_domain::prompt::{PresetId, PromptPurpose, PromptRef};
 use descrit_domain::{
     AnnotateCounts, AnnotateRun, AssetId, AssetStatus, BaselineContent, CommitKind,
-    DescriptionRunSpec, EntryResolution, ErrorCode, GateInput, ItemOutcome, ItemResult, Job,
-    JobError, JobId, JobItem, JobParams, JobStatus, MAX_TAGS, MediaType, PROVIDER_WD14, Proposal,
-    ProposalEntry, ProposalId, ProposalKind, ProposalStatus, RatingScores, RegionQueryKind,
-    RegionRunSpec, ResourceClass, auto_fill_allowed, cascade_links, drop_rejected, evaluate_gate,
-    normalize_custom_queries, parse_llm_provider_id, parse_region_provider_id, rating_entry,
-    round_confidence, same_open_keys, split_disagreements, tag_entries, valid_model_id,
+    DEFAULT_OVERLAP_IOU, DescriptionRunSpec, EntryResolution, ErrorCode, GateInput, ItemOutcome,
+    ItemResult, Job, JobError, JobId, JobItem, JobParams, JobStatus, MAX_OVERLAP_IOU, MAX_TAGS,
+    MIN_OVERLAP_IOU, MediaType, PROVIDER_WD14, Proposal, ProposalEntry, ProposalId, ProposalKind,
+    ProposalStatus, RatingScores, RegionQueryKind, RegionRunSpec, ResourceClass, auto_fill_allowed,
+    cascade_links, drop_rejected, evaluate_gate, normalize_custom_queries, parse_llm_provider_id,
+    parse_region_provider_id, rating_entry, round_confidence, same_open_keys, split_disagreements,
+    tag_entries, valid_model_id,
 };
 use serde_json::json;
 
@@ -39,7 +40,8 @@ pub struct RunRequest {
     pub character_threshold: Option<f64>,
 }
 
-/// 区域运行（契约 `RegionRun`）；省略的字段取默认值：只查可定位词条，每个查询至多 4 个框。
+/// 区域运行（契约 `RegionRun`）；省略的字段取默认值：只查可定位词条，每个查询至多 4 个框，合并相关查询的
+/// 重复框（IoU 下限 0.8）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RegionRunRequest {
     pub provider: String,
@@ -47,6 +49,8 @@ pub struct RegionRunRequest {
     pub custom: Option<Vec<String>>,
     pub fixed: Option<Vec<RegionQueryKind>>,
     pub max_boxes_per_query: Option<u32>,
+    pub merge_related: Option<bool>,
+    pub overlap_iou: Option<f64>,
 }
 
 /// 画面描述运行（契约 `DescriptionRun`）；省略的参考类别为 true，参考词条至多 48 个。
@@ -223,12 +227,21 @@ fn region_run(r: &RegionRunRequest, at: &dyn Fn(&str) -> String) -> AppResult<Re
             format!("max_boxes_per_query must be in 1..={MAX_BOXES}"),
         ));
     }
+    let overlap_iou = r.overlap_iou.unwrap_or(DEFAULT_OVERLAP_IOU);
+    if !(MIN_OVERLAP_IOU..=MAX_OVERLAP_IOU).contains(&overlap_iou) {
+        return Err(invalid_at(
+            at("overlap_iou"),
+            format!("overlap_iou must be in [{MIN_OVERLAP_IOU}, {MAX_OVERLAP_IOU}]"),
+        ));
+    }
     Ok(RegionRunSpec {
         provider: r.provider.clone(),
         localizable_terms,
         custom,
         fixed,
         max_boxes_per_query: max_boxes,
+        merge_related: r.merge_related.unwrap_or(true),
+        overlap_iou,
     })
 }
 

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use descrit_domain::compile::{FactTable, Facts};
 use descrit_domain::prompt::ResolvedPrompt;
 use descrit_domain::prompt::desc::{
     self, DescriptionProblem, ParsedDescription, ReferenceCandidate, ReferenceOptions,
@@ -12,9 +13,9 @@ use descrit_domain::prompt::desc::{
 };
 use descrit_domain::{
     BaselineContent, BaselineItem, JsonMode, LinkDrops, LinkRefs, LlmReplyVerdict, LocalizableTerm,
-    NlLink, NlVerdict, QueryPlan, ReferenceSize, RegionInfo, RegionOutcome, RegionQueryKind,
-    SurfaceTerm, TermCategory, align_links, default_localizable, order_localizable_terms,
-    plan_region_queries, process_region_reply, surface_links,
+    MergeOptions, NlLink, NlVerdict, QueryPlan, QueryTerm, ReferenceSize, RegionInfo,
+    RegionOutcome, RegionQueryKind, SurfaceTerm, TermCategory, align_links, default_localizable,
+    order_localizable_terms, plan_region_queries, process_region_reply, surface_links,
 };
 
 use crate::{
@@ -143,6 +144,10 @@ pub(crate) struct RegionRunCtx {
     pub custom: Vec<String>,
     pub localizable_terms: bool,
     pub max_boxes_per_query: u32,
+    pub merge: MergeOptions,
+    /// 词表的等价类与蕴含（开始执行时读取一次；不查可定位词条时为空）：可定位词条按等价类规划查询，
+    /// 相关查询的关系按蕴含判定
+    pub relations: Arc<FactTable>,
 }
 
 /// 区域运行的结果。
@@ -157,8 +162,9 @@ pub(crate) struct RegionDone {
     pub attempts: u32,
 }
 
-/// 可定位词条的查询顺序（基准 tags 加本次 tagger 的结果）。
-fn localizable_terms(inputs: &RemoteInputs<'_>) -> Vec<String> {
+/// 可定位词条（基准 tags 加本次 tagger 的结果）按查询的顺序，带上词表中的等价类与蕴含（资源库中没有的名称
+/// 自成一类）。
+fn localizable_terms(inputs: &RemoteInputs<'_>, relations: &FactTable) -> Vec<QueryTerm> {
     let terms: Vec<LocalizableTerm> = inputs
         .candidates()
         .into_iter()
@@ -170,6 +176,16 @@ fn localizable_terms(inputs: &RemoteInputs<'_>) -> Vec<String> {
         })
         .collect();
     order_localizable_terms(&terms)
+        .into_iter()
+        .map(|name| match relations.term(&name) {
+            Some(f) => QueryTerm {
+                class: f.class.clone(),
+                implies: f.implies.clone(),
+                name,
+            },
+            None => QueryTerm::unknown(&name),
+        })
+        .collect()
 }
 
 /// 区域定位：没有查询时不发出请求（`log` 不变）；否则这次 `locate` 的每次尝试记入 `log`。
@@ -181,7 +197,7 @@ pub(crate) fn run_region(
     cancel: &Cancel,
 ) -> Result<RegionDone, StepFailure> {
     let terms = if ctx.localizable_terms {
-        localizable_terms(inputs)
+        localizable_terms(inputs, &ctx.relations)
     } else {
         Vec::new()
     };
@@ -202,6 +218,7 @@ pub(crate) fn run_region(
             &provider_version,
             &inputs.base.items,
             ctx.max_boxes_per_query,
+            ctx.merge,
         );
         return Ok(RegionDone {
             provider_version,
@@ -231,6 +248,7 @@ pub(crate) fn run_region(
         &provider_version,
         &inputs.base.items,
         ctx.max_boxes_per_query,
+        ctx.merge,
     );
     if outcome.all_failed() {
         return Err(StepFailure::Invalid(
@@ -1139,6 +1157,8 @@ mod tests {
             custom: vec![],
             localizable_terms: true,
             max_boxes_per_query: 4,
+            merge: MergeOptions::default(),
+            relations: Default::default(),
         };
         let done = run_region(&region, &ctx, &inputs, &mut CallLog::new(), &cancel()).unwrap();
         let sent: Vec<String> = region.1.lock().unwrap()[0]

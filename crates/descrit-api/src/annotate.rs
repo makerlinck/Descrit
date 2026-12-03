@@ -76,6 +76,10 @@ pub enum RunBody {
         queries: Option<RegionQueriesBody>,
         #[serde(default)]
         max_boxes_per_query: Option<u32>,
+        #[serde(default)]
+        merge_related: Option<bool>,
+        #[serde(default)]
+        overlap_iou: Option<f64>,
     },
     Description {
         provider: String,
@@ -149,6 +153,8 @@ fn run_request(r: RunBody) -> AnnotatorRun {
             provider,
             queries,
             max_boxes_per_query,
+            merge_related,
+            overlap_iou,
         } => {
             let q = queries.unwrap_or_default();
             AnnotatorRun::Region(RegionRunRequest {
@@ -157,6 +163,8 @@ fn run_request(r: RunBody) -> AnnotatorRun {
                 custom: q.custom,
                 fixed: q.fixed,
                 max_boxes_per_query,
+                merge_related,
+                overlap_iou,
             })
         }
         RunBody::Description {

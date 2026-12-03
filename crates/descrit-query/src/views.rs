@@ -7,8 +7,8 @@ use descrit_domain::{
     ItemQuery, ItemStatus, ItemsSignals, JobError, JobId, JobKind, JobResult, JobStatus, MediaType,
     NlGateSettings, NlLink, NlSignals, NlVerdict, Promotion, ProposalId, ProposalStatus, Rating,
     RatingScores, ReferenceCategory, ReferenceFormat, ReferenceSize, ReferenceTermId,
-    ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId, TermTrait,
-    Timestamp, VocabularyId,
+    RegionQueryHit, ResourceClass, ReviewState, RevisionAction, SourceId, TermCategory, TermId,
+    TermTrait, Timestamp, VocabularyId,
 };
 use serde::Serialize;
 
@@ -610,6 +610,10 @@ pub struct ItemEntryView {
     pub query: ItemQuery,
     /// 提供方没有校准过的置信度时为 None
     pub score: Option<f64>,
+    /// 并入这个条目的其它查询
+    pub also_matched: Vec<RegionQueryHit>,
+    /// 与这个条目高度重叠、但没有合并的查询的文字
+    pub overlaps: Vec<String>,
     pub resolution: EntryResolution,
 }
 

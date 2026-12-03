@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::prompt::{PromptPurpose, PromptRef};
 use crate::{
-    GateResult, JsonMode, LinkDrops, MAX_REASON_CHARS, ProposalEntry, RegionQueryKind, RegionStatus,
+    DEFAULT_OVERLAP_IOU, GateResult, JsonMode, LinkDrops, MAX_REASON_CHARS, MergeOptions,
+    ProposalEntry, RegionOverlapPair, RegionQueryKind, RegionStatus,
 };
 
 /// LLM 提供方下一个模型的标注提供方 id：`llm:<提供方>/<模型 key>`。
@@ -41,7 +42,7 @@ fn valid_remote_name(s: &str) -> bool {
 }
 
 /// 区域运行（契约 `RegionRun`，默认值已补全、自定义查询已规范化）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegionRunSpec {
     /// `region:<名称>`
@@ -51,6 +52,20 @@ pub struct RegionRunSpec {
     /// watermark、text、border 中的若干个
     pub fixed: Vec<RegionQueryKind>,
     pub max_boxes_per_query: u32,
+    /// 合并相关查询的重复框（较早的任务参数没有这一项：取契约的默认值）
+    #[serde(default = "default_merge_related")]
+    pub merge_related: bool,
+    /// 合并与重叠标记的 IoU 下限，0.5–0.95
+    #[serde(default = "default_overlap_iou")]
+    pub overlap_iou: f64,
+}
+
+fn default_merge_related() -> bool {
+    true
+}
+
+fn default_overlap_iou() -> f64 {
+    DEFAULT_OVERLAP_IOU
 }
 
 impl RegionRunSpec {
@@ -58,10 +73,26 @@ impl RegionRunSpec {
         parse_region_provider_id(&self.provider).unwrap_or(&self.provider)
     }
 
-    /// 参数的哈希：查询的配置，以及实际使用的图像长边上限（提供方的设置与 `/info` 报告的较小者）。
+    pub fn merge(&self) -> MergeOptions {
+        MergeOptions {
+            merge_related: self.merge_related,
+            overlap_iou: self.overlap_iou,
+        }
+    }
+
+    /// 参数的哈希：查询的配置、相关查询的合并（只在可定位词条的查询之间进行：不查询可定位词条时两个参数都不计入；
+    /// 不合并时 IoU 下限不影响结果，不计入），以及实际使用的图像长边上限（提供方的设置与 `/info` 报告的较小者）。
     /// 同一提供方、同样参数的重跑才沿用上次拒绝的条目。
     pub fn params_hash(&self, max_image_edge: u32) -> String {
         let mut v = serde_json::to_value(self).expect("serializable");
+        if let Some(o) = v.as_object_mut() {
+            if !self.localizable_terms {
+                o.remove("merge_related");
+            }
+            if !self.localizable_terms || !self.merge_related {
+                o.remove("overlap_iou");
+            }
+        }
         v["max_image_edge"] = max_image_edge.into();
         params_hash(&v)
     }
@@ -152,10 +183,13 @@ pub struct RegionQuerySignal {
     pub text: String,
     pub status: RegionStatus,
     pub boxes: u32,
+    /// 并入其它查询的条目的框数（较早的提议没有这一项：按 0 读取）
+    #[serde(default)]
+    pub merged: u32,
 }
 
-/// 契约 `ItemsSignals`。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 契约 `ItemsSignals`。较早的提议没有 merged_boxes 与 overlap_pairs：按 0 与空读取。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemsSignals {
     pub queries: Vec<RegionQuerySignal>,
@@ -163,6 +197,10 @@ pub struct ItemsSignals {
     pub not_located: Vec<String>,
     pub dropped_boxes: u32,
     pub dropped_results: u32,
+    #[serde(default)]
+    pub merged_boxes: u32,
+    #[serde(default)]
+    pub overlap_pairs: Vec<RegionOverlapPair>,
 }
 
 /// 分歧数的上限（契约 `NlSignals.disagreements_outside_base`）。
@@ -232,17 +270,67 @@ mod tests {
             custom: vec![],
             fixed: vec![RegionQueryKind::Watermark],
             max_boxes_per_query: 4,
+            merge_related: true,
+            overlap_iou: 0.8,
         };
         assert_eq!(r.params_hash(1280).len(), 64);
         assert_eq!(r.params_hash(1280), r.clone().params_hash(1280));
-        assert_ne!(
-            r.params_hash(1280),
+        for other in [
             RegionRunSpec {
                 max_boxes_per_query: 5,
                 ..r.clone()
+            },
+            RegionRunSpec {
+                merge_related: false,
+                ..r.clone()
+            },
+            RegionRunSpec {
+                overlap_iou: 0.85,
+                ..r.clone()
+            },
+        ] {
+            assert_ne!(r.params_hash(1280), other.params_hash(1280), "{other:?}");
+        }
+        // 不合并时 IoU 下限不进入参数：只有 merge_related 为 false
+        let off = RegionRunSpec {
+            merge_related: false,
+            ..r.clone()
+        };
+        assert_eq!(
+            off.params_hash(1280),
+            RegionRunSpec {
+                overlap_iou: 0.5,
+                ..off.clone()
             }
             .params_hash(1280)
         );
+        let mut hashed = serde_json::to_value(&off).unwrap();
+        hashed.as_object_mut().unwrap().remove("overlap_iou");
+        hashed["max_image_edge"] = 1280.into();
+        assert_eq!(off.params_hash(1280), params_hash(&hashed));
+        // 不查询可定位词条时没有可合并的查询：两个参数都不进入
+        let fixed_only = RegionRunSpec {
+            localizable_terms: false,
+            ..r.clone()
+        };
+        for other in [
+            RegionRunSpec {
+                merge_related: false,
+                ..fixed_only.clone()
+            },
+            RegionRunSpec {
+                overlap_iou: 0.5,
+                ..fixed_only.clone()
+            },
+        ] {
+            assert_eq!(fixed_only.params_hash(1280), other.params_hash(1280));
+        }
+        let mut hashed = serde_json::to_value(&fixed_only).unwrap();
+        let o = hashed.as_object_mut().unwrap();
+        o.remove("merge_related");
+        o.remove("overlap_iou");
+        hashed["max_image_edge"] = 1280.into();
+        assert_eq!(fixed_only.params_hash(1280), params_hash(&hashed));
         assert_ne!(
             r.params_hash(1280),
             r.params_hash(1024),
@@ -307,8 +395,33 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"provider": "region:la", "localizable_terms": true, "custom": [],
-                "fixed": ["watermark"], "max_boxes_per_query": 4})
+                "fixed": ["watermark"], "max_boxes_per_query": 4, "merge_related": true,
+                "overlap_iou": 0.8})
         );
+        // 较早的任务参数没有合并的两项：取契约的默认值
+        let older: RegionRunSpec = serde_json::from_value(serde_json::json!({
+            "provider": "region:la", "localizable_terms": true, "custom": [],
+            "fixed": ["watermark"], "max_boxes_per_query": 4
+        }))
+        .unwrap();
+        assert_eq!(older, r);
+    }
+
+    #[test]
+    fn older_items_signals_read_with_defaults() {
+        let older: ItemsSignals = serde_json::from_value(serde_json::json!({
+            "queries": [{"kind": "term", "text": "bow", "status": "ok", "boxes": 1}],
+            "truncated_queries": 0, "not_located": [], "dropped_boxes": 0, "dropped_results": 0
+        }))
+        .unwrap();
+        assert_eq!(older.queries[0].merged, 0);
+        assert_eq!(older.merged_boxes, 0);
+        assert!(older.overlap_pairs.is_empty());
+        // 新的字段总是写出
+        let v = serde_json::to_value(&older).unwrap();
+        assert_eq!(v["queries"][0]["merged"], 0);
+        assert_eq!(v["merged_boxes"], 0);
+        assert_eq!(v["overlap_pairs"], serde_json::json!([]));
     }
 
     #[test]
