@@ -1,13 +1,23 @@
-// 标注模式的区域条目提议（虚线行与虚线框、score、OCR 原文、信号、逐条接受与拒绝、保存时过滤条目关联）
+// 标注模式的区域条目提议（虚线行与虚线框、score、OCR 原文、信号、逐条接受与拒绝、保存时过滤条目关联；
+// 相关查询的合并：也匹配、重叠的警示标记、合并的框数与评估用的跨查询重叠对）
 // 与 LLM 的分歧（remove 样式、理由作为第二行、没有置信度时不显示数值）。
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
-import type { BaselineItem, BaselineSaveDraft } from "../../api/types";
+import { createQueryClient } from "../../App";
+import type {
+  BaselineItem,
+  BaselineSaveDraft,
+  ItemProposalEntry,
+  ItemsSignals,
+} from "../../api/types";
 import { t } from "../../i18n/zh";
 import type { MockDb } from "../../mocks/db";
-import { openAnnotate, pickAsset } from "../../test/annotate";
+import { installMockDb } from "../../mocks/node";
+import { BASE_OPTS, openAnnotate, pickAsset } from "../../test/annotate";
 import { recordRequests } from "../../test/renderApp";
+import { type ItemEntry, ItemProposalCard } from "./annotate/ItemProposals";
 
 const commits = (rec: ReturnType<typeof recordRequests>) =>
   rec.requests.filter((r) => r.method === "POST" && /\/baseline$/.test(r.path));
@@ -64,9 +74,9 @@ async function openWithItems() {
       ],
       signals: {
         queries: [
-          { kind: "term", text: "umbrella", status: "ok", boxes: 1 },
-          { kind: "term", text: "hat", status: "empty", boxes: 0 },
-          { kind: "custom", text: "lamp", status: "error", boxes: 0 },
+          { kind: "term", text: "umbrella", status: "ok", boxes: 1, merged: 0 },
+          { kind: "term", text: "hat", status: "empty", boxes: 0, merged: 0 },
+          { kind: "custom", text: "lamp", status: "error", boxes: 0, merged: 0 },
         ],
         not_located: ["hat"],
         dropped_boxes: 2,
@@ -160,6 +170,188 @@ describe("区域条目提议", () => {
         within(screen.getByRole("region", { name: t.itemProposal.title })).getAllByRole("listitem"),
       ).toHaveLength(1),
     );
+  });
+});
+
+describe("区域条目提议 · 相关查询的合并", () => {
+  async function openMerged(signals: Partial<ItemsSignals> = {}) {
+    const { asset } = picked();
+    const id = asset.asset_id;
+    const r = await openAnnotate(id, { seedRemote: true }, (db: MockDb) => {
+      db.injectProposal(id, {
+        kind: "items",
+        provider: REGION,
+        entries: [
+          {
+            item: item("it_propbluebow1", "object", {
+              text: "blue bow",
+              terms: ["blue_bow", "bow", "hair_ornament"],
+            }),
+            query: { kind: "term", text: "blue bow" },
+            score: 0.82,
+            also_matched: [
+              { text: "bow", score: 0.64 },
+              { text: "hair ornament", score: null },
+            ],
+            overlaps: ["red bow", "yellow bow"],
+          },
+          {
+            item: item("it_propumbrel01", "object", { text: "umbrella" }),
+            query: { kind: "term", text: "umbrella" },
+            score: 0.5,
+          },
+        ],
+        signals,
+      });
+    });
+    const card = await screen.findByRole("region", { name: t.itemProposal.title });
+    return { ...r, card };
+  }
+
+  it("行：也匹配的查询（有分数时带分数）与重叠的警示标记（说明也给读屏，接受与拒绝以它为描述）；接受与拒绝的名称不变；没有时不显示", async () => {
+    const { card } = await openMerged();
+    const [bow, umbrella] = within(card).getAllByRole("listitem") as [HTMLElement, HTMLElement];
+    const also = bow.querySelector("[data-also-matched]");
+    expect(also).toHaveTextContent(
+      `${t.itemProposal.alsoMatched} bow ${t.itemProposal.score(0.64)} · hair ornament`,
+    );
+    const overlapText = t.itemProposal.overlapWith("red bow、yellow bow");
+    expect(within(bow).getByText(overlapText)).toBeVisible();
+    const marker = bow.querySelector("[data-overlaps]");
+    expect(marker).toHaveAttribute("title", t.itemProposal.overlapHint);
+    // 说明不只在 title 中：标记内有给读屏的文字，接受与拒绝以标记为描述
+    expect(marker).toHaveTextContent(`${overlapText}。${t.itemProposal.overlapHint}`);
+    // 第二行在查询文字与分数之后
+    expect(bow.textContent).toMatch(/^object\s*blue bow\s*0\.82.*也匹配/);
+    for (const action of [t.itemProposal.accept, t.itemProposal.reject]) {
+      expect(
+        within(bow).getByRole("button", { name: action(rowName("object", "blue bow")) }),
+      ).toHaveAccessibleDescription(`${overlapText}。${t.itemProposal.overlapHint}`);
+      expect(
+        within(umbrella).getByRole("button", { name: action(rowName("object", "umbrella")) }),
+      ).not.toHaveAttribute("aria-describedby");
+    }
+    expect(umbrella.querySelector("[data-also-matched]")).toBeNull();
+    expect(umbrella.querySelector("[data-overlaps]")).toBeNull();
+    // 没有合并与重叠对：底部不显示
+    expect(card.querySelector('[data-signal="merged-boxes"]')).toBeNull();
+    expect(card.querySelector('[data-signal="overlap-pairs"]')).toBeNull();
+  });
+
+  it("底部：合并的框数；跨查询重叠对默认收起，展开为表（关系、IoU、IoS、分数、结果），再按一次收起", async () => {
+    const { card } = await openMerged({
+      merged_boxes: 2,
+      overlap_pairs: [
+        {
+          a: { text: "hair ornament", score: null },
+          b: { text: "blue bow", score: 0.82 },
+          relation: "generic",
+          via: "implication",
+          iou: 0.912,
+          ios: 0.95,
+          outcome: "merged",
+        },
+        {
+          a: { text: "bow", score: 0.64 },
+          b: { text: "blue bow", score: 0.82 },
+          relation: "generic",
+          via: "suffix",
+          iou: 0.874,
+          ios: 0.93,
+          outcome: "merged",
+        },
+        {
+          a: { text: "blue bow", score: 0.82 },
+          b: { text: "red bow", score: 0.7 },
+          relation: "sibling",
+          via: null,
+          iou: 0.85,
+          ios: 0.9,
+          outcome: "flagged",
+        },
+        {
+          a: { text: "umbrella", score: 0.5 },
+          b: { text: "neon sign", score: null },
+          relation: "unrelated",
+          via: null,
+          iou: 0.31,
+          ios: 0.6,
+          outcome: "none",
+        },
+      ],
+    });
+    expect(card).toHaveTextContent(t.itemProposal.mergedBoxes(2));
+    const toggle = within(card).getByRole("button", { name: t.itemProposal.overlapPairs(4) });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByRole("table")).toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const table = within(card).getByRole("table", { name: t.itemProposal.overlapTable });
+    const c = t.itemProposal.overlapColumns;
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((h) => h.textContent),
+    ).toEqual([c.a, c.b, c.relation, c.iou, c.ios, c.score, c.outcome]);
+    const rows = within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) =>
+        within(r)
+          .getAllByRole("cell")
+          .map((x) => x.textContent),
+      );
+    expect(rows).toEqual([
+      ["hair ornament", "blue bow", "A 泛于 B · 蕴含", "0.912", "0.950", "— / 0.82", "合并"],
+      ["bow", "blue bow", "A 泛于 B · 后缀", "0.874", "0.930", "0.64 / 0.82", "合并"],
+      ["blue bow", "red bow", "兄弟", "0.850", "0.900", "0.82 / 0.70", "标记"],
+      ["umbrella", "neon sign", "无关", "0.310", "0.600", "0.50 / —", "—"],
+    ]);
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByRole("table")).toBeNull();
+  });
+});
+
+describe("区域条目提议 · 较早的服务端", () => {
+  it("条目没有 also_matched 与 overlaps 时照常显示（按空读取）", async () => {
+    installMockDb({ ...BASE_OPTS, seedRemote: true });
+    // 直接构造条目（不经过 mock 的提议）：模拟较早的服务端缺少这两个字段的响应
+    const entry = {
+      key: "add:it_propold00001",
+      op: "add",
+      item: item("it_propold00001", "object", { text: "umbrella" }),
+      query: { kind: "term", text: "umbrella" },
+      score: 0.7,
+      resolution: "open",
+    } as unknown as ItemProposalEntry;
+    const e: ItemEntry = { proposalId: "p1", kind: "items", provider: REGION, entry };
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <ItemProposalCard
+          provider={REGION}
+          proposal={null}
+          entries={[e]}
+          terms={new Map()}
+          highlightId={null}
+          onAccept={() => {}}
+          onReject={() => {}}
+          onHighlight={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    const card = await screen.findByRole("region", { name: t.itemProposal.title });
+    const row = within(card).getByRole("listitem");
+    expect(row).toHaveTextContent("umbrella");
+    expect(row.querySelector("[data-also-matched]")).toBeNull();
+    expect(row.querySelector("[data-overlaps]")).toBeNull();
+    expect(
+      within(row).getByRole("button", {
+        name: t.itemProposal.accept(rowName("object", "umbrella")),
+      }),
+    ).not.toHaveAttribute("aria-describedby");
   });
 });
 

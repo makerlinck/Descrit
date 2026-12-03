@@ -207,6 +207,8 @@ describe("任务队列浮层", () => {
           provider: "region:locate-local",
           queries: { localizable_terms: true, custom: [], fixed: ["text"] },
           max_boxes_per_query: 4,
+          merge_related: true,
+          overlap_iou: 0.8,
         },
         {
           type: "description",

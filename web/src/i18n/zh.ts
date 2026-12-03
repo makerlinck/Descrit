@@ -540,6 +540,11 @@ export const zh = {
     removeQuery: (q: string) => `移除 ${q}`,
     queryCount: (count: number, max: number) => `${count} / ${max}`,
     maxBoxes: "每个查询的框数",
+    duplicates: "重复框",
+    mergeRelated: "合并相关查询的重复框",
+    mergeRelatedHint:
+      "一个可定位词条比另一个泛（如 bow 与 blue bow）、落在同一处的框合并为一个条目；兄弟词条（如 blue bow 与 red bow）不合并，只标出重叠",
+    overlapIou: "重叠阈值（IoU）",
     termRefs: "词条参考",
     refs: {
       character: "角色",
@@ -773,6 +778,36 @@ export const zh = {
     erroredQueries: (count: number) => `出错的查询 ${n(count)}`,
     truncatedQueries: (count: number) => `未发送的查询 ${n(count)}`,
     calls: "调用记录",
+    alsoMatched: "也匹配",
+    overlapWith: (texts: string) => `与 ${texts} 重叠`,
+    overlapHint: "同一处可能被两个词条同时命中，审核时只保留其中一个",
+    mergedBoxes: (count: number) => `合并 ${n(count)} 个框`,
+    overlapPairs: (count: number) => `跨查询重叠 ${n(count)} 对`,
+    overlapTable: "跨查询重叠",
+    overlapColumns: {
+      a: "A",
+      b: "B",
+      relation: "关系",
+      iou: "IoU",
+      ios: "IoS",
+      score: "分数 A / B",
+      outcome: "结果",
+    },
+    relation: {
+      generic: "A 泛于 B",
+      equivalent: "等价",
+      sibling: "兄弟",
+      unrelated: "无关",
+    } satisfies Record<"generic" | "equivalent" | "sibling" | "unrelated", string>,
+    via: {
+      implication: "蕴含",
+      suffix: "后缀",
+    } satisfies Record<"implication" | "suffix", string>,
+    outcome: {
+      merged: "合并",
+      flagged: "标记",
+      none: "—",
+    } satisfies Record<"merged" | "flagged" | "none", string>,
   },
 
   nlProposal: {

@@ -2,6 +2,7 @@
 // 结构不符合（版本不同、字段缺失或取值不合法）时整体回到默认值。提供方记 id，不存在时由弹窗回到默认。
 // v2 在画面描述中加入按 LLM 提供方记住的提示词预设与版本；读到 v1 时迁移（没有记住的提示词，即内置预设），
 // 保存时写 v2 并删去 v1。
+// 区域条目的相关查询合并（开关与 IoU 阈值）按区域提供方另记在单独的键中，不改变 v2 的结构。
 import type { PromptRef } from "../../api/types";
 
 export type AnnotateMode = "full" | "tags" | "nl" | "items";
@@ -197,6 +198,53 @@ export function saveAnnotatePrefs(prefs: AnnotatePrefs) {
   try {
     localStorage.setItem(ANNOTATE_PREFS_KEY, JSON.stringify(prefs));
     localStorage.removeItem(ANNOTATE_PREFS_V1_KEY);
+  } catch {
+    // 存储不可用（隐私模式、配额）时不记住
+  }
+}
+
+// ---------- 区域条目的相关查询合并（单独的键） ----------
+
+/** 相关查询的合并（RegionRun.merge_related 与 overlap_iou） */
+export interface RegionMergePrefs {
+  related: boolean;
+  /** 0.5–0.95 */
+  iou: number;
+}
+
+/** 各区域提供方上次的合并设置：`{ v: 1, providers: { <provider>: RegionMergePrefs } }` */
+export const REGION_MERGE_KEY = "descrit.annotateDialog.regionMerge.v1";
+/** 记住的合并设置最多这么多个提供方（越靠后越近：改动时移到最后） */
+const MAX_REMEMBERED_MERGES = 64;
+export const MIN_OVERLAP_IOU = 0.5;
+export const MAX_OVERLAP_IOU = 0.95;
+/** 没有记住时的合并设置（与契约的默认值一致） */
+export const DEFAULT_REGION_MERGE: Readonly<RegionMergePrefs> = { related: true, iou: 0.8 };
+
+export const isOverlapIou = (v: unknown): v is number =>
+  typeof v === "number" && v >= MIN_OVERLAP_IOU && v <= MAX_OVERLAP_IOU;
+
+/** 记住的合并设置：结构或版本不符时为空；不合法的条目逐条丢弃；超过上限时保留最近的 */
+export function loadRegionMerge(): Record<string, RegionMergePrefs> {
+  const out: Record<string, RegionMergePrefs> = {};
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(REGION_MERGE_KEY) ?? "null");
+    if (!isObj(raw) || raw.v !== 1 || !isObj(raw.providers)) return out;
+    for (const [provider, v] of Object.entries(raw.providers).slice(-MAX_REMEMBERED_MERGES)) {
+      if (!isId(provider) || !isObj(v) || !isBool(v.related) || !isOverlapIou(v.iou)) continue;
+      out[provider] = { related: v.related, iou: v.iou };
+    }
+  } catch {
+    // 读取失败（不是 JSON、存储不可用）时没有记住的值
+  }
+  return out;
+}
+
+/** providers 按最近改动排序（越靠后越近）；超过上限时去掉最早的，不调整顺序 */
+export function saveRegionMerge(providers: Readonly<Record<string, RegionMergePrefs>>) {
+  try {
+    const kept = Object.fromEntries(Object.entries(providers).slice(-MAX_REMEMBERED_MERGES));
+    localStorage.setItem(REGION_MERGE_KEY, JSON.stringify({ v: 1, providers: kept }));
   } catch {
     // 存储不可用（隐私模式、配额）时不记住
   }

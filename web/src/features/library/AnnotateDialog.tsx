@@ -4,7 +4,9 @@
 // - 依赖的数据都加载完之后才建立表单：模式与参数在打开时由本机记住的值得出（annotatePrefs），之后只随用户的操作变化；
 //   记住的提供方不存在时回到第一个可用的；
 // - 提交时的 409（模型、LLM 或区域提供方不可用）在弹窗内显示并给出设置的入口，直到换了提供方，或刷新后的列表显示它可用；
-// - 画面描述的提示词：预设与版本（跟随最新或固定的版本），按 LLM 提供方记住上次的选择；记住的预设已不存在时回到内置预设。
+// - 画面描述的提示词：预设与版本（跟随最新或固定的版本），按 LLM 提供方记住上次的选择；记住的预设已不存在时回到内置预设；
+// - 区域条目的相关查询合并（开关与 IoU 阈值）按区域提供方记在单独的键中（annotatePrefs 的 REGION_MERGE_KEY）；
+//   关闭时阈值不可编辑，请求中仍带上两个字段。
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -76,13 +78,20 @@ import {
   ANNOTATE_MODES,
   type AnnotateMode,
   type AnnotatePrefs,
+  DEFAULT_REGION_MERGE,
   FIXED_QUERIES,
   type FixedQuery,
+  isOverlapIou,
   loadAnnotatePrefs,
+  loadRegionMerge,
   MAX_CUSTOM_QUERIES,
+  MAX_OVERLAP_IOU,
+  MIN_OVERLAP_IOU,
   normalizeQuery,
+  type RegionMergePrefs,
   recentPrompts,
   saveAnnotatePrefs,
+  saveRegionMerge,
   type TaggerKind,
 } from "./annotatePrefs";
 import { type PickerGroup, ProviderPicker } from "./ProviderPicker";
@@ -125,6 +134,12 @@ interface RegionForm {
   maxBoxes: string;
 }
 
+/** 一个区域提供方的相关查询合并（阈值为输入中的文字） */
+interface MergeForm {
+  related: boolean;
+  iou: string;
+}
+
 interface DescriptionForm {
   provider: string | null;
   character: boolean;
@@ -154,6 +169,18 @@ function parseCount(v: string, min: number, max: number): number | null {
   const n = Number(v);
   return v.trim() !== "" && Number.isInteger(n) && n >= min && n <= max ? n : null;
 }
+
+function parseIou(v: string): number | null {
+  const n = Number(v);
+  return v.trim() !== "" && isOverlapIou(n) ? n : null;
+}
+
+/** 记住的阈值原样显示（0.875 仍为 0.875）；只有默认的 0.8 显示为 0.80 */
+const mergeForm = (m: Readonly<RegionMergePrefs>): MergeForm => ({
+  related: m.related,
+  iou: m.iou === DEFAULT_REGION_MERGE.iou ? m.iou.toFixed(2) : String(m.iou),
+});
+const DEFAULT_MERGE_FORM = mergeForm(DEFAULT_REGION_MERGE);
 
 /** 下拉的初始值：记住的（仍在列表中）优先，其次是第一个可用的，再次是第一个 */
 function pickProvider(remembered: string | null, list: readonly Annotator[]): string | null {
@@ -347,6 +374,23 @@ function AnnotateForm({
     provider: pickProvider(prefs.region.provider, regionList),
     maxBoxes: String(prefs.region.maxBoxes),
   }));
+  /**
+   * 各区域提供方的合并设置（记住的与用户改过的）；没有的为默认。只在打开时读一次。
+   * 顺序为最近改动（越靠后越近）：改动一个提供方的设置时把它移到最后，只是切换提供方不改变顺序
+   */
+  const [mergeMap, setMergeMap] = useState<Record<string, MergeForm>>(() =>
+    Object.fromEntries(Object.entries(loadRegionMerge()).map(([k, v]) => [k, mergeForm(v)])),
+  );
+  const merge = (region.provider ? mergeMap[region.provider] : undefined) ?? DEFAULT_MERGE_FORM;
+  const setMerge = (patch: Partial<MergeForm>) => {
+    const provider = region.provider;
+    if (provider) {
+      setMergeMap((m) => {
+        const { [provider]: mine, ...rest } = m;
+        return { ...rest, [provider]: { ...(mine ?? DEFAULT_MERGE_FORM), ...patch } };
+      });
+    }
+  };
   const [desc, setDesc] = useState<DescriptionForm>(() => ({
     ...prefs.description,
     provider: pickProvider(prefs.description.provider, llmList),
@@ -434,6 +478,14 @@ function AnnotateForm({
       },
     });
   }, [mode, steps, tagger, region, desc, promptMap, descPresets, presetsFailed]);
+  // 合并设置另存（不改变上面 v2 的结构），按 mergeMap 的顺序；阈值无效时记默认值
+  useEffect(() => {
+    const merges: Record<string, RegionMergePrefs> = {};
+    for (const [provider, m] of Object.entries(mergeMap)) {
+      merges[provider] = { related: m.related, iou: parseIou(m.iou) ?? DEFAULT_REGION_MERGE.iou };
+    }
+    saveRegionMerge(merges);
+  }, [mergeMap]);
 
   // ---------- 可用性 ----------
 
@@ -476,6 +528,9 @@ function AnnotateForm({
   const general = parseThreshold(tagger.general);
   const character = parseThreshold(tagger.character);
   const maxBoxes = parseCount(region.maxBoxes, 1, 16);
+  const overlapIou = parseIou(merge.iou);
+  // 不合并时阈值不可编辑，也不挡住运行（输入的值无效时发送默认值）
+  const iouOk = !merge.related || overlapIou !== null;
   const maxTerms = parseCount(desc.maxTerms, 0, 128);
   const hasQuery = region.localizable || region.fixed.length > 0 || region.custom.length > 0;
   const runOf: Record<StepKey, AnnotatorRun | null> = {
@@ -491,7 +546,7 @@ function AnnotateForm({
           }
         : null,
     region:
-      regionSel && hasQuery && maxBoxes !== null
+      regionSel && hasQuery && maxBoxes !== null && iouOk
         ? {
             type: "region",
             provider: regionSel.provider,
@@ -501,6 +556,8 @@ function AnnotateForm({
               fixed: FIXED_QUERIES.filter((f) => region.fixed.includes(f)),
             },
             max_boxes_per_query: maxBoxes,
+            merge_related: merge.related,
+            overlap_iou: overlapIou ?? DEFAULT_REGION_MERGE.iou,
           }
         : null,
     description:
@@ -962,6 +1019,31 @@ function AnnotateForm({
             onChange={(v) => setRegion((r) => ({ ...r, maxBoxes: v }))}
           />
         </Row>
+        <Row compact={compact} label={t.annotateDialog.duplicates} group>
+          <span className={s.checks}>
+            <Check
+              checked={merge.related}
+              disabled={off}
+              title={t.annotateDialog.mergeRelatedHint}
+              onChange={(on) => setMerge({ related: on })}
+            >
+              {t.annotateDialog.mergeRelated}
+            </Check>
+            <span className={cx(s.inline, !merge.related && s.inlineOff)}>
+              <label htmlFor={`${ids}-iou`}>{t.annotateDialog.overlapIou}</label>
+              <NumberInput
+                id={`${ids}-iou`}
+                value={merge.iou}
+                valid={iouOk}
+                min={MIN_OVERLAP_IOU}
+                max={MAX_OVERLAP_IOU}
+                step={0.05}
+                disabled={off || !merge.related}
+                onChange={(v) => setMerge({ iou: v })}
+              />
+            </span>
+          </span>
+        </Row>
         <Row compact={compact} label={t.annotateDialog.destination}>
           {destination(["items"], compact)}
         </Row>
@@ -1348,15 +1430,18 @@ function Check({
   children,
   mono,
   disabled,
+  title,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   children: ReactNode;
   mono?: boolean;
   disabled?: boolean;
+  /** 悬停时的说明 */
+  title?: string;
 }) {
   return (
-    <label className={cx(s.check, mono && s.mono)}>
+    <label className={cx(s.check, mono && s.mono)} title={title}>
       <input
         type="checkbox"
         className={u.checkbox}

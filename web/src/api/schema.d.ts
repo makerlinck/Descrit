@@ -3702,8 +3702,10 @@ export interface components {
              * @enum {string}
              */
             status: "ok" | "empty" | "error";
-            /** @description 这个查询最终成为条目的框数（丢弃与去重之后） */
+            /** @description 这个查询最终成为条目的框数（丢弃、去重与合并之后） */
             boxes: number;
+            /** @description 这个查询并入其它查询的条目的框数（见 RegionRun 的相关查询合并） */
+            merged: number;
         };
         /**
          * @description 区域提供方找到的一个区域。item 是完整的条目，id 由内容确定性地生成：同一提供方、同一模型、同一查询与（量化后的）位置得到同一个 id，
@@ -3723,19 +3725,59 @@ export interface components {
             };
             /** @description 提供方给出的分数（不保证校准，不同提供方之间不可比较），只用于显示，不参与筛选或自动接受；提供方不给分数时为 null（不伪造），界面不显示 */
             score: number | null;
+            /** @description 并入这个条目的其它查询（比它泛的查询落在同一处的框），按候选顺序；同一查询只列一次，分数取较大的非 null 值 */
+            also_matched: components["schemas"]["RegionQueryHit"][];
+            /**
+             * @description 与这个条目高度重叠、但没有合并的查询的文字（兄弟查询，或者分量中没有唯一最具体的查询）：可能是同一处被两个词条命中。
+             *     只列出本结果中的条目（超出 64 个上限而丢弃的不列出）
+             */
+            overlaps: string[];
             resolution: components["schemas"]["EntryResolution"];
+        };
+        RegionQueryHit: {
+            /** @description 查询文字 */
+            text: string;
+            score: number | null;
+        };
+        /** @description 来自不同查询（可定位词条与自定义查询）的两个框，合并之前记录，用于评估合并的规则与阈值 */
+        RegionOverlapPair: {
+            a: components["schemas"]["RegionQueryHit"];
+            b: components["schemas"]["RegionQueryHit"];
+            /**
+             * @description generic 为 a 泛于 b（泛化时 a 总是泛的一方，其余按候选顺序）
+             * @enum {string}
+             */
+            relation: "generic" | "equivalent" | "sibling" | "unrelated";
+            /** @description relation 为 generic 时判定的依据，其余为 null */
+            via: ("implication" | "suffix") | null;
+            /** @description 三位小数 */
+            iou: number;
+            /** @description 交集除以较小框的面积，三位小数 */
+            ios: number;
+            /**
+             * @description 两个框被合并为一个条目、被标记为重叠（overlaps），或都没有（合并的判定，与 64 个条目的上限无关）
+             * @enum {string}
+             */
+            outcome: "merged" | "flagged" | "none";
         };
         ItemsSignals: {
             /** @description 发给提供方的查询（截断之后），按发送顺序：固定查询、自定义查询、可定位词条（顺序见 RegionRun.queries.localizable_terms） */
             queries: components["schemas"]["RegionQueryResult"][];
             /** @description 超过提供方 /info 的 max_queries 而没有发送的查询数（从末尾截去） */
             truncated_queries: number;
-            /** @description 查询过、但没有得到任何条目的可定位词条（结果为 empty，或框全部被丢弃）；出错的查询不在其中 */
+            /** @description 查询过、但没有得到任何条目的可定位词条（结果为 empty，或框全部被丢弃）；出错的查询与有框并入其它条目的查询不在其中 */
             not_located: components["schemas"]["TermName"][];
-            /** @description 丢弃的框数：坐标超出 [-0.01, 1.01]、x_max ≤ x_min 或 y_max ≤ y_min、面积小于整图的 0.05%，以及超过每次 64 个条目上限的框 */
+            /** @description 丢弃的框数：坐标超出 [-0.01, 1.01]、x_max ≤ x_min 或 y_max ≤ y_min、面积小于整图的 0.05%，以及超过每次 64 个条目上限的条目的框（含并入其中的框） */
             dropped_boxes: number;
             /** @description id 缺失、重复或不在请求中而丢弃的结果数 */
             dropped_results: number;
+            /** @description 并入其它条目的框数（各查询的 merged 之和） */
+            merged_boxes: number;
+            /**
+             * @description 合并之前、来自不同查询（可定位词条与自定义查询）的两个框中 IoU ≥ 0.3 或 IoS ≥ 0.5 的，按 IoU 降序，至多 256 对。
+             *     评估用：不影响条目
+             */
+            overlap_pairs: components["schemas"]["RegionOverlapPair"][];
         };
         /**
          * @description 区域提供方的结果。provider 是 Settings.autofill.items 时，与其它类型一样只对 empty 或未保护的 draft 整体替换 items（链接随之级联），
@@ -3754,7 +3796,10 @@ export interface components {
             provider_version: string;
             status: components["schemas"]["ProposalStatus"];
             base_revision: number;
-            /** @description 按查询的顺序，同一查询内按提供方给出的顺序 */
+            /**
+             * @description 按查询的顺序，同一查询内按提供方给出的顺序；合并的条目（RegionRun 的相关查询合并）位于它的分量中最先出现的框的位置。
+             *     超过 64 个时从末尾截去
+             */
             entries: components["schemas"]["ItemProposalEntry"][];
             signals: components["schemas"]["ItemsSignals"];
             created_at: components["schemas"]["Timestamp"];
@@ -3810,7 +3855,24 @@ export interface components {
         };
         /**
          * @description 用区域提供方定位区域条目（items 提议）。每个资源发出一次 locate 请求：查询依次为固定查询、自定义查询、可定位词条，
-         *     超过提供方 /info 的 max_queries 时从末尾截去（截去的数量见 ItemsSignals.truncated_queries）。三种查询至少要有一种，否则 400
+         *     超过提供方 /info 的 max_queries 时从末尾截去（截去的数量见 ItemsSignals.truncated_queries）。三种查询至少要有一种，否则 400。
+         *
+         *     **相关查询的合并**（merge_related）：只在可定位词条的查询之间进行。两个词条查询的关系按下面的顺序判定（类为词条的等价类，
+         *     资源库中没有的名称自成一类；「蕴含」按等价类的蕴含闭包）：
+         *     1. P 泛于 Q（经由 implication）：Q 的某个词条（直接或间接）蕴含 P 的某个词条所在的类；
+         *     2. P 泛于 Q（经由 suffix）：两者之间没有蕴含，P 的查询文字按词（小写、按空白切分）是 Q 的查询文字的真后缀，
+         *        且 Q 多出的前缀词全部是修饰词：red、orange、yellow、green、blue、aqua、purple、pink、brown、black、white、grey、gray、
+         *        silver、gold、blonde、light、dark、pale、multicolored、two-tone；
+         *     3. 兄弟（sibling）：互不泛于对方，并且蕴含同一个类，或者去掉开头的修饰词之后剩下的词相同（blue hair 与 yellow hair）；
+         *     4. 其余为无关；自定义查询与任何查询都无关，固定查询不参与。
+         *
+         *     来自不同查询、关系为泛化、IoU ≥ overlap_iou 的两个框相连。每个连通分量（多于一个框）中，如果**恰好一个**框的查询比分量内
+         *     其余每个框的查询都具体，整个分量合并为它的条目（框、id、text 与分数取它的，item.terms 为它的词条在前、其余成员的词条在后，
+         *     其余成员见 ItemProposalEntry.also_matched）；否则不合并，分量中各条目的 overlaps 列出其余成员的查询文字。合并之后，
+         *     来自不同查询、关系为兄弟、IoU ≥ overlap_iou 的两个条目互相列入 overlaps。兄弟不会互相合并，但可以一起并入一个比两者都具体的
+         *     查询（同一个分量）。合并的条目位于分量中最先出现的框的位置（按候选的顺序：查询的顺序，同一查询内按提供方给出的顺序），
+         *     64 个条目的上限按这个顺序计算；超出上限的条目连同并入它的框一起计入 dropped_boxes。
+         *     merge_related 为 false 时不合并、不填 overlaps；ItemsSignals.overlap_pairs 照常记录
          */
         RegionRun: {
             /**
@@ -3824,7 +3886,9 @@ export interface components {
             queries?: {
                 /**
                  * @description 查询本资源的可定位词条（Term.localizable）：基准 tags 加上本次 tagger 加入的。角色在前，其余按本次 tagger 的置信度降序，
-                 *     没有置信度的（本次没有 tagger，或 tagger 没有给出它）排在最后、按基准中的顺序。查询文字为词条的表面形式（下划线换成空格，去掉末尾的 `_(限定词)`）
+                 *     没有置信度的（本次没有 tagger，或 tagger 没有给出它）排在最后、按基准中的顺序。查询文字为词条的表面形式（下划线换成空格，去掉末尾的 `_(限定词)`）。
+                 *     同一等价类的词条、以及表面形式相同的词条（传递地）合并为一个查询，查询按其中排在最前的词条排列、查询文字取它的表面形式，
+                 *     条目的 terms 为这几个词条
                  * @default true
                  */
                 localizable_terms: boolean;
@@ -3841,6 +3905,16 @@ export interface components {
             };
             /** @default 4 */
             max_boxes_per_query: number;
+            /**
+             * @description 合并相关查询（一个比另一个泛）落在同一处的框，并标出兄弟查询的重叠（规则见上）
+             * @default true
+             */
+            merge_related: boolean;
+            /**
+             * @description 合并与重叠标记的 IoU 下限
+             * @default 0.8
+             */
+            overlap_iou: number;
         };
         /**
          * @description 用 LLM 看图写英文画面描述（nl 提议，带片段链接），并报告与参考词条的分歧。参考词条与区域以文字形式随图发给模型，

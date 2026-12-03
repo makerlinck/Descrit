@@ -442,6 +442,8 @@ describe("调用记录抽屉 · 入口", () => {
       provider: "region:locate-local",
       queries: { localizable_terms: true, custom: [], fixed: ["watermark"] },
       max_boxes_per_query: 4,
+      merge_related: true,
+      overlap_iou: 0.8,
     };
     const description: AnnotatorRun = {
       type: "description",

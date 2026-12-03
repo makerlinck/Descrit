@@ -101,6 +101,7 @@ import type {
   ReferenceVocabularyList,
   ReferenceVocabularyOrder,
   ReferenceVocabularyPatch,
+  RegionQueryHit,
   RegionQueryKind,
   ResourceClass,
   ReviewBatch,
@@ -136,6 +137,8 @@ import {
   type RegionParams,
   referenceTerms,
   regionOutput,
+  regionParamsKey,
+  type TermRelations,
 } from "./acquisition";
 import {
   canonical,
@@ -272,6 +275,9 @@ interface EntryRow {
   item?: BaselineItem;
   query?: { kind: RegionQueryKind; text: string };
   score?: number | null;
+  /** items 提议：并入这个条目的其它查询与标为重叠的查询 */
+  alsoMatched?: RegionQueryHit[];
+  overlaps?: string[];
   resolution: "open" | "accepted" | "rejected" | "applied";
 }
 
@@ -3281,6 +3287,8 @@ export class MockDb {
           item: structuredClone(e.item as BaselineItem),
           query: { ...(e.query ?? { kind: "custom", text: "" }) },
           score: e.score ?? null,
+          also_matched: structuredClone(e.alsoMatched ?? []),
+          overlaps: [...(e.overlaps ?? [])],
           resolution: e.resolution,
         })),
         signals: structuredClone(p.signals as ItemsSignals),
@@ -4861,7 +4869,7 @@ export class MockDb {
       };
     }
     if (run.type === "region") {
-      known(["type", "provider", "queries", "max_boxes_per_query"]);
+      known(["type", "provider", "queries", "max_boxes_per_query", "merge_related", "overlap_iou"]);
       seen.region += 1;
       if (seen.region > 1) throw bad(".type", "at most one region run");
       if (!/^region:[a-z0-9][a-z0-9._-]{0,63}$/.test(provider)) throw bad(".provider");
@@ -4901,10 +4909,23 @@ export class MockDb {
       ) {
         throw bad(".max_boxes_per_query");
       }
+      const mergeRelated = run.merge_related ?? true;
+      if (typeof mergeRelated !== "boolean") throw bad(".merge_related");
+      const overlapIou = run.overlap_iou ?? 0.8;
+      if (typeof overlapIou !== "number" || !(overlapIou >= 0.5 && overlapIou <= 0.95)) {
+        throw bad(".overlap_iou");
+      }
       return {
         type: "region",
         provider,
-        params: { localizable, custom: trimmed, fixed: fixed as FixedQuery[], maxBoxes },
+        params: {
+          localizable,
+          custom: trimmed,
+          fixed: fixed as FixedQuery[],
+          maxBoxes,
+          mergeRelated,
+          overlapIou,
+        },
       };
     }
     if (run.type === "description") {
@@ -5322,6 +5343,14 @@ export class MockDb {
     });
   }
 
+  /** 区域查询之间的关系所需的词表事实：等价类与（按等价类的）蕴含 */
+  private termRelations(): TermRelations {
+    return {
+      sameClass: (a, b) => this.terms.classNames(a)?.has(b) ?? false,
+      implies: (specific, generic) => this.terms.expand(generic)?.has(specific) ?? false,
+    };
+  }
+
   /** 同一提供方、同一类型仍在待审的提议改为 superseded */
   private supersede(row: AssetRow, provider: string, kind: ProposalRow["kind"]): boolean {
     let changed = false;
@@ -5334,27 +5363,37 @@ export class MockDb {
     return changed;
   }
 
-  /** 同一提供方被拒绝过的条目键 */
-  private rejectedKeys(row: AssetRow, provider: string, kind: ProposalRow["kind"]): Set<string> {
+  /**
+   * 同一提供方、同一次运行的参数（provider_version 与 params_hash 都相同，与服务端一致）被拒绝过的条目键；
+   * 参数不同时拒绝不沿用
+   */
+  private rejectedKeys(
+    row: AssetRow,
+    provider: string,
+    kind: ProposalRow["kind"],
+    run: { pv: string; ph: string },
+  ): Set<string> {
     const out = new Set<string>();
     for (const p of row.proposals ?? []) {
       if (p.provider !== provider || p.kind !== kind) continue;
+      if (p.providerVersion !== run.pv || p.paramsHash !== run.ph) continue;
       for (const e of p.entries) if (e.resolution === "rejected") out.add(e.key);
     }
     return out;
   }
 
-  /** 与仍在待审的上一条相同（open 条目的键相同）：不新建 */
+  /** 与仍在待审的上一条相同（同一次运行的参数，且 open 条目的键相同）：不新建 */
   private samePending(
     row: AssetRow,
     provider: string,
     kind: ProposalRow["kind"],
+    run: { pv: string; ph: string },
     keys: readonly string[],
   ): boolean {
     const last = (row.proposals ?? []).find(
       (p) => p.provider === provider && p.kind === kind && p.status === "pending",
     );
-    if (!last) return false;
+    if (!last || last.providerVersion !== run.pv || last.paramsHash !== run.ph) return false;
     const open = last.entries.filter((e) => e.resolution === "open").map((e) => e.key);
     return open.length === keys.length && keys.every((k) => open.includes(k));
   }
@@ -5415,7 +5454,7 @@ export class MockDb {
       const info = rp ? this.remote.regionInfo(rp.baseUrl) : null;
       if (!rp || !info) continue;
       const pv = `${info.model}@${info.revision ?? "-"}`;
-      const ph = JSON.stringify(run.params);
+      const ph = regionParamsKey(run.params);
       const out = regionOutput({
         seed: row.seed,
         provider: run.provider,
@@ -5424,8 +5463,9 @@ export class MockDb {
         terms: this.refTerms(next.tags, tagged),
         params: run.params,
         maxQueries: info.max_queries,
+        relations: this.termRelations(),
       });
-      const rejected = this.rejectedKeys(row, run.provider, "items");
+      const rejected = this.rejectedKeys(row, run.provider, "items", { pv, ph });
       const entries = out.entries.filter((e) => !rejected.has(e.key));
       found = entries.map((e) => e.item);
       const rows = (resolution: EntryRow["resolution"]): EntryRow[] =>
@@ -5436,6 +5476,8 @@ export class MockDb {
           item: structuredClone(e.item),
           query: { ...e.query },
           score: e.score,
+          alsoMatched: structuredClone(e.also_matched),
+          overlaps: [...e.overlaps],
           resolution,
         }));
       if (canFill && this.autofill.items === run.provider) {
@@ -5453,7 +5495,7 @@ export class MockDb {
       if (entries.length === 0 && out.signals.not_located.length === 0) {
         if (this.supersede(row, run.provider, "items")) touched = true;
         a.unchanged += 1;
-      } else if (this.samePending(row, run.provider, "items", keys)) {
+      } else if (this.samePending(row, run.provider, "items", { pv, ph }, keys)) {
         a.unchanged += 1;
       } else {
         this.supersede(row, run.provider, "items");
@@ -5522,7 +5564,7 @@ export class MockDb {
         nlLinks: structuredClone(d.links),
         resolution,
       });
-      if (this.rejectedKeys(row, run.provider, "nl").has(key)) {
+      if (this.rejectedKeys(row, run.provider, "nl", { pv, ph }).has(key)) {
         a.unchanged += 1;
       } else if (
         canFill &&
@@ -5537,7 +5579,7 @@ export class MockDb {
           promptOf(make("applied", "nl", run.provider, pv, ph, [entry("applied")], signals)),
         );
         a.autoFilled += 1;
-      } else if (this.samePending(row, run.provider, "nl", [key])) {
+      } else if (this.samePending(row, run.provider, "nl", { pv, ph }, [key])) {
         a.unchanged += 1;
       } else {
         this.supersede(row, run.provider, "nl");
@@ -5545,7 +5587,7 @@ export class MockDb {
         a.proposed += 1;
       }
       // 分歧：同一提供方名下的 tags 提议，只有带理由的 remove 条目
-      const rejected = this.rejectedKeys(row, run.provider, "tags");
+      const rejected = this.rejectedKeys(row, run.provider, "tags", { pv, ph });
       const removes: EntryRow[] = d.disagreements
         .filter((x) => next.tags.includes(x.term) && !rejected.has(`remove:${x.term}`))
         .map((x) => ({
@@ -5557,7 +5599,7 @@ export class MockDb {
           resolution: "open",
         }));
       const keys = removes.map((e) => e.key);
-      if (removes.length > 0 && !this.samePending(row, run.provider, "tags", keys)) {
+      if (removes.length > 0 && !this.samePending(row, run.provider, "tags", { pv, ph }, keys)) {
         this.supersede(row, run.provider, "tags");
         pending(make("pending", "tags", run.provider, pv, ph, removes));
       }
@@ -5636,6 +5678,7 @@ export class MockDb {
       terms,
       params: run.params,
       maxQueries: info.max_queries,
+      relations: this.termRelations(),
     });
     const W = row.width;
     const H = row.height;
@@ -5648,14 +5691,15 @@ export class MockDb {
         itemKey: row.id,
         provider: run.provider,
         providerVersion: `${info.model}@${info.revision ?? "-"}`,
-        paramsHash: fakeSha256(hash32(JSON.stringify(run.params))),
+        paramsHash: fakeSha256(hash32(regionParamsKey(run.params))),
         baseUrl: rp.baseUrl,
         model: info.model,
         revision: info.revision,
         image: sentImage(row.id, { width: W, height: H }, rp.maxImageEdge),
         maxBoxes: run.params.maxBoxes,
+        // 提供方的回复：合并与 64 个上限之前的全部框
         queries: out.signals.queries.map((q) => {
-          const mine = out.entries.filter(
+          const mine = out.located.filter(
             (e) => e.query.kind === q.kind && e.query.text === q.text,
           );
           return {
@@ -5902,6 +5946,8 @@ export class MockDb {
             item: BaselineItem;
             query: { kind: RegionQueryKind; text: string };
             score: number | null;
+            also_matched?: RegionQueryHit[];
+            overlaps?: string[];
           }[];
           signals?: Partial<ItemsSignals>;
         }
@@ -5937,6 +5983,8 @@ export class MockDb {
               item: structuredClone(e.item),
               query: { ...e.query },
               score: e.score,
+              alsoMatched: structuredClone(e.also_matched ?? []),
+              overlaps: [...(e.overlaps ?? [])],
               resolution: "open",
             }));
     const signals: NlSignals | ItemsSignals | undefined =
@@ -5959,6 +6007,8 @@ export class MockDb {
               not_located: [],
               dropped_boxes: 0,
               dropped_results: 0,
+              merged_boxes: 0,
+              overlap_pairs: [],
               ...p.signals,
             };
     this.supersede(row, p.provider, p.kind);

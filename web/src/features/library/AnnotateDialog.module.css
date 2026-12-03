@@ -199,6 +199,11 @@
   flex-wrap: wrap;
 }
 
+/* 依赖前一个开关的输入：开关关闭时标签变淡（输入本身禁用） */
+.inlineOff {
+  color: var(--text-tertiary);
+}
+
 .modelSelect {
   min-width: 300px;
   font-family: var(--font-mono);

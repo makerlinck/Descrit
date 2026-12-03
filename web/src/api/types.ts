@@ -161,6 +161,8 @@ export type NlProposal = S["NlProposal"];
 export type RegionQueryKind = S["RegionQueryKind"];
 export type RegionQueryResult = S["RegionQueryResult"];
 export type ItemProposalEntry = S["ItemProposalEntry"];
+export type RegionQueryHit = S["RegionQueryHit"];
+export type RegionOverlapPair = S["RegionOverlapPair"];
 export type ItemsSignals = S["ItemsSignals"];
 export type ItemsProposal = S["ItemsProposal"];
 

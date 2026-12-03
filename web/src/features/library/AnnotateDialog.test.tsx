@@ -10,12 +10,29 @@ import { t } from "../../i18n/zh";
 import { server } from "../../mocks/node";
 import { ui } from "../../shell/uiStore";
 import { recordRequests, renderApp } from "../../test/renderApp";
-import { ANNOTATE_PREFS_KEY, ANNOTATE_PREFS_V1_KEY, defaultAnnotatePrefs } from "./annotatePrefs";
+import {
+  ANNOTATE_PREFS_KEY,
+  ANNOTATE_PREFS_V1_KEY,
+  defaultAnnotatePrefs,
+  REGION_MERGE_KEY,
+} from "./annotatePrefs";
 
 const HUB = "llm:hub-remote/aster-chat-70b";
 const VLM = "llm:vlm-local/vision-7b";
 const LAB = "llm:lab-remote/lab-vision";
 const REGION = "region:locate-local";
+/** 测试中另加的区域提供方 */
+const DINO = "region:dino-local";
+
+function addDino(db: Parameters<NonNullable<Parameters<typeof renderApp>[2]>>[0]) {
+  db.remote.putRegion("dino-local", {
+    base_url: "http://127.0.0.1:8101",
+    credential: null,
+    concurrency: 2,
+    timeout_seconds: 60,
+    max_image_edge: 1280,
+  });
+}
 
 async function selectTwo() {
   const grid = await screen.findByRole("listbox", { name: t.library.gridLabel });
@@ -305,6 +322,8 @@ describe("运行标注 · 完整采集", () => {
       provider: REGION,
       queries: { localizable_terms: true, custom: ["neon sign"], fixed: ["watermark"] },
       max_boxes_per_query: 4,
+      merge_related: true,
+      overlap_iou: 0.8,
     });
     expect(body.runs[2]).toEqual({
       type: "description",
@@ -575,8 +594,190 @@ describe("运行标注 · 画面描述与区域条目", () => {
         provider: REGION,
         queries: { localizable_terms: false, custom: [], fixed: ["text"] },
         max_boxes_per_query: 2,
+        merge_related: true,
+        overlap_iou: 0.8,
       },
     ]);
+  });
+});
+
+describe("运行标注 · 区域条目的相关查询合并", () => {
+  const related = (scope: HTMLElement) =>
+    within(scope).getByRole("checkbox", { name: t.annotateDialog.mergeRelated });
+  const iou = (scope: HTMLElement) =>
+    within(scope).getByRole("spinbutton", { name: t.annotateDialog.overlapIou });
+  /** 在 scope（弹窗或完整采集的第 2 步）中的区域提供方下拉里选一项 */
+  const pickRegion = async (
+    scope: HTMLElement,
+    user: ReturnType<typeof userEvent.setup>,
+    name: RegExp,
+  ) => {
+    await user.click(within(scope).getByRole("combobox", { name: t.annotateDialog.provider }));
+    await user.click(within(within(scope).getByRole("listbox")).getByRole("option", { name }));
+  };
+  const storedMerge = () => JSON.parse(localStorage.getItem(REGION_MERGE_KEY) ?? "null");
+  const storeMerge = (value: unknown) =>
+    localStorage.setItem(
+      REGION_MERGE_KEY,
+      typeof value === "string" ? value : JSON.stringify(value),
+    );
+
+  it("默认合并、阈值 0.80；阈值越界时不能运行；关闭合并时阈值不可编辑；两个字段随请求发送，按提供方记在单独的键中", async () => {
+    storePrefs((p) => {
+      p.mode = "items";
+      p.region.provider = REGION;
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true }, addDino);
+    expect(related(dialog)).toBeChecked();
+    expect(iou(dialog)).toHaveValue(0.8);
+    expect(iou(dialog)).toBeEnabled();
+    // 0.50–0.95 之外：标为无效，不能运行
+    await user.clear(iou(dialog));
+    await user.type(iou(dialog), "0.4");
+    expect(iou(dialog)).toHaveAttribute("aria-invalid", "true");
+    expect(runButton(dialog)).toBeDisabled();
+    await user.clear(iou(dialog));
+    await user.type(iou(dialog), "0.9");
+    expect(iou(dialog)).not.toHaveAttribute("aria-invalid");
+    expect(runButton(dialog)).toBeEnabled();
+    // 关闭合并：阈值禁用，保留输入的值
+    await user.click(related(dialog));
+    expect(iou(dialog)).toBeDisabled();
+    expect(iou(dialog)).toHaveValue(0.9);
+
+    // 换一个提供方：没有记住的设置，为默认；换回来时是刚才的设置
+    await pickRegion(dialog, user, /dino-local/);
+    expect(related(dialog)).toBeChecked();
+    expect(iou(dialog)).toHaveValue(0.8);
+    expect(iou(dialog)).toBeEnabled();
+    await pickRegion(dialog, user, /locate-local/);
+    expect(related(dialog)).not.toBeChecked();
+    expect(iou(dialog)).toHaveValue(0.9);
+
+    const rec = recordRequests();
+    await user.click(runButton(dialog));
+    await screen.findByText(t.annotateDialog.started(2));
+    rec.stop();
+    const body = rec.requests.find((r) => r.path === "/api/annotate")?.body as AnnotateRequest;
+    expect(body.runs[0]).toMatchObject({
+      type: "region",
+      provider: REGION,
+      merge_related: false,
+      overlap_iou: 0.9,
+    });
+    // 只记住改过的提供方；弹窗的 v2 记忆结构不变
+    expect(storedMerge()).toEqual({ v: 1, providers: { [REGION]: { related: false, iou: 0.9 } } });
+    const prefs = JSON.parse(localStorage.getItem(ANNOTATE_PREFS_KEY) ?? "null");
+    expect(prefs).toMatchObject({ v: 2, mode: "items", region: { provider: REGION } });
+    expect(Object.keys(prefs.region).sort()).toEqual(
+      Object.keys(defaultAnnotatePrefs().region).sort(),
+    );
+  });
+
+  it("打开时恢复所选提供方记住的设置；不合法的条目丢弃；完整采集的第 2 步也有这两个选项", async () => {
+    storePrefs((p) => {
+      p.mode = "full";
+      p.region.provider = DINO;
+    });
+    storeMerge({
+      v: 1,
+      providers: {
+        [DINO]: { related: true, iou: 0.85 },
+        [REGION]: { related: false, iou: 0.3 },
+        "region:no-flag": { iou: 0.9 },
+      },
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true }, addDino);
+    // 第 2 步默认展开
+    const s2 = step(dialog, 2, "region");
+    expect(related(s2)).toBeChecked();
+    expect(iou(s2)).toHaveValue(0.85);
+    // 记住的 0.3 不合法：丢弃，回到默认
+    await pickRegion(s2, user, /locate-local/);
+    expect(related(s2)).toBeChecked();
+    expect(iou(s2)).toHaveValue(0.8);
+    await waitFor(() =>
+      expect(storedMerge()).toEqual({ v: 1, providers: { [DINO]: { related: true, iou: 0.85 } } }),
+    );
+  });
+
+  it("记住的阈值原样恢复；只是切换提供方不改变记住的顺序，改动设置时把该提供方移到最后", async () => {
+    storePrefs((p) => {
+      p.mode = "items";
+      p.region.provider = REGION;
+    });
+    storeMerge({
+      v: 1,
+      providers: {
+        [DINO]: { related: true, iou: 0.85 },
+        [REGION]: { related: false, iou: 0.875 },
+      },
+    });
+    const { dialog, user } = await openDialog({ seedRemote: true }, addDino);
+    expect(related(dialog)).not.toBeChecked();
+    expect(iou(dialog)).toHaveValue(0.875);
+    expect((iou(dialog) as HTMLInputElement).value).toBe("0.875");
+    const order = () => Object.keys(storedMerge().providers);
+    await waitFor(() => expect(order()).toEqual([DINO, REGION]));
+    // 切换提供方（不改动）：顺序不变
+    await pickRegion(dialog, user, /dino-local/);
+    expect(iou(dialog)).toHaveValue(0.85);
+    await pickRegion(dialog, user, /locate-local/);
+    await pickRegion(dialog, user, /dino-local/);
+    expect(order()).toEqual([DINO, REGION]);
+    // 改动 DINO 的设置：移到最后
+    await user.click(related(dialog));
+    await waitFor(() => expect(order()).toEqual([REGION, DINO]));
+    expect(storedMerge().providers).toEqual({
+      [REGION]: { related: false, iou: 0.875 },
+      [DINO]: { related: false, iou: 0.85 },
+    });
+    // 再切回 REGION（不改动）：顺序仍不变
+    await pickRegion(dialog, user, /locate-local/);
+    expect(order()).toEqual([REGION, DINO]);
+  });
+
+  it("单独的键版本不同或不是 JSON 时为默认，弹窗的其它记忆照常读取", async () => {
+    for (const value of [
+      { v: 2, providers: { [REGION]: { related: false, iou: 0.9 } } },
+      { v: 1, providers: [] },
+      "{",
+    ]) {
+      storePrefs((p) => {
+        p.mode = "items";
+        p.region.provider = REGION;
+        p.region.maxBoxes = 3;
+      });
+      storeMerge(value);
+      const r = await openDialog({ seedRemote: true });
+      expect(related(r.dialog)).toBeChecked();
+      expect(iou(r.dialog)).toHaveValue(0.8);
+      expect(
+        within(r.dialog).getByRole("spinbutton", { name: t.annotateDialog.maxBoxes }),
+      ).toHaveValue(3);
+      r.unmount();
+    }
+  });
+
+  it("记住的合并设置超过上限时保留最近使用的提供方", async () => {
+    const old = (i: number) => `region:old-${i}`;
+    storePrefs((p) => {
+      p.mode = "items";
+      p.region.provider = DINO;
+    });
+    const providers: Record<string, { related: boolean; iou: number }> = {};
+    for (let i = 0; i < 64; i++) providers[old(i)] = { related: true, iou: 0.8 };
+    providers[REGION] = { related: false, iou: 0.9 };
+    storeMerge({ v: 1, providers });
+    const { dialog, user } = await openDialog({ seedRemote: true }, addDino);
+    await user.click(related(dialog));
+    await waitFor(() => {
+      const saved = Object.keys(storedMerge().providers);
+      expect(saved).toHaveLength(64);
+      expect(saved.slice(-2)).toEqual([REGION, DINO]);
+      expect(saved).not.toContain(old(0));
+      expect(saved).not.toContain(old(1));
+    });
   });
 });
 

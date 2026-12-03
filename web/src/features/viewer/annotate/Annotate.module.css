@@ -682,6 +682,47 @@
   color: var(--text-tertiary);
 }
 
+/* 第二行：也匹配的查询与重叠的警示标记（在原文之前，与标签对齐） */
+.itemProposedMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  min-width: 0;
+  padding-left: calc(10px + var(--space-4));
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.itemAlso {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.itemAlsoQuery {
+  font-family: var(--font-en);
+}
+
+/* 没有合并的重叠：可能是同一处被两个词条命中 */
+.itemOverlap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-xs);
+  background: var(--state-draft-bg);
+  color: var(--state-draft);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.itemOverlap svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
 /* OCR 原文：原样显示（任何语言、保留换行），过长时在行内滚动 */
 .itemContent {
   display: block;
@@ -839,6 +880,89 @@
   gap: var(--space-5);
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
+}
+
+/* 评估用的跨查询重叠对：默认收起；表在面板宽度内过宽时横向滚动 */
+.overlapPairs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: var(--font-size-xs);
+}
+
+.overlapToggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.overlapToggle:hover {
+  color: var(--text-primary);
+}
+
+.overlapToggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.overlapToggle svg {
+  width: 12px;
+  height: 12px;
+  color: var(--text-tertiary);
+}
+
+.overlapTableWrap {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.overlapTable {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.overlapTable th,
+.overlapTable td {
+  padding: var(--space-1) var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.overlapTable th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-panel);
+  color: var(--text-tertiary);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.overlapQuery {
+  font-family: var(--font-en);
+  overflow-wrap: anywhere;
+}
+
+.overlapTable .overlapNum {
+  font-family: var(--font-mono);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.overlapFlagged {
+  color: var(--state-draft);
+}
+
+.overlapNone {
+  color: var(--text-tertiary);
 }
 
 .proposalNl {
